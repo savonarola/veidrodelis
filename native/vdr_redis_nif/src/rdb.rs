@@ -8,6 +8,9 @@ use crate::atoms;
 const RDB_CRC: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_REDIS);
 
 // RDB Opcodes
+const RDB_OPCODE_SLOT_INFO: u8 = 244;
+const RDB_OPCODE_FUNCTION2: u8 = 245;
+const RDB_OPCODE_MODULE_AUX: u8 = 247;
 const RDB_OPCODE_IDLE: u8 = 248;
 const RDB_OPCODE_FREQ: u8 = 249;
 const RDB_OPCODE_AUX: u8 = 250;
@@ -25,6 +28,7 @@ const RDB_TYPE_LIST: u8 = 1;
 const RDB_TYPE_SET: u8 = 2;
 const RDB_TYPE_HASH: u8 = 4;
 const RDB_TYPE_ZSET_2: u8 = 5;
+const RDB_TYPE_MODULE_2: u8 = 7;
 const RDB_TYPE_SET_INTSET: u8 = 11;
 const RDB_TYPE_STREAM: u8 = 15;
 const RDB_TYPE_STREAM_2: u8 = 19;
@@ -33,7 +37,49 @@ const RDB_TYPE_HASH_LISTPACK: u8 = 16;
 const RDB_TYPE_ZSET_LISTPACK: u8 = 17;
 const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18;
 const RDB_TYPE_SET_LISTPACK: u8 = 20;
+// Types 22+ diverge between implementations; see check_value_type.
 const RDB_TYPE_HASH_2: u8 = 22; // Valkey 9.0+ hash with field-level expiration
+const RDB_TYPE_PATH_HASH: u8 = 23; // Valkey 9.2+ path hash
+const RDB_TYPE_HASH_METADATA: u8 = 24; // Redis 7.4+ hash with field-level expiration
+const RDB_TYPE_HASH_LISTPACK_EX: u8 = 25; // Redis 7.4+ listpack hash with field-level expiration
+
+// Module value opcodes
+const RDB_MODULE_OPCODE_EOF: u64 = 0;
+const RDB_MODULE_OPCODE_SINT: u64 = 1;
+const RDB_MODULE_OPCODE_UINT: u64 = 2;
+const RDB_MODULE_OPCODE_FLOAT: u64 = 3;
+const RDB_MODULE_OPCODE_DOUBLE: u64 = 4;
+const RDB_MODULE_OPCODE_STRING: u64 = 5;
+
+// Size-measuring helpers: advance `$pos` over an encoded item without consuming
+// the buffer, returning Ok(None) from the enclosing function if data is missing.
+macro_rules! peek_len {
+    ($state:expr, $pos:ident) => {{
+        let Some((value, bytes)) = $state.peek_length_at($pos)? else {
+            return Ok(None);
+        };
+        $pos += bytes;
+        value
+    }};
+}
+
+macro_rules! peek_str {
+    ($state:expr, $pos:ident) => {{
+        let Some(size) = $state.calculate_string_size($pos)? else {
+            return Ok(None);
+        };
+        $pos += size;
+    }};
+}
+
+macro_rules! peek_raw {
+    ($state:expr, $pos:ident, $bytes:expr) => {{
+        $pos += $bytes;
+        if $pos > $state.buffer.len() {
+            return Ok(None);
+        }
+    }};
+}
 
 // Encoding types
 const RDB_ENC_INT8: u8 = 0;
@@ -76,6 +122,7 @@ struct ParserState {
     parse_state: ParseState,
     current_db: u32,
     stream_db: u32,
+    valkey_format: bool,
     has_checksum: bool,
     checksum: crc::Digest<'static, u64>,
     checksum_enabled: bool,
@@ -108,6 +155,7 @@ impl RDBParser {
                 parse_state: ParseState::Magic(0),
                 current_db: 0,
                 stream_db: 0,
+                valkey_format: false,
                 has_checksum: true,
                 checksum: RDB_CRC.digest(),
                 checksum_enabled: false,
@@ -244,6 +292,7 @@ impl ParserState {
             if !(80..=999).contains(&version) {
                 return Err("unsupported_version".to_string());
             }
+            self.valkey_format = true;
         } else {
             return Err("invalid_magic".to_string());
         }
@@ -290,7 +339,10 @@ impl ParserState {
                 self.parse_state = ParseState::WaitingChecksum;
                 self.parse_next()
             }
-            RDB_OPCODE_IDLE
+            RDB_OPCODE_SLOT_INFO
+            | RDB_OPCODE_FUNCTION2
+            | RDB_OPCODE_MODULE_AUX
+            | RDB_OPCODE_IDLE
             | RDB_OPCODE_FREQ
             | RDB_OPCODE_SELECTDB
             | RDB_OPCODE_RESIZEDB
@@ -301,6 +353,7 @@ impl ParserState {
                 self.parse_next()
             }
             value_type => {
+                self.check_value_type(value_type)?;
                 // This is a value type, read the key
                 self.parse_state = ParseState::ProcessingKey(value_type);
                 self.parse_next()
@@ -320,8 +373,94 @@ impl ParserState {
         }
     }
 
+    // Redis and Valkey assign different meanings to types 22 and up. Redis
+    // 7.4+ writes 24/25 under REDIS magic; Valkey 9+ writes 22/23 under VALKEY
+    // magic. Types 22/23 under REDIS magic come from Redis 7.4 release
+    // candidates, whose TTL encoding differs.
+    fn check_value_type(&self, value_type: u8) -> Result<(), String> {
+        let supported = match value_type {
+            RDB_TYPE_HASH_2 | RDB_TYPE_PATH_HASH => self.valkey_format,
+            RDB_TYPE_HASH_METADATA | RDB_TYPE_HASH_LISTPACK_EX => !self.valkey_format,
+            _ => true,
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(format!("unknown_rdb_type: {}", value_type))
+        }
+    }
+
+    // Skip an opcode payload we have no use for, once it is fully buffered.
+    fn skip_opcode(&mut self, size: Option<usize>) -> Result<Option<Vec<RawCommand>>, String> {
+        let Some(size) = size else {
+            return Ok(None);
+        };
+        self.buffer.advance(size);
+        self.parse_state = ParseState::Opcode;
+        Ok(Some(Vec::new()))
+    }
+
+    fn slot_info_size(&self) -> Result<Option<usize>, String> {
+        let mut pos = 0;
+        peek_len!(self, pos); // slot id
+        peek_len!(self, pos); // slot size
+        peek_len!(self, pos); // expires slot size
+        Ok(Some(pos))
+    }
+
+    // Module values and module AUX data are a module id followed by
+    // opcode-tagged items up to an EOF opcode, so they can be skipped without
+    // the module. AUX data also carries a UINT-tagged "when" before the items.
+    fn module_size(&self, start: usize, aux: bool) -> Result<Option<usize>, String> {
+        let mut pos = start;
+        peek_len!(self, pos); // module id
+        if aux {
+            if peek_len!(self, pos) != RDB_MODULE_OPCODE_UINT {
+                return Err("invalid_module_aux".into());
+            }
+            peek_len!(self, pos); // when
+        }
+        loop {
+            match peek_len!(self, pos) {
+                RDB_MODULE_OPCODE_EOF => return Ok(Some(pos - start)),
+                RDB_MODULE_OPCODE_SINT | RDB_MODULE_OPCODE_UINT => {
+                    peek_len!(self, pos);
+                }
+                RDB_MODULE_OPCODE_FLOAT => peek_raw!(self, pos, 4),
+                RDB_MODULE_OPCODE_DOUBLE => peek_raw!(self, pos, 8),
+                RDB_MODULE_OPCODE_STRING => peek_str!(self, pos),
+                _ => return Err("invalid_module_opcode".into()),
+            }
+        }
+    }
+
+    fn path_hash_size(&self, start: usize) -> Result<Option<usize>, String> {
+        let mut pos = start;
+        for _ in 0..peek_len!(self, pos) {
+            peek_str!(self, pos); // path
+            for _ in 0..peek_len!(self, pos) {
+                peek_str!(self, pos); // field
+                peek_str!(self, pos); // value
+            }
+        }
+        Ok(Some(pos - start))
+    }
+
     fn process_opcode(&mut self, opcode: u8) -> Result<Option<Vec<RawCommand>>, String> {
         match opcode {
+            RDB_OPCODE_SLOT_INFO => {
+                let size = self.slot_info_size()?;
+                self.skip_opcode(size)
+            }
+            // Function library source; functions are not replicated.
+            RDB_OPCODE_FUNCTION2 => {
+                let size = self.calculate_string_size(0)?;
+                self.skip_opcode(size)
+            }
+            RDB_OPCODE_MODULE_AUX => {
+                let size = self.module_size(0, true)?;
+                self.skip_opcode(size)
+            }
             RDB_OPCODE_IDLE => {
                 if self.load_length()?.is_none() {
                     return Ok(None);
@@ -444,10 +583,14 @@ impl ParserState {
 
         if matches!(
             value_type,
-            RDB_TYPE_STREAM | RDB_TYPE_STREAM_2 | RDB_TYPE_STREAM_3
+            RDB_TYPE_STREAM
+                | RDB_TYPE_STREAM_2
+                | RDB_TYPE_STREAM_3
+                | RDB_TYPE_MODULE_2
+                | RDB_TYPE_PATH_HASH
         ) {
-            // Streams are not projected. Consume the entire object, including its
-            // consumer groups, before looking for another opcode.
+            // Streams, module values and path hashes are not projected. Consume
+            // the entire object before looking for another opcode.
             self.buffer.advance(total_size);
             self.expire_ms = None;
             self.saved_key.clear();
@@ -488,6 +631,24 @@ impl ParserState {
         match value_type {
             RDB_TYPE_STREAM | RDB_TYPE_STREAM_2 | RDB_TYPE_STREAM_3 => {
                 self.stream_size(value_type, offset)
+            }
+            RDB_TYPE_MODULE_2 => self.module_size(offset, false),
+            RDB_TYPE_PATH_HASH => self.path_hash_size(offset),
+            RDB_TYPE_HASH_METADATA => {
+                let mut pos = offset;
+                peek_raw!(self, pos, 8); // minimum field expiry
+                for _ in 0..peek_len!(self, pos) {
+                    peek_len!(self, pos); // relative field TTL
+                    peek_str!(self, pos); // field
+                    peek_str!(self, pos); // value
+                }
+                Ok(Some(pos - offset))
+            }
+            RDB_TYPE_HASH_LISTPACK_EX => {
+                let mut pos = offset;
+                peek_raw!(self, pos, 8); // minimum field expiry
+                peek_str!(self, pos); // listpack of field, value, TTL triples
+                Ok(Some(pos - offset))
             }
             RDB_TYPE_STRING => {
                 // Just need the string data
@@ -624,50 +785,34 @@ impl ParserState {
 
     fn stream_size(&self, version: u8, start: usize) -> Result<Option<usize>, String> {
         let mut pos = start;
-        macro_rules! length {
-            () => {{
-                let Some((value, bytes)) = self.peek_length_at(pos)? else {
-                    return Ok(None);
-                };
-                pos += bytes;
-                value
-            }};
-        }
-        macro_rules! string {
-            () => {{
-                let Some(size) = self.calculate_string_size(pos)? else {
-                    return Ok(None);
-                };
-                pos += size;
-            }};
-        }
-        for _ in 0..length!() {
-            string!(); // radix key
-            string!(); // listpack
+        for _ in 0..peek_len!(self, pos) {
+            peek_str!(self, pos); // radix key
+            peek_str!(self, pos); // listpack
         }
         // Length and last ID. Version 2 adds first ID, max deleted ID and entries added.
         for _ in 0..if version == RDB_TYPE_STREAM { 3 } else { 8 } {
-            length!();
+            peek_len!(self, pos);
         }
-        for _ in 0..length!() {
-            string!(); // group name
-            length!(); // last delivered ID (ms, sequence)
-            length!();
+        for _ in 0..peek_len!(self, pos) {
+            peek_str!(self, pos); // group name
+            peek_len!(self, pos); // last delivered ID (ms, sequence)
+            peek_len!(self, pos);
             if version != RDB_TYPE_STREAM {
-                length!(); // entries read
+                peek_len!(self, pos); // entries read
             }
-            for _ in 0..length!() {
-                pos += 24; // pending ID and delivery timestamp
-                length!(); // delivery count
+            for _ in 0..peek_len!(self, pos) {
+                peek_raw!(self, pos, 24); // pending ID and delivery timestamp
+                peek_len!(self, pos); // delivery count
             }
-            for _ in 0..length!() {
-                string!(); // consumer name
-                pos += if version == RDB_TYPE_STREAM_3 { 16 } else { 8 };
-                let pending = length!();
+            for _ in 0..peek_len!(self, pos) {
+                peek_str!(self, pos); // consumer name
+                                      // Seen time; version 3 adds active time.
+                peek_raw!(self, pos, if version == RDB_TYPE_STREAM_3 { 16 } else { 8 });
+                let pending = peek_len!(self, pos);
                 if pending > ((self.buffer.len() - pos) / 16) as u64 {
                     return Ok(None);
                 }
-                pos += pending as usize * 16;
+                pos += pending as usize * 16; // pending IDs
             }
         }
         Ok(Some(pos - start))
@@ -973,6 +1118,8 @@ impl ParserState {
             RDB_TYPE_LIST_QUICKLIST_2 => self.load_quicklist2_value(key),
             RDB_TYPE_HASH_LISTPACK => self.load_hash_listpack_value(key),
             RDB_TYPE_HASH_2 => self.load_hash_2_value(key),
+            RDB_TYPE_HASH_METADATA => self.load_hash_metadata_value(key),
+            RDB_TYPE_HASH_LISTPACK_EX => self.load_hash_listpack_ex_value(key),
             RDB_TYPE_SET_INTSET => self.load_set_intset_value(key),
             RDB_TYPE_SET_LISTPACK => self.load_set_listpack_value(key),
             RDB_TYPE_ZSET_LISTPACK => self.load_zset_listpack_value(key),
@@ -1231,6 +1378,48 @@ impl ParserState {
             num_items
         );
         Ok(Some(vec![cmd]))
+    }
+
+    // Redis 7.4+ hash with field TTLs: 8-byte minimum expiry, then
+    // (relative TTL, field, value) triples. Like HASH_2, field TTLs are not
+    // projected; the primary propagates HDEL when a field expires.
+    fn load_hash_metadata_value(&mut self, key: &[u8]) -> Result<Option<Vec<RawCommand>>, String> {
+        self.buffer.advance(8);
+        let count = self.load_length()?.ok_or("missing_hash_length")?;
+        let mut args = vec![key.to_vec()];
+        for _ in 0..count {
+            self.load_length()?.ok_or("missing_hash_ttl")?;
+            args.push(self.load_string()?.ok_or("missing_hash_field")?);
+            args.push(self.load_string()?.ok_or("missing_hash_value")?);
+        }
+        Ok(Some(self.hset_command(args)))
+    }
+
+    // Redis 7.4+ listpack hash with field TTLs: 8-byte minimum expiry, then a
+    // listpack of (field, value, TTL) triples.
+    fn load_hash_listpack_ex_value(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<Vec<RawCommand>>, String> {
+        self.buffer.advance(8);
+        let listpack = self.load_string()?.ok_or("missing_hash_listpack")?;
+        let entries = parse_listpack(&listpack)?;
+        if entries.len() % 3 != 0 {
+            return Err("invalid_hash_listpack_ex_entries".into());
+        }
+        let mut args = vec![key.to_vec()];
+        for [field, value, _ttl] in entries.as_chunks::<3>().0 {
+            args.push(field.clone());
+            args.push(value.clone());
+        }
+        Ok(Some(self.hset_command(args)))
+    }
+
+    fn hset_command(&self, args: Vec<Vec<u8>>) -> Vec<RawCommand> {
+        if args.len() == 1 {
+            return Vec::new();
+        }
+        vec![RawCommand::with_args(self.current_db, b"HSET", args)]
     }
 
     fn load_set_intset_value(&mut self, key: &[u8]) -> Result<Option<Vec<RawCommand>>, String> {

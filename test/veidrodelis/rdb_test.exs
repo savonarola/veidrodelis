@@ -563,4 +563,134 @@ defmodule Vdr.RedisStream.RDBTest do
       Veidrodelis.stop(vdr)
     end
   end
+
+  # Builders for hand-crafted RDB payloads. Checksum 0 disables verification.
+  defp rdb(magic, body), do: IO.iodata_to_binary([magic, body, <<255, 0::64>>])
+  defp rdb_str(s) when byte_size(s) < 64, do: <<byte_size(s)>> <> s
+  defp rdb_set(key, value), do: [<<0>>, rdb_str(key), rdb_str(value)]
+
+  defp listpack(entries) do
+    body = IO.iodata_to_binary(Enum.map(entries, &listpack_entry/1))
+    <<byte_size(body) + 7::little-32, length(entries)::little-16, body::binary, 255>>
+  end
+
+  defp listpack_entry(s) when is_binary(s) and byte_size(s) < 64,
+    do: <<0x80 + byte_size(s), s::binary, byte_size(s) + 1>>
+
+  defp listpack_entry(i) when is_integer(i) and i in 0..127, do: <<i, 1>>
+  defp listpack_entry(i) when is_integer(i), do: <<0xF4, i::little-64, 9>>
+
+  defp parse_rdb(data) do
+    parser = Vdr.RedisStream.RDB.create()
+    Vdr.RedisStream.RDB.data(parser, data)
+  end
+
+  describe "RDB parser opcodes and implementation-specific types" do
+    test "skips function libraries, slot info, module AUX data and module values" do
+      module_items = [
+        <<0x81, 0x1234::64>>,
+        [<<2, 5>>, <<1, 7>>, <<3, 1.5::float-32>>, <<4, 2.5::float-64>>],
+        [<<5>>, rdb_str("module-string")],
+        <<0>>
+      ]
+
+      body = [
+        [<<245>>, rdb_str("#!lua name=lib")],
+        [<<247, 0x81, 0x99::64, 2, 2>>, <<5>>, rdb_str("aux"), <<0>>],
+        <<254, 0>>,
+        <<244, 1, 2, 0>>,
+        rdb_set("before", "1"),
+        [<<252, 1_700_000_000_000::little-64>>, <<7>>, rdb_str("module_key"), module_items],
+        rdb_set("after", "2")
+      ]
+
+      assert {:ok, [{0, {:set, "before", "1"}}, {0, {:set, "after", "2"}}]} ==
+               parse_rdb(rdb("REDIS0012", body))
+    end
+
+    test "rejects module values with unknown item opcodes" do
+      body = [<<7>>, rdb_str("module_key"), <<1, 9>>]
+      assert {:error, "invalid_module_opcode"} == parse_rdb(rdb("REDIS0012", body))
+    end
+
+    test "decodes Redis hashes with field TTLs" do
+      metadata_hash = [
+        <<24>>,
+        rdb_str("hash_metadata"),
+        <<1_700_000_000_000::little-64, 2>>,
+        [<<0>>, rdb_str("plain"), rdb_str("a")],
+        [<<5>>, rdb_str("expiring"), rdb_str("b")]
+      ]
+
+      listpack_hash = [
+        <<25>>,
+        rdb_str("hash_listpack_ex"),
+        <<1_700_000_000_000::little-64>>,
+        rdb_str(listpack(["plain", "c", 0, "expiring", "d", 1_700_000_000_000]))
+      ]
+
+      assert {:ok,
+              [
+                {0, {:hmset, "hash_metadata", [{"plain", "a"}, {"expiring", "b"}]}},
+                {0, {:hmset, "hash_listpack_ex", [{"plain", "c"}, {"expiring", "d"}]}}
+              ]} == parse_rdb(rdb("REDIS0012", [metadata_hash, listpack_hash]))
+    end
+
+    test "skips Valkey path hashes" do
+      path_hash = [
+        <<23>>,
+        rdb_str("path_hash"),
+        <<2>>,
+        [rdb_str("a.b"), <<1>>, rdb_str("f"), rdb_str("v")],
+        [rdb_str("a.c"), <<2>>, rdb_str("f1"), rdb_str("v1"), rdb_str("f2"), rdb_str("v2")]
+      ]
+
+      assert {:ok, [{0, {:set, "after", "1"}}]} ==
+               parse_rdb(rdb("VALKEY081", [path_hash, rdb_set("after", "1")]))
+    end
+
+    test "rejects types whose meaning belongs to the other implementation" do
+      for {magic, type} <- [
+            {"VALKEY080", 24},
+            {"VALKEY080", 25},
+            {"REDIS0012", 22},
+            {"REDIS0012", 23}
+          ] do
+        assert {:error, "unknown_rdb_type: #{type}"} ==
+                 parse_rdb(rdb(magic, [<<type>>, rdb_str("k"), <<0>>]))
+      end
+    end
+  end
+
+  describe "function libraries" do
+    setup %{valkey: valkey} do
+      on_exit(fn ->
+        {:ok, conn} = Redix.start_link(@valkey)
+        Redix.command!(conn, ["FUNCTION", "FLUSH"])
+        Redix.stop(conn)
+      end)
+
+      library = """
+      #!lua name=vdr_test_lib
+      server.register_function('vdr_test_echo', function(keys, args) return args[1] end)
+      """
+
+      Redix.command!(valkey, ["FUNCTION", "LOAD", "REPLACE", library])
+      :ok
+    end
+
+    test "do not prevent the snapshot from loading", %{valkey: valkey} do
+      Redix.command!(valkey, ["SET", "key_with_functions", "value"])
+
+      id = "function_libraries_test_id"
+      {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+      assert_within 5000 do
+        assert :streaming == Veidrodelis.get_replication_state(vdr)
+      end
+
+      assert {:ok, "value"} == Veidrodelis.get(id, 0, "key_with_functions")
+      Veidrodelis.stop(vdr)
+    end
+  end
 end
