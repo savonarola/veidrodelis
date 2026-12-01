@@ -287,7 +287,7 @@ impl ParserState {
             }
             n if n.eq_ignore_ascii_case(b"REPLCONF") => {
                 // Check if this is REPLCONF GETACK
-                if matches!(args, [sub, b"*"] if sub.eq_ignore_ascii_case(b"GETACK")) {
+                if matches!(args, [sub, ..] if sub.eq_ignore_ascii_case(b"GETACK")) {
                     self.replconf_getack_received = true;
                 }
                 // Don't emit REPLCONF commands

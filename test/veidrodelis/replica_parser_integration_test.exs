@@ -158,6 +158,19 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
              ]
     end
 
+    test "treats REPLCONF GETACK as an ACK request regardless of its arguments" do
+      for frame <- [
+            ["REPLCONF", "GETACK", "*"],
+            ["replconf", "getack"],
+            ["REPLCONF", "GETACK", "*", "extra"]
+          ] do
+        parser = Vdr.RedisStream.Parser.create(rdb: false)
+
+        assert {:ok, [], ^parser, %{replconf_getack: true}} =
+                 Vdr.RedisStream.Parser.data(parser, resp(frame))
+      end
+    end
+
     test "rejects malformed RESP terminators and invalid database selections" do
       for frame <- ["*1\r\n$4\r\nPINGxx", "*2\r\n$6\r\nSELECT\r\n$1\r\nx\r\n"] do
         parser = Vdr.RedisStream.Parser.create(rdb: false)
