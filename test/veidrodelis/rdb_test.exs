@@ -16,6 +16,7 @@ defmodule Vdr.RedisStream.RDBTest do
 
   use CommandMatchers
   require Logger
+  import Bitwise
 
   @id "rdb_test_id"
 
@@ -566,7 +567,10 @@ defmodule Vdr.RedisStream.RDBTest do
 
   # Builders for hand-crafted RDB payloads. Checksum 0 disables verification.
   defp rdb(magic, body), do: IO.iodata_to_binary([magic, body, <<255, 0::64>>])
-  defp rdb_str(s) when byte_size(s) < 64, do: <<byte_size(s)>> <> s
+  defp rdb_str(s), do: rdb_len(byte_size(s)) <> s
+  defp rdb_len(n) when n < 64, do: <<n>>
+  defp rdb_len(n) when n < 16_384, do: <<0x40 ||| n >>> 8, n &&& 0xFF>>
+  defp rdb_len(n), do: <<0x80, n::32>>
   defp rdb_set(key, value), do: [<<0>>, rdb_str(key), rdb_str(value)]
 
   defp listpack(entries) do
@@ -577,8 +581,61 @@ defmodule Vdr.RedisStream.RDBTest do
   defp listpack_entry(s) when is_binary(s) and byte_size(s) < 64,
     do: <<0x80 + byte_size(s), s::binary, byte_size(s) + 1>>
 
+  defp listpack_entry(s) when is_binary(s) do
+    <<0xF0, byte_size(s)::little-32, s::binary, listpack_backlen(5 + byte_size(s))::binary>>
+  end
+
   defp listpack_entry(i) when is_integer(i) and i in 0..127, do: <<i, 1>>
   defp listpack_entry(i) when is_integer(i), do: <<0xF4, i::little-64, 9>>
+
+  # Mirrors lpEncodeBacklen: the entry size is stored in 7-bit groups.
+  defp listpack_backlen(l) when l <= 127, do: <<l>>
+  defp listpack_backlen(l) when l < 16_383, do: <<l >>> 7, (l &&& 127) ||| 128>>
+
+  defp listpack_backlen(l) when l < 2_097_151,
+    do: <<l >>> 14, (l >>> 7 &&& 127) ||| 128, (l &&& 127) ||| 128>>
+
+  # Feeds the payload one byte at a time to exercise every incomplete-data path.
+  defp parse_rdb_bytewise(data) do
+    parser = Vdr.RedisStream.RDB.create()
+
+    data
+    |> :binary.bin_to_list()
+    |> Enum.reduce({:cont, []}, fn
+      byte, {:cont, acc} ->
+        case Vdr.RedisStream.RDB.data(parser, <<byte>>) do
+          {:ok, commands, ^parser} -> {:cont, acc ++ commands}
+          {:ok, commands} -> {:done, acc ++ commands}
+          {:error, _} = error -> error
+        end
+
+      _byte, {:error, _} = error ->
+        error
+    end)
+    |> case do
+      {:done, commands} -> {:ok, commands}
+      other -> other
+    end
+  end
+
+  # A stream with one listpack node, one consumer group, one pending entry
+  # and one consumer, laid out per stream RDB type.
+  defp stream_object(type) do
+    v1? = type == 15
+    id = <<1::64, 2::64>>
+
+    [
+      <<type>>,
+      rdb_str("stream_#{type}"),
+      [<<1>>, rdb_str(id), rdb_str(String.duplicate("L", 70))],
+      List.duplicate(<<5>>, if(v1?, do: 3, else: 8)),
+      <<1>>,
+      [rdb_str("group"), <<1, 2>>, if(v1?, do: <<>>, else: <<3>>)],
+      [<<1>>, id, <<0::64>>, <<1>>],
+      [<<1>>, rdb_str("consumer"), <<0::size(if(type == 21, do: 128, else: 64))>>],
+      [<<1>>, id]
+    ]
+  end
 
   defp parse_rdb(data) do
     parser = Vdr.RedisStream.RDB.create()
@@ -586,6 +643,42 @@ defmodule Vdr.RedisStream.RDBTest do
   end
 
   describe "RDB parser opcodes and implementation-specific types" do
+    test "skips LRU idle time and LFU frequency before a key" do
+      body = [
+        [<<248, 0x40, 0x10>>, rdb_set("lru", "1")],
+        [<<249, 200>>, rdb_set("lfu", "2")]
+      ]
+
+      expected = {:ok, [{0, {:set, "lru", "1"}}, {0, {:set, "lfu", "2"}}]}
+      assert expected == parse_rdb(rdb("REDIS0012", body))
+      assert expected == parse_rdb_bytewise(rdb("REDIS0012", body))
+    end
+
+    test "skips every stream encoding, including consumer groups" do
+      for type <- [15, 19, 21] do
+        data = rdb("REDIS0012", [stream_object(type), rdb_set("after", "1")])
+        assert {:ok, [{0, {:set, "after", "1"}}]} == parse_rdb(data)
+        assert {:ok, [{0, {:set, "after", "1"}}]} == parse_rdb_bytewise(data)
+      end
+    end
+
+    test "rejects LZF strings with impossible lengths" do
+      # Compressed length 0, and an expansion beyond what LZF can encode.
+      for lzf <- [<<0xC3, 0, 5>>, <<0xC3, 2, 0x43, 0xE8, 0, 0>>] do
+        body = [<<0>>, rdb_str("k"), lzf]
+        assert {:error, "invalid_lzf_length"} == parse_rdb(rdb("REDIS0012", body))
+      end
+    end
+
+    test "reads listpack back-lengths on both sides of the 2/3 byte boundary" do
+      # Entry sizes 16382 and 16383 (encoding + length + data).
+      big = [String.duplicate("a", 16_377), String.duplicate("b", 16_378)]
+      body = [<<20>>, rdb_str("set"), rdb_str(listpack(big ++ ["next"]))]
+
+      assert {:ok, [{0, {:sadd, "set", members}}]} = parse_rdb(rdb("REDIS0012", body))
+      assert big ++ ["next"] == members
+    end
+
     test "skips function libraries, slot info, module AUX data and module values" do
       module_items = [
         <<0x81, 0x1234::64>>,
@@ -658,6 +751,35 @@ defmodule Vdr.RedisStream.RDBTest do
           ] do
         assert {:error, "unknown_rdb_type: #{type}"} ==
                  parse_rdb(rdb(magic, [<<type>>, rdb_str("k"), <<0>>]))
+      end
+    end
+  end
+
+  describe "eviction metadata" do
+    setup do
+      on_exit(fn ->
+        {:ok, conn} = Redix.start_link(@valkey)
+        Redix.command!(conn, ["CONFIG", "SET", "maxmemory-policy", "noeviction"])
+        Redix.stop(conn)
+      end)
+    end
+
+    # LRU policies store each key's idle time in the RDB, LFU policies its
+    # access frequency.
+    for policy <- ["allkeys-lru", "allkeys-lfu"] do
+      test "does not prevent the snapshot from loading under #{policy}", %{valkey: valkey} do
+        Redix.command!(valkey, ["CONFIG", "SET", "maxmemory-policy", unquote(policy)])
+        Redix.command!(valkey, ["SET", "evictable", "value"])
+
+        id = "eviction_metadata_test_id"
+        {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+        assert_within 5000 do
+          assert :streaming == Veidrodelis.get_replication_state(vdr)
+        end
+
+        assert {:ok, "value"} == Veidrodelis.get(id, 0, "evictable")
+        Veidrodelis.stop(vdr)
       end
     end
   end
