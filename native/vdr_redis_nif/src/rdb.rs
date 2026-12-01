@@ -1523,7 +1523,8 @@ impl ParserState {
                             let score_bin = &entries[i + 1];
 
                             // Parse score
-                            args.push(score_bin.clone());
+                            let score = binary_to_float_safe(score_bin);
+                            args.push(score.to_string().into_bytes());
                             args.push(member.clone());
                             i += 2;
                         }
@@ -1581,6 +1582,21 @@ fn lzf_decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
     }
 
     Ok(output)
+}
+
+// Helper function to convert binary to float safely
+fn binary_to_float_safe(bin: &[u8]) -> f64 {
+    // Try to parse as float
+    if let Ok(s) = std::str::from_utf8(bin) {
+        if let Ok(f) = s.parse::<f64>() {
+            return f;
+        }
+        // Try as integer
+        if let Ok(i) = s.parse::<i64>() {
+            return i as f64;
+        }
+    }
+    0.0
 }
 
 // Parse intset format
