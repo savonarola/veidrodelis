@@ -455,6 +455,38 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     accept_psync(listener, "?", -1)
   end
 
+  defmodule FailingStreamingStartCallback do
+    @behaviour Vdr.RedisStream.Callback
+    def init(_), do: {:ok, nil}
+    def handle_replication_start(state), do: {:ok, state}
+    def handle_streaming_start(_), do: {:error, :boom}
+    def handle_commands(state, _commands), do: {:ok, state}
+    def handle_call(state, _), do: {:reply, :ok, state}
+    def handle_info(state, _), do: {:noreply, state}
+    def handle_destroy(_), do: :ok
+  end
+
+  test "replica stops with handle_streaming_start_failed when the callback fails" do
+    Process.flag(:trap_exit, true)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+
+    {:ok, replica} =
+      Vdr.RedisStream.Replica.start_link(
+        host: "127.0.0.1",
+        port: port,
+        callback_module: FailingStreamingStartCallback,
+        reconnect: false
+      )
+
+    socket = accept_psync(listener, "?", -1)
+    rdb = build_minimal_rdb()
+    id = String.duplicate("a", 40)
+    :ok = :gen_tcp.send(socket, ["+FULLRESYNC #{id} 0\r\n$#{byte_size(rdb)}\r\n", rdb])
+
+    assert_receive {:EXIT, ^replica, {:handle_streaming_start_failed, :boom}}, 3000
+  end
+
   defp accept_psync(listener, id, offset) do
     {:ok, socket} = :gen_tcp.accept(listener, 3000)
 

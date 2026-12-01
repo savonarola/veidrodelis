@@ -1084,7 +1084,7 @@ defmodule Vdr.RedisStream.Replica do
             {:noreply, updated}
 
           {:error, reason} ->
-            {:stop, {:callback_failed, reason}, state}
+            {:stop, reason, state}
         end
 
       {:error, reason} ->
@@ -1099,14 +1099,33 @@ defmodule Vdr.RedisStream.Replica do
   defp apply_batch(commands, %{streaming_started: true, snapshot_commands: count}, state) do
     {snapshot, live} = Enum.split(commands, count)
 
-    with {:ok, state} <- process_commands(snapshot, state),
-         {:ok, callback_state} <-
-           state.callback_module.handle_streaming_start(state.callback_state) do
-      process_commands(live, %{state | callback_state: callback_state})
+    with {:ok, state} <- apply_commands(snapshot, state),
+         {:ok, state} <- start_streaming(state) do
+      apply_commands(live, state)
     end
   end
 
-  defp apply_batch(commands, _flags, state), do: process_commands(commands, state)
+  defp apply_batch(commands, _flags, state), do: apply_commands(commands, state)
+
+  defp apply_commands(commands, state) do
+    case process_commands(commands, state) do
+      {:ok, state} -> {:ok, state}
+      {:error, reason} -> {:error, {:callback_failed, reason}}
+    end
+  end
+
+  # Called once the snapshot is fully applied, before any live command.
+  defp start_streaming(state) do
+    case state.callback_module.handle_streaming_start(state.callback_state) do
+      {:ok, callback_state} ->
+        Logger.info("handle_streaming_start callback succeeded")
+        {:ok, %{state | callback_state: callback_state}}
+
+      {:error, reason} ->
+        Logger.error("handle_streaming_start callback failed: #{inspect(reason)}")
+        {:error, {:handle_streaming_start_failed, reason}}
+    end
+  end
 
   defp process_commands([], state), do: {:ok, state}
 
