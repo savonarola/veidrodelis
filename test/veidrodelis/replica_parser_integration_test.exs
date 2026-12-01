@@ -105,6 +105,14 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       end
     end
 
+    test "raises on commands that CommandParser cannot interpret" do
+      parser = Vdr.RedisStream.Parser.create(rdb: false)
+
+      assert_raise ArgumentError, fn ->
+        Vdr.RedisStream.Parser.data(parser, resp(["INCRBY", "counter", "NaN"]))
+      end
+    end
+
     test "checks a nonzero CRC even when its trailer is split" do
       parser = Vdr.RedisStream.Parser.create()
 
@@ -155,11 +163,6 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
         parser = Vdr.RedisStream.Parser.create(rdb: false)
         assert {:error, _} = Vdr.RedisStream.Parser.data(parser, frame)
       end
-
-      parser = Vdr.RedisStream.Parser.create(rdb: false)
-
-      assert {:error, "invalid_command_arguments"} =
-               Vdr.RedisStream.Parser.data(parser, resp(["INCRBY", "counter", "NaN"]))
     end
 
     test "parses RDB bulk string header and transitions to reading state" do

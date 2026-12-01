@@ -95,12 +95,10 @@ defmodule Vdr.RedisStream.Parser do
   def data(parser, chunk) when is_reference(parser) and is_binary(chunk) do
     case Vdr.RedisStream.Nif.replica_data(parser, chunk) do
       {:ok, raw_commands, new_parser, flags} ->
-        try do
-          {:ok, Enum.map(raw_commands, &convert_command/1), new_parser, flags}
-        rescue
-          _ in [ArgumentError, FunctionClauseError, MatchError] ->
-            {:error, "invalid_command_arguments"}
-        end
+        # A command the primary accepted but CommandParser cannot parse is a
+        # bug in CommandParser. Raise instead of resyncing: a resync would hit
+        # the same command again.
+        {:ok, Enum.map(raw_commands, &convert_command/1), new_parser, flags}
 
       {:error, reason} ->
         {:error, reason}
