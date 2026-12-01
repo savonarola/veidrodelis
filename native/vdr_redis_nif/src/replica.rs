@@ -193,7 +193,9 @@ impl ParserState {
 
         let commands = rdb_parser.feed_data(&chunk)?;
         if self.rdb_bytes_read == rdb_size {
-            self.current_db = rdb_parser.finish_snapshot()?;
+            // The primary always sends SELECT before the first command after a
+            // full resync, so the snapshot's repl-stream-db field is not needed.
+            rdb_parser.finish_snapshot()?;
             self.rdb_parser = None;
             self.rdb_bulk_size = None;
             self.rdb_bytes_read = 0;

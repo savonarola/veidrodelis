@@ -72,11 +72,15 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
   describe "RDB transfer integration" do
     test "preserves command origin, selected database and offset at every packet split" do
-      aux = <<250>> <> encode_string("repl-stream-db") <> encode_string("4")
+      # repl-stream-db is ignored: the primary sends SELECT after a full resync.
+      aux = <<250>> <> encode_string("repl-stream-db") <> encode_string("7")
       <<"REDIS0012", body::binary>> = build_rdb_with_data()
       rdb = "REDIS0012" <> aux <> body
-      live = "*3\r\n$3\r\nsEt\r\n$1\r\nk\r\n$3\r\n" <> <<255, 13, 10>> <> "\r\n"
+      select = resp(["SELECT", "4"])
+      set = "*3\r\n$3\r\nsEt\r\n$1\r\nk\r\n$3\r\n" <> <<255, 13, 10>> <> "\r\n"
+      live = select <> set
       all = "$#{byte_size(rdb)}\r\n" <> rdb <> live
+      frame_ends = [0, byte_size(select), byte_size(live)]
 
       for split <- 0..byte_size(all) do
         <<first::binary-size(split), last::binary>> = all
@@ -93,8 +97,12 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
         assert [{4, {:set, "k", <<255, 13, 10>>}, _, _}] = Enum.flat_map(batches, &elem(&1, 1))
         assert Enum.count(batches, fn {_, _, f} -> f.streaming_started end) == 1
 
-        assert Enum.map(batches, fn {_, cmds, f} -> {length(cmds), f.stream_bytes} end)
-               |> Enum.all?(fn {count, bytes} -> bytes == count * byte_size(live) end)
+        # Only complete frames count towards the offset.
+        live_received = max(0, split - (byte_size(all) - byte_size(live)))
+        complete = frame_ends |> Enum.filter(&(&1 <= live_received)) |> Enum.max()
+
+        assert [complete, byte_size(live) - complete] ==
+                 Enum.map(batches, &elem(&1, 2).stream_bytes)
       end
     end
 

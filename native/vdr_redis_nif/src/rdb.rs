@@ -121,7 +121,6 @@ struct ParserState {
     buffer: BytesMut,
     parse_state: ParseState,
     current_db: u32,
-    stream_db: u32,
     valkey_format: bool,
     has_checksum: bool,
     checksum: crc::Digest<'static, u64>,
@@ -154,7 +153,6 @@ impl RDBParser {
                 buffer: BytesMut::new(),
                 parse_state: ParseState::Magic(0),
                 current_db: 0,
-                stream_db: 0,
                 valkey_format: false,
                 has_checksum: true,
                 checksum: RDB_CRC.digest(),
@@ -166,12 +164,11 @@ impl RDBParser {
         }
     }
 
-    pub(crate) fn finish_snapshot(&self) -> Result<u32, String> {
-        let state = self.state.borrow();
-        if !state.finished {
+    pub(crate) fn finish_snapshot(&self) -> Result<(), String> {
+        if !self.state.borrow().finished {
             return Err("incomplete_rdb".into());
         }
-        Ok(state.stream_db)
+        Ok(())
     }
 
     pub(crate) fn feed_data(&self, data: &[u8]) -> Result<Vec<RawCommand>, String> {
@@ -517,17 +514,8 @@ impl ParserState {
                 }
 
                 // Now consume both strings
-                let key = self.load_string()?;
-                let value = self.load_string()?;
-                if key.as_deref() == Some(b"repl-stream-db".as_slice())
-                    && value.as_deref() != Some(b"-1".as_slice())
-                {
-                    self.stream_db = value
-                        .as_deref()
-                        .and_then(|v| std::str::from_utf8(v).ok())
-                        .and_then(|v| v.parse().ok())
-                        .ok_or("invalid_stream_db")?;
-                }
+                let _ = self.load_string()?;
+                let _ = self.load_string()?;
                 self.parse_state = ParseState::Opcode;
                 Ok(Some(Vec::new()))
             }
