@@ -335,6 +335,114 @@ defmodule Vdr.RedisStream.RDBTest do
     end
   end
 
+  # Writes collections past every listpack/intset limit and values large enough to
+  # need 32-bit RDB lengths, LZF compression, plain quicklist nodes and many TCP
+  # segments. Returns {key, type, allowed_encodings} for verification.
+  defp write_large_entries(valkey, prefix) do
+    key = &(prefix <> &1)
+    members = for i <- 1..1000, do: "member:#{i}"
+    big_member = String.duplicate("m", 20_000)
+    long_key = key.(String.duplicate("k", 10_000))
+
+    commands = [
+      ["SADD", key.("set_strings") | [big_member | members]],
+      ["SADD", key.("set_ints") | Enum.map(-300..300, &Integer.to_string(&1 * 1000))],
+      ["HSET", key.("hash") | Enum.flat_map(members, &[&1, "value:" <> &1])],
+      ["HSET", key.("hash_big_value"), "field", :crypto.strong_rand_bytes(100_000)],
+      ["ZADD", key.("zset") | Enum.flat_map(1..1000, &["#{&1 / 8}", "member:#{&1}"])],
+      ["ZADD", key.("zset"), "-1.5e300", big_member],
+      ["RPUSH", key.("list") | Enum.map(1..20_000, &"item:#{&1}")],
+      ["RPUSH", key.("list_plain_nodes") | Enum.map(1..3, &String.duplicate("#{&1}", 20_000))],
+      ["SET", key.("string_random"), :crypto.strong_rand_bytes(2_000_000)],
+      ["SET", key.("string_compressible"), String.duplicate("abc", 700_000)],
+      ["SET", long_key, "value_of_long_key"]
+    ]
+
+    Redix.pipeline!(valkey, commands, timeout: 30_000)
+
+    [
+      {key.("set_strings"), :set, "hashtable"},
+      {key.("set_ints"), :set, "hashtable"},
+      {key.("hash"), :hash, "hashtable"},
+      {key.("hash_big_value"), :hash, "hashtable"},
+      {key.("zset"), :zset, ["skiplist", "btree"]},
+      {key.("list"), :list, "quicklist"},
+      {key.("list_plain_nodes"), :list, "quicklist"},
+      {key.("string_random"), :string, "raw"},
+      {key.("string_compressible"), :string, "raw"},
+      {long_key, :string, ["embstr", "raw"]}
+    ]
+  end
+
+  defp assert_large_entries_replicated(valkey, id, entries) do
+    for {key, type, encodings} <- entries do
+      assert Redix.command!(valkey, ["OBJECT", "ENCODING", key]) in List.wrap(encodings)
+      assert expected_value(valkey, type, key) == replicated_value(id, type, key)
+    end
+  end
+
+  defp expected_value(valkey, :string, key), do: Redix.command!(valkey, ["GET", key])
+
+  defp expected_value(valkey, :list, key),
+    do: Redix.command!(valkey, ["LRANGE", key, "0", "-1"], timeout: 30_000)
+
+  defp expected_value(valkey, :set, key),
+    do: MapSet.new(Redix.command!(valkey, ["SMEMBERS", key]))
+
+  defp expected_value(valkey, :hash, key) do
+    Redix.command!(valkey, ["HGETALL", key])
+    |> Enum.chunk_every(2)
+    |> Map.new(fn [field, value] -> {field, value} end)
+  end
+
+  defp expected_value(valkey, :zset, key) do
+    Redix.command!(valkey, ["ZRANGE", key, "0", "-1", "WITHSCORES"])
+    |> Enum.chunk_every(2)
+    |> Enum.map(fn [member, score] -> {member, parse_score(score)} end)
+  end
+
+  defp replicated_value(id, :string, key), do: unwrap(Veidrodelis.get(id, 0, key))
+  defp replicated_value(id, :list, key), do: unwrap(Veidrodelis.lrange(id, 0, key, 0, -1))
+  defp replicated_value(id, :set, key), do: MapSet.new(unwrap(Veidrodelis.smembers(id, 0, key)))
+  defp replicated_value(id, :hash, key), do: Map.new(unwrap(Veidrodelis.hgetall(id, 0, key)))
+  defp replicated_value(id, :zset, key), do: unwrap(Veidrodelis.zrange(id, 0, key, 0, -1))
+
+  defp unwrap({:ok, value}), do: value
+
+  defp parse_score(score) do
+    {value, ""} = Float.parse(score)
+    value
+  end
+
+  describe "large entries" do
+    @tag timeout: 120_000
+    test "replicates large keys, values and collections from snapshot and stream", %{
+      valkey: valkey
+    } do
+      snapshot_entries = write_large_entries(valkey, "snap:")
+
+      id = "large_entries_test_id"
+      {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+      assert_within 30_000 do
+        assert :streaming == Veidrodelis.get_replication_state(vdr)
+      end
+
+      assert_large_entries_replicated(valkey, id, snapshot_entries)
+
+      stream_entries = write_large_entries(valkey, "live:")
+
+      assert_within 30_000 do
+        {last_key, :string, _} = List.last(stream_entries)
+        assert {:ok, "value_of_long_key"} == Veidrodelis.get(id, 0, last_key)
+      end
+
+      assert_large_entries_replicated(valkey, id, stream_entries)
+
+      Veidrodelis.stop(vdr)
+    end
+  end
+
   describe "RDB parser streaming API" do
     test "requires checksum after EOF" do
       # Create minimal valid RDB (header + EOF + 8-byte checksum)
