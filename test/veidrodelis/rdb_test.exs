@@ -410,7 +410,9 @@ defmodule Vdr.RedisStream.RDBTest do
 
   describe "RDB parser handles unsupported types" do
     @tag timeout: 30_000
-    test "gracefully skips unsupported data types like streams and HLL", %{valkey: valkey} do
+    test "skips streams and preserves surrounding keys, including binary strings", %{
+      valkey: valkey
+    } do
       # First, create some supported data
       Redix.command!(valkey, ["SET", "supported_string", "this_should_be_replicated"])
       Redix.command!(valkey, ["HSET", "supported_hash", "field1", "value1"])
@@ -445,9 +447,10 @@ defmodule Vdr.RedisStream.RDBTest do
       assert {:ok, nil} == Veidrodelis.get(id, 0, "test_stream")
       assert {:ok, nil} == Veidrodelis.get(id, 0, "test_stream_cg")
 
-      assert {:ok, nil} == Veidrodelis.get(id, 0, "test_hll")
-
-      assert {:ok, nil} == Veidrodelis.get(id, 0, "test_bitmap")
+      # HyperLogLogs and bitmaps are stored as ordinary RDB strings.
+      for key <- ["test_hll", "test_bitmap"] do
+        assert {:ok, Redix.command!(valkey, ["GET", key])} == Veidrodelis.get(id, 0, key)
+      end
 
       Veidrodelis.stop(vdr)
     end

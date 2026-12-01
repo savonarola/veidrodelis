@@ -24,6 +24,7 @@ defmodule Vdr.RedisStream.Parser do
     * `:rdb` - Boolean, default `true`. If `false`, the parser starts in streaming mode
       without expecting RDB data. Use `rdb: false` for partial resync scenarios where
       no RDB snapshot will be transferred.
+    * `:db` - Selected database when resuming an existing stream. Defaults to zero.
 
   ## Returns
 
@@ -37,7 +38,7 @@ defmodule Vdr.RedisStream.Parser do
     # skip_rdb is the inverse of rdb
     skip_rdb = not rdb
 
-    Vdr.RedisStream.Nif.do_replica_create(skip_rdb)
+    Vdr.RedisStream.Nif.do_replica_create(skip_rdb, Keyword.get(opts, :db, 0))
   end
 
   @typedoc """
@@ -45,8 +46,19 @@ defmodule Vdr.RedisStream.Parser do
 
   - `:ping` - `true` if a PING command was encountered during parsing
   - `:replconf_getack` - `true` if a REPLCONF GETACK command was encountered during parsing
+  - `:snapshot_commands` - number of leading commands from the snapshot in this batch
+  - `:streaming_started` - `true` when the snapshot finished in this batch
+  - `:stream_bytes` - consumed stream bytes, including previously buffered bytes when a frame completes
+  - `:current_db` - selected database at that stream position
   """
-  @type flags :: %{ping: boolean(), replconf_getack: boolean()}
+  @type flags :: %{
+          ping: boolean(),
+          replconf_getack: boolean(),
+          snapshot_commands: non_neg_integer(),
+          streaming_started: boolean(),
+          stream_bytes: non_neg_integer(),
+          current_db: non_neg_integer()
+        }
 
   @doc """
   Feed a chunk of binary data to the replica parser.
@@ -64,12 +76,12 @@ defmodule Vdr.RedisStream.Parser do
   ## Returns
 
     * `{:ok, commands, new_parser, flags}` - Successfully processed chunk, returns parsed commands (may be empty)
-    * `{:error, reason}` - Parsing failed
+    * `{:error, reason}` - Parsing failed; discard the parser and resynchronize.
 
   Commands are tuples: `{db, command_tuple, raw_command, affected_keys}` where:
   - `db` is the database number
   - `command_tuple` is a parsed command tuple (e.g., `{:set, key, value}`)
-  - `raw_command` is the raw command tuple `{:generic, args}` for logging/debugging
+  - `raw_command` is the list `[name | args]` of original binary arguments
   - `affected_keys` is a list of keys affected by this command
 
   The flags map contains:
@@ -83,27 +95,25 @@ defmodule Vdr.RedisStream.Parser do
   def data(parser, chunk) when is_reference(parser) and is_binary(chunk) do
     case Vdr.RedisStream.Nif.replica_data(parser, chunk) do
       {:ok, raw_commands, new_parser, flags} ->
-        # More data needed, convert commands
-        commands = convert_commands(raw_commands)
-        {:ok, commands, new_parser, flags}
+        try do
+          {:ok, Enum.map(raw_commands, &convert_command/1), new_parser, flags}
+        rescue
+          _ in [ArgumentError, FunctionClauseError, MatchError] ->
+            {:error, "invalid_command_arguments"}
+        end
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  defp convert_commands(raw_commands) do
-    Enum.map(raw_commands, &convert_command/1)
-  end
-
   defp convert_command({db, name, args})
        when is_integer(db) and is_binary(name) and is_list(args) do
-    # Delegate to CommandParser for parsing
-    {:ok, command, affected_keys} = CommandParser.parse([name | args])
-
-    # Always create the raw generic command tuple from original args
     raw_command = [name | args]
 
-    {db, command, raw_command, affected_keys}
+    case CommandParser.parse([String.upcase(name, :ascii) | args]) do
+      {:ok, {:generic, _}, keys} -> {db, {:generic, raw_command}, raw_command, keys}
+      {:ok, command, keys} -> {db, command, raw_command, keys}
+    end
   end
 end

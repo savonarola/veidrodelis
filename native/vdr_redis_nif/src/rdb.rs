@@ -5,7 +5,11 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::atoms;
 
+const RDB_CRC: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_REDIS);
+
 // RDB Opcodes
+const RDB_OPCODE_IDLE: u8 = 248;
+const RDB_OPCODE_FREQ: u8 = 249;
 const RDB_OPCODE_AUX: u8 = 250;
 const RDB_OPCODE_RESIZEDB: u8 = 251;
 const RDB_OPCODE_EXPIRETIME_MS: u8 = 252;
@@ -17,9 +21,14 @@ const RDB_OPCODE_EOF: u8 = 255;
 // RDB types for modern Redis (>=7.2) and Valkey
 // Core data types: strings, lists, sets, sorted sets, hashes
 const RDB_TYPE_STRING: u8 = 0;
+const RDB_TYPE_LIST: u8 = 1;
+const RDB_TYPE_SET: u8 = 2;
 const RDB_TYPE_HASH: u8 = 4;
 const RDB_TYPE_ZSET_2: u8 = 5;
 const RDB_TYPE_SET_INTSET: u8 = 11;
+const RDB_TYPE_STREAM: u8 = 15;
+const RDB_TYPE_STREAM_2: u8 = 19;
+const RDB_TYPE_STREAM_3: u8 = 21;
 const RDB_TYPE_HASH_LISTPACK: u8 = 16;
 const RDB_TYPE_ZSET_LISTPACK: u8 = 17;
 const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18;
@@ -66,6 +75,10 @@ struct ParserState {
     buffer: BytesMut,
     parse_state: ParseState,
     current_db: u32,
+    stream_db: u32,
+    has_checksum: bool,
+    checksum: crc::Digest<'static, u64>,
+    checksum_enabled: bool,
     expire_ms: Option<u64>,
     finished: bool,
     saved_key: Vec<u8>, // Temporary storage for key when parsing value
@@ -94,11 +107,23 @@ impl RDBParser {
                 buffer: BytesMut::new(),
                 parse_state: ParseState::Magic(0),
                 current_db: 0,
+                stream_db: 0,
+                has_checksum: true,
+                checksum: RDB_CRC.digest(),
+                checksum_enabled: false,
                 expire_ms: None,
                 finished: false,
                 saved_key: Vec::new(),
             }),
         }
+    }
+
+    pub(crate) fn finish_snapshot(&self) -> Result<u32, String> {
+        let state = self.state.borrow();
+        if !state.finished {
+            return Err("incomplete_rdb".into());
+        }
+        Ok(state.stream_db)
     }
 
     pub(crate) fn feed_data(&self, data: &[u8]) -> Result<Vec<RawCommand>, String> {
@@ -139,6 +164,16 @@ impl RDBParser {
 
         log::debug!("feed_data, buf size: {:?}", state.buffer.len());
 
+        if state.finished && !state.buffer.is_empty() {
+            return Err("trailing_rdb_data".into());
+        }
+        state.checksum.update(data);
+        // Redis appends the CRC little-endian: the CRC of the complete file
+        // (including that trailer) has zero residue. An all-zero trailer
+        // explicitly disables checksum verification.
+        if state.finished && state.checksum_enabled && state.checksum.clone().finalize() != 0 {
+            return Err("invalid_rdb_checksum".into());
+        }
         Ok(commands)
     }
 }
@@ -198,6 +233,7 @@ impl ParserState {
             if !(1..=12).contains(&version) {
                 return Err("unsupported_version".to_string());
             }
+            self.has_checksum = version >= 5;
         } else if &magic_version[0..6] == b"VALKEY" {
             // Valkey format: VALKEY080, etc (3-digit version)
             let version_str =
@@ -227,8 +263,7 @@ impl ParserState {
             return Ok(None);
         }
 
-        // Consume the checksum (we don't verify it currently)
-        self.buffer_advance(8);
+        self.checksum_enabled = self.buffer.get_u64_le() != 0;
         self.finished = true;
         self.parse_state = ParseState::Finished;
         Ok(None)
@@ -246,11 +281,18 @@ impl ParserState {
 
         match opcode {
             RDB_OPCODE_EOF => {
+                if !self.has_checksum {
+                    self.finished = true;
+                    self.parse_state = ParseState::Finished;
+                    return Ok(None);
+                }
                 // After EOF, there's an 8-byte CRC64 checksum
                 self.parse_state = ParseState::WaitingChecksum;
                 self.parse_next()
             }
-            RDB_OPCODE_SELECTDB
+            RDB_OPCODE_IDLE
+            | RDB_OPCODE_FREQ
+            | RDB_OPCODE_SELECTDB
             | RDB_OPCODE_RESIZEDB
             | RDB_OPCODE_AUX
             | RDB_OPCODE_EXPIRETIME
@@ -280,11 +322,26 @@ impl ParserState {
 
     fn process_opcode(&mut self, opcode: u8) -> Result<Option<Vec<RawCommand>>, String> {
         match opcode {
+            RDB_OPCODE_IDLE => {
+                if self.load_length()?.is_none() {
+                    return Ok(None);
+                }
+                self.parse_state = ParseState::Opcode;
+                Ok(Some(Vec::new()))
+            }
+            RDB_OPCODE_FREQ => {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                self.buffer.advance(1);
+                self.parse_state = ParseState::Opcode;
+                Ok(Some(Vec::new()))
+            }
             RDB_OPCODE_SELECTDB => match self.load_length()? {
                 Some(db_num) => {
-                    self.current_db = db_num as u32;
+                    self.current_db = u32::try_from(db_num).map_err(|_| "invalid_database")?;
                     self.parse_state = ParseState::Opcode;
-                    self.parse_next()
+                    Ok(Some(Vec::new()))
                 }
                 None => Ok(None),
             },
@@ -303,7 +360,7 @@ impl ParserState {
                 let _ = self.load_length()?;
                 let _ = self.load_length()?;
                 self.parse_state = ParseState::Opcode;
-                self.parse_next()
+                Ok(Some(Vec::new()))
             }
             RDB_OPCODE_AUX => {
                 // Peek at both strings to ensure we have all data
@@ -321,10 +378,19 @@ impl ParserState {
                 }
 
                 // Now consume both strings
-                let _ = self.load_string()?;
-                let _ = self.load_string()?;
+                let key = self.load_string()?;
+                let value = self.load_string()?;
+                if key.as_deref() == Some(b"repl-stream-db".as_slice())
+                    && value.as_deref() != Some(b"-1".as_slice())
+                {
+                    self.stream_db = value
+                        .as_deref()
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("invalid_stream_db")?;
+                }
                 self.parse_state = ParseState::Opcode;
-                self.parse_next()
+                Ok(Some(Vec::new()))
             }
             RDB_OPCODE_EXPIRETIME => {
                 if self.buffer.len() < 4 {
@@ -333,7 +399,7 @@ impl ParserState {
                 let expire_sec = self.buffer.get_u32_le();
                 self.expire_ms = Some(expire_sec as u64 * 1000);
                 self.parse_state = ParseState::Opcode;
-                self.parse_next()
+                Ok(Some(Vec::new()))
             }
             RDB_OPCODE_EXPIRETIME_MS => {
                 if self.buffer.len() < 8 {
@@ -342,7 +408,7 @@ impl ParserState {
                 let expire_ms = self.buffer.get_u64_le();
                 self.expire_ms = Some(expire_ms);
                 self.parse_state = ParseState::Opcode;
-                self.parse_next()
+                Ok(Some(Vec::new()))
             }
             _ => Err("unknown_opcode".to_string()),
         }
@@ -362,23 +428,9 @@ impl ParserState {
 
         // Calculate how much data we need for this entire value
         // If we don't have it all, wait for more data to avoid partial consumption
-        let total_size = match self.calculate_value_size(value_type, 0) {
-            Ok(Some(size)) => size,
-            Ok(None) => return Ok(None), // Not enough data to determine size
-            Err(e) => {
-                // Unknown type or other error - skip this value
-                log::warn!(
-                    "parse_value: cannot parse value type {} for key {:?}: {}",
-                    value_type,
-                    String::from_utf8_lossy(&self.saved_key),
-                    e
-                );
-                // Clear state and move to next opcode
-                self.expire_ms = None;
-                self.saved_key.clear();
-                self.parse_state = ParseState::Opcode;
-                return Ok(Some(Vec::new())); // Return empty commands
-            }
+        let total_size = match self.calculate_value_size(value_type, 0)? {
+            Some(size) => size,
+            None => return Ok(None),
         };
 
         if self.buffer.len() < total_size {
@@ -390,6 +442,18 @@ impl ParserState {
             return Ok(None); // Wait for complete value data
         }
 
+        if matches!(
+            value_type,
+            RDB_TYPE_STREAM | RDB_TYPE_STREAM_2 | RDB_TYPE_STREAM_3
+        ) {
+            // Streams are not projected. Consume the entire object, including its
+            // consumer groups, before looking for another opcode.
+            self.buffer.advance(total_size);
+            self.expire_ms = None;
+            self.saved_key.clear();
+            self.parse_state = ParseState::Opcode;
+            return Ok(Some(Vec::new()));
+        }
         let key = self.saved_key.clone();
         match self.load_object(value_type, &key)? {
             Some(mut commands) => {
@@ -422,6 +486,9 @@ impl ParserState {
     // Returns None if we don't have enough data to determine the size
     fn calculate_value_size(&self, value_type: u8, offset: usize) -> Result<Option<usize>, String> {
         match value_type {
+            RDB_TYPE_STREAM | RDB_TYPE_STREAM_2 | RDB_TYPE_STREAM_3 => {
+                self.stream_size(value_type, offset)
+            }
             RDB_TYPE_STRING => {
                 // Just need the string data
                 self.calculate_string_size(offset)
@@ -448,7 +515,7 @@ impl ParserState {
                 }
                 Ok(Some(total))
             }
-            RDB_TYPE_HASH => {
+            RDB_TYPE_LIST | RDB_TYPE_SET | RDB_TYPE_HASH => {
                 // Length + N * (field string + value string)
                 let (count, len_bytes) = match self.peek_length_at(offset)? {
                     Some(v) => v,
@@ -466,7 +533,10 @@ impl ParserState {
                         }
                         None => return Ok(None),
                     }
-                    // Value
+                    if value_type != RDB_TYPE_HASH {
+                        continue;
+                    }
+                    // Hash value
                     match self.calculate_string_size(current_offset)? {
                         Some(size) => {
                             total += size;
@@ -552,6 +622,57 @@ impl ParserState {
         }
     }
 
+    fn stream_size(&self, version: u8, start: usize) -> Result<Option<usize>, String> {
+        let mut pos = start;
+        macro_rules! length {
+            () => {{
+                let Some((value, bytes)) = self.peek_length_at(pos)? else {
+                    return Ok(None);
+                };
+                pos += bytes;
+                value
+            }};
+        }
+        macro_rules! string {
+            () => {{
+                let Some(size) = self.calculate_string_size(pos)? else {
+                    return Ok(None);
+                };
+                pos += size;
+            }};
+        }
+        for _ in 0..length!() {
+            string!(); // radix key
+            string!(); // listpack
+        }
+        // Length and last ID. Version 2 adds first ID, max deleted ID and entries added.
+        for _ in 0..if version == RDB_TYPE_STREAM { 3 } else { 8 } {
+            length!();
+        }
+        for _ in 0..length!() {
+            string!(); // group name
+            length!(); // last delivered ID (ms, sequence)
+            length!();
+            if version != RDB_TYPE_STREAM {
+                length!(); // entries read
+            }
+            for _ in 0..length!() {
+                pos += 24; // pending ID and delivery timestamp
+                length!(); // delivery count
+            }
+            for _ in 0..length!() {
+                string!(); // consumer name
+                pos += if version == RDB_TYPE_STREAM_3 { 16 } else { 8 };
+                let pending = length!();
+                if pending > ((self.buffer.len() - pos) / 16) as u64 {
+                    return Ok(None);
+                }
+                pos += pending as usize * 16;
+            }
+        }
+        Ok(Some(pos - start))
+    }
+
     // Calculate size needed for a string at given offset
     fn calculate_string_size(&self, offset: usize) -> Result<Option<usize>, String> {
         if offset >= self.buffer.len() {
@@ -578,26 +699,21 @@ impl ParserState {
                         Some(v) => v,
                         None => return Ok(None),
                     };
-                    1 + clen_bytes + ulen_bytes + clen as usize
+                    checked_string_size(1 + clen_bytes + ulen_bytes, clen)?
                 }
                 _ => {
-                    // Unknown special encoding - treat as "not enough data"
-                    log::trace!(
-                        "calculate_string_size: unknown special encoding 0x{:02X} at offset {}",
-                        first,
-                        offset
-                    );
-                    return Ok(None);
+                    return Err("unknown_string_encoding".into());
                 }
             };
-            Ok(Some(size))
+            Ok((size <= self.buffer.len() - offset).then_some(size))
         } else {
             // Regular string
             let (str_len, len_bytes) = match self.peek_length_at(offset)? {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            Ok(Some(len_bytes + str_len as usize))
+            let size = checked_string_size(len_bytes, str_len)?;
+            Ok((size <= self.buffer.len() - offset).then_some(size))
         }
     }
 
@@ -682,7 +798,7 @@ impl ParserState {
                     peek_cursor += clen_bytes;
 
                     // Peek at uncompressed length
-                    let (_ulen, ulen_bytes) = match self.peek_length_at(peek_cursor)? {
+                    let (ulen, ulen_bytes) = match self.peek_length_at(peek_cursor)? {
                         Some((len, bytes_used)) => (len, bytes_used),
                         None => {
                             log::trace!("load_string, RDB_ENC_LZF, not enough data");
@@ -692,17 +808,24 @@ impl ParserState {
                     peek_cursor += ulen_bytes;
 
                     // Check if we have all the compressed data
-                    if self.buffer.len() < peek_cursor + clen as usize {
+                    if self.buffer.len() < checked_string_size(peek_cursor, clen)? {
                         log::trace!("load_string, RDB_ENC_LZF, not enough data");
                         return Ok(None);
                     }
 
                     // Now we know we have everything - consume bytes
-                    self.buffer_advance(1); // encoding byte
-                    let clen_actual = self.load_length()?.unwrap(); // comp len
-                    let ulen_actual = self.load_length()?.unwrap(); // uncomp len
-                    let compressed = self.buffer.split_to(clen_actual as usize);
-                    let decompressed = lzf_decompress(&compressed, ulen_actual as usize)?;
+                    // The native LZF API takes unsigned 32-bit sizes. A single
+                    // back-reference cannot produce more than 264 bytes.
+                    if clen == 0
+                        || clen > u32::MAX as u64
+                        || ulen > u32::MAX as u64
+                        || ulen > clen * 264
+                    {
+                        return Err("invalid_lzf_length".into());
+                    }
+                    self.buffer_advance(peek_cursor);
+                    let compressed = self.buffer.split_to(clen as usize);
+                    let decompressed = lzf_decompress(&compressed, ulen as usize)?;
                     log::debug!(
                         "load_string, RDB_ENC_LZF, decompressed: {}",
                         String::from_utf8_lossy(&decompressed)
@@ -710,14 +833,13 @@ impl ParserState {
                     Ok(Some(decompressed))
                 }
                 _ => {
-                    // Unknown special encoding - log and return None
                     log::trace!(
                         "load_string: unknown special encoding 0x{:02X} (enc_type={}, subtype={})",
                         first,
                         enc_type,
                         enc_subtype
                     );
-                    Ok(None)
+                    Err("unknown_string_encoding".into())
                 }
             }
         } else {
@@ -731,7 +853,7 @@ impl ParserState {
             };
 
             // Check if we have enough data for the entire string
-            if self.buffer.len() < len_bytes + len as usize {
+            if self.buffer.len() < checked_string_size(len_bytes, len)? {
                 log::trace!("load_string, regular string, not enough data");
                 return Ok(None);
             }
@@ -829,6 +951,23 @@ impl ParserState {
 
         let result = match value_type {
             RDB_TYPE_STRING => self.load_string_value(key),
+            RDB_TYPE_LIST | RDB_TYPE_SET => {
+                let count = self.load_length()?.ok_or("missing_collection_length")?;
+                let mut args = vec![key.to_vec()];
+                for _ in 0..count {
+                    args.push(self.load_string()?.ok_or("missing_collection_element")?);
+                }
+                let name: &[u8] = if value_type == RDB_TYPE_LIST {
+                    b"RPUSH"
+                } else {
+                    b"SADD"
+                };
+                Ok(Some(vec![RawCommand::with_args(
+                    self.current_db,
+                    name,
+                    args,
+                )]))
+            }
             RDB_TYPE_ZSET_2 => self.load_zset2_value(key),
             RDB_TYPE_HASH => self.load_hash_value(key),
             RDB_TYPE_LIST_QUICKLIST_2 => self.load_quicklist2_value(key),
@@ -970,23 +1109,17 @@ impl ParserState {
                     self.buffer.advance(1);
 
                     match self.load_string()? {
+                        Some(value) if container_type == 1 => all_values.push(value),
+                        Some(_) if container_type != 2 => {
+                            return Err("invalid_quicklist_container".into())
+                        }
                         Some(listpack_bin) => {
                             log::debug!(
                                 "load_quicklist2_value: parsing listpack {} with len={}",
                                 i,
                                 listpack_bin.len()
                             );
-                            match parse_listpack(&listpack_bin) {
-                                Ok(entries) => {
-                                    log::debug!(
-                                        "load_quicklist2_value: listpack {} has {} entries",
-                                        i,
-                                        entries.len()
-                                    );
-                                    all_values.extend(entries);
-                                }
-                                Err(e) => return Err(e),
-                            }
+                            all_values.extend(parse_listpack(&listpack_bin)?);
                         }
                         None => return Ok(None),
                     }
@@ -1201,8 +1334,7 @@ impl ParserState {
                             let score_bin = &entries[i + 1];
 
                             // Parse score
-                            let score = binary_to_float_safe(score_bin);
-                            args.push(score.to_string().into_bytes());
+                            args.push(score_bin.clone());
                             args.push(member.clone());
                             i += 2;
                         }
@@ -1223,7 +1355,13 @@ impl ParserState {
     }
 }
 
-// LZF decompression using existing C function
+fn checked_string_size(header: usize, length: u64) -> Result<usize, String> {
+    usize::try_from(length)
+        .ok()
+        .and_then(|len| header.checked_add(len))
+        .ok_or_else(|| "invalid_string_length".into())
+}
+
 fn lzf_decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     extern "C" {
         fn lzf_decompress(
@@ -1254,21 +1392,6 @@ fn lzf_decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
     }
 
     Ok(output)
-}
-
-// Helper function to convert binary to float safely
-fn binary_to_float_safe(bin: &[u8]) -> f64 {
-    // Try to parse as float
-    if let Ok(s) = std::str::from_utf8(bin) {
-        if let Ok(f) = s.parse::<f64>() {
-            return f;
-        }
-        // Try as integer
-        if let Ok(i) = s.parse::<i64>() {
-            return i as f64;
-        }
-    }
-    0.0
 }
 
 // Parse intset format
@@ -1339,11 +1462,11 @@ fn parse_intset(data: &[u8]) -> Result<Vec<i64>, String> {
 fn calculate_backlen_size(entry_size: usize) -> usize {
     if entry_size <= 127 {
         1
-    } else if entry_size <= 16383 {
+    } else if entry_size < 16383 {
         2
-    } else if entry_size <= 2_097_151 {
+    } else if entry_size < 2_097_151 {
         3
-    } else if entry_size <= 268_435_455 {
+    } else if entry_size < 268_435_455 {
         4
     } else {
         5
@@ -1359,7 +1482,9 @@ fn parse_listpack(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
     let mut buf = BytesMut::from(data);
 
-    let _total_bytes = buf.get_u32_le();
+    if buf.get_u32_le() as usize != data.len() {
+        return Err("invalid_listpack_size".into());
+    }
     let num_entries = buf.get_u16_le();
     log::debug!(
         "parse_listpack: listpack header reports {} entries",
@@ -1368,28 +1493,12 @@ fn parse_listpack(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
     let mut entries = Vec::new();
 
-    for i in 0..num_entries {
-        if buf.is_empty() {
-            log::warn!("parse_listpack: buffer empty after {} entries", i);
-            break;
-        }
-
-        // Check for end marker
-        if buf[0] == 0xFF {
-            log::trace!("parse_listpack: end marker found after {} entries", i);
-            break;
-        }
-
-        match parse_listpack_entry(&mut buf) {
-            Ok(entry) => {
-                log::trace!("parse_listpack: entry {} len={}", i, entry.len());
-                entries.push(entry);
-            }
-            Err(e) => {
-                log::error!("parse_listpack: error parsing entry {}: {:?}", i, e);
-                return Err(e);
-            }
-        }
+    while !buf.is_empty() && buf[0] != 0xff {
+        entries.push(parse_listpack_entry(&mut buf)?);
+    }
+    if buf.as_ref() != [0xff] || (num_entries != u16::MAX && entries.len() != num_entries as usize)
+    {
+        return Err("invalid_listpack_end".into());
     }
 
     log::debug!("parse_listpack: parsed {} entries", entries.len());
@@ -1430,7 +1539,7 @@ fn parse_listpack_entry(buf: &mut BytesMut) -> Result<Vec<u8>, String> {
                 }
                 0xC0 => {
                     match enc & 0xF0 {
-                        0xC0 => {
+                        0xC0 | 0xD0 => {
                             // 13-bit signed integer
                             if buf.len() < 2 {
                                 return Err("listpack_entry_int_too_short".to_string());
@@ -1449,21 +1558,6 @@ fn parse_listpack_entry(buf: &mut BytesMut) -> Result<Vec<u8>, String> {
                             );
                             buf.advance(1); // Skip backlen
                             Ok(signed_val.to_string().into_bytes())
-                        }
-                        0xD0 => {
-                            // 16-bit string
-                            if buf.len() < 2 {
-                                return Err("listpack_entry_string_too_short".to_string());
-                            }
-                            let len = buf.get_u16() as usize;
-                            log::trace!("parse_listpack_entry: 16-bit string len={}", len);
-                            let backlen_size = calculate_backlen_size(3 + len);
-                            if buf.len() < len + backlen_size {
-                                return Err("listpack_entry_string_too_short".to_string());
-                            }
-                            let data = buf.split_to(len).to_vec();
-                            buf.advance(backlen_size);
-                            Ok(data)
                         }
                         0xE0 => {
                             // 12-bit string

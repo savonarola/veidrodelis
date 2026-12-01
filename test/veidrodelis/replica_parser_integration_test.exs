@@ -71,17 +71,108 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   end
 
   describe "RDB transfer integration" do
+    test "preserves command origin, selected database and offset at every packet split" do
+      aux = <<250>> <> encode_string("repl-stream-db") <> encode_string("4")
+      <<"REDIS0012", body::binary>> = build_rdb_with_data()
+      rdb = "REDIS0012" <> aux <> body
+      live = "*3\r\n$3\r\nsEt\r\n$1\r\nk\r\n$3\r\n" <> <<255, 13, 10>> <> "\r\n"
+      all = "$#{byte_size(rdb)}\r\n" <> rdb <> live
+
+      for split <- 0..byte_size(all) do
+        <<first::binary-size(split), last::binary>> = all
+        parser = Vdr.RedisStream.Parser.create()
+
+        batches =
+          for chunk <- [first, last] do
+            {:ok, commands, ^parser, flags} = Vdr.RedisStream.Parser.data(parser, chunk)
+            {snapshot, stream} = Enum.split(commands, flags.snapshot_commands)
+            {snapshot, stream, flags}
+          end
+
+        assert [{0, {:set, "test", "data"}, _, _}] = Enum.flat_map(batches, &elem(&1, 0))
+        assert [{4, {:set, "k", <<255, 13, 10>>}, _, _}] = Enum.flat_map(batches, &elem(&1, 1))
+        assert Enum.count(batches, fn {_, _, f} -> f.streaming_started end) == 1
+
+        assert Enum.map(batches, fn {_, cmds, f} -> {length(cmds), f.stream_bytes} end)
+               |> Enum.all?(fn {count, bytes} -> bytes == count * byte_size(live) end)
+      end
+    end
+
+    test "rejects a snapshot whose declared end does not match EOF and checksum" do
+      for rdb <- ["REDIS0012" <> <<255, 0>>, build_minimal_rdb() <> <<0>>] do
+        parser = Vdr.RedisStream.Parser.create()
+        assert {:error, _} = Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
+      end
+    end
+
+    test "checks a nonzero CRC even when its trailer is split" do
+      parser = Vdr.RedisStream.Parser.create()
+
+      assert {:ok, [], ^parser, _} =
+               Vdr.RedisStream.Parser.data(parser, "$18\r\nREDIS0012" <> <<255, 1, 0, 0, 0>>)
+
+      assert {:error, "invalid_rdb_checksum"} =
+               Vdr.RedisStream.Parser.data(parser, <<0, 0, 0, 0>>)
+    end
+
+    test "decodes ordinary collections and mixed plain and packed quicklist nodes" do
+      # Packed entry 0xdfff is the signed 13-bit integer -1.
+      packed = <<10::little-32, 1::little-16, 0xDF, 0xFF, 2, 0xFF>>
+
+      objects = [
+        <<1>>,
+        encode_string("list"),
+        <<2>>,
+        encode_string("one"),
+        encode_string("two"),
+        <<2>>,
+        encode_string("set"),
+        <<1>>,
+        encode_string("member"),
+        <<18>>,
+        encode_string("quick"),
+        <<2, 1>>,
+        encode_string("plain"),
+        <<2>>,
+        encode_string(packed)
+      ]
+
+      rdb = IO.iodata_to_binary(["REDIS0012", objects, <<255, 0::64>>])
+      parser = Vdr.RedisStream.Parser.create()
+
+      {:ok, commands, ^parser, _} =
+        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
+
+      assert Enum.map(commands, &elem(&1, 2)) == [
+               ["RPUSH", "list", "one", "two"],
+               ["SADD", "set", "member"],
+               ["RPUSH", "quick", "plain", "-1"]
+             ]
+    end
+
+    test "rejects malformed RESP terminators and invalid database selections" do
+      for frame <- ["*1\r\n$4\r\nPINGxx", "*2\r\n$6\r\nSELECT\r\n$1\r\nx\r\n"] do
+        parser = Vdr.RedisStream.Parser.create(rdb: false)
+        assert {:error, _} = Vdr.RedisStream.Parser.data(parser, frame)
+      end
+
+      parser = Vdr.RedisStream.Parser.create(rdb: false)
+
+      assert {:error, "invalid_command_arguments"} =
+               Vdr.RedisStream.Parser.data(parser, resp(["INCRBY", "counter", "NaN"]))
+    end
+
     test "parses RDB bulk string header and transitions to reading state" do
       parser = Vdr.RedisStream.Parser.create()
 
       # Simulate PSYNC response followed by RDB bulk string header
       # $88\r\n (88 bytes of RDB data to follow)
       # This is followed by actual RDB data (we'll use a simple valid RDB)
-      rdb_header = "$88\r\n"
 
       # Simple RDB file: REDIS version + EOF + checksum
       # Create minimal valid RDB
       rdb_data = build_minimal_rdb()
+      rdb_header = "$#{byte_size(rdb_data)}\r\n"
 
       # Feed header
       {:ok, commands1, parser, _flags} = Vdr.RedisStream.Parser.data(parser, rdb_header)
@@ -153,7 +244,8 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       parser = Vdr.RedisStream.Parser.create()
 
       # Redis sends \n while preparing RDB
-      data = "\n\n\n$88\r\n" <> build_minimal_rdb()
+      rdb = build_minimal_rdb()
+      data = "\n\n\n$#{byte_size(rdb)}\r\n" <> rdb
 
       {:ok, _commands, parser, _flags} = Vdr.RedisStream.Parser.data(parser, data)
       assert is_reference(parser)
@@ -283,7 +375,108 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
   end
 
-  # Helper functions to build test RDB data
+  defmodule RecordingCallback do
+    @behaviour Vdr.RedisStream.Callback
+    def init(_), do: {:ok, []}
+    def handle_replication_start(_), do: {:ok, [:snapshot]}
+    def handle_streaming_start(events), do: {:ok, [:streaming | events]}
+
+    def handle_commands(events, commands) do
+      {:ok, Enum.reduce(commands, events, fn cmd, acc -> [{cmd.db, cmd.command} | acc] end)}
+    end
+
+    def handle_call(events, :events), do: {:reply, Enum.reverse(events), events}
+    def handle_info(events, _), do: {:noreply, events}
+    def handle_destroy(_), do: :ok
+  end
+
+  test "replica orders snapshot callbacks and resumes from the first unapplied byte" do
+    alias Vdr.RedisStream.Replica
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+
+    replica =
+      start_supervised!(
+        {Replica,
+         host: "127.0.0.1",
+         port: port,
+         callback_module: RecordingCallback,
+         reconnect_delay_ms: 10,
+         ack_interval_ms: 60_000}
+      )
+
+    socket = accept_psync(listener, "?", -1)
+    rdb = build_rdb_with_data()
+    select = resp(["SELECT", "3"])
+    write = resp(["SET", "k", "v"])
+    ack = resp(["REPLCONF", "GETACK", "*"])
+    initial = 100
+    applied = initial + byte_size(select <> write <> ack)
+    id = String.duplicate("a", 40)
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "+FULLRESYNC #{id} #{initial}\r\n$#{byte_size(rdb)}\r\n",
+        rdb,
+        select,
+        write,
+        ack,
+        "*3\r\n$"
+      ])
+
+    expect_frame(socket, ["REPLCONF", "ACK", Integer.to_string(applied)])
+
+    assert Replica.call(replica, :events) == [
+             :snapshot,
+             {0, {:set, "test", "data"}},
+             :streaming,
+             {3, {:set, "k", "v"}}
+           ]
+
+    :ok = :gen_tcp.close(socket)
+    resumed = accept_psync(listener, id, applied + 1)
+    next_id = String.duplicate("b", 40)
+    :ok = :gen_tcp.send(resumed, ["+CONTINUE #{next_id}\r\n", write, ack])
+
+    expect_frame(resumed, [
+      "REPLCONF",
+      "ACK",
+      Integer.to_string(applied + byte_size(write <> ack))
+    ])
+
+    assert Enum.count(Replica.call(replica, :events), &(&1 == {3, {:set, "k", "v"}})) == 2
+    :ok = :gen_tcp.close(resumed)
+    third = accept_psync(listener, next_id, applied + byte_size(write <> ack) + 1)
+    :ok = :gen_tcp.send(third, "+FULLRESYNC #{id} 200\r\n$18\r\nREDIS")
+    :ok = :gen_tcp.close(third)
+    accept_psync(listener, "?", -1)
+  end
+
+  defp accept_psync(listener, id, offset) do
+    {:ok, socket} = :gen_tcp.accept(listener, 3000)
+
+    for {frame, reply} <- [
+          {["PING"], "+PONG"},
+          {["REPLCONF", "listening-port", "99999"], "+OK"},
+          {["REPLCONF", "capa", "psync2"], "+OK"}
+        ] do
+      expect_frame(socket, frame)
+      :ok = :gen_tcp.send(socket, reply <> "\r\n")
+    end
+
+    expect_frame(socket, ["PSYNC", id, Integer.to_string(offset)])
+    socket
+  end
+
+  defp expect_frame(socket, args) do
+    expected = resp(args)
+    assert {:ok, ^expected} = :gen_tcp.recv(socket, byte_size(expected), 3000)
+  end
+
+  defp resp(args) do
+    "*#{length(args)}\r\n" <>
+      Enum.map_join(args, fn arg -> "$#{byte_size(arg)}\r\n#{arg}\r\n" end)
+  end
 
   defp build_minimal_rdb() do
     # REDIS0012 (magic + version 12) + EOF (255) + 8 byte checksum

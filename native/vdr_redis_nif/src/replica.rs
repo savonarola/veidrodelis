@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use crate::atoms;
-use crate::rdb::RDBParser;
+use crate::rdb::{RDBParser, RawCommand};
 
 /// Represents the state of the replica parser
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,15 +15,6 @@ enum ReplicaState {
     ReadingRdb,
     /// Streaming commands after RDB completion
     Streaming,
-}
-
-/// Represents a raw Redis command as parsed from the replica stream
-/// Will be converted to Vdr.Command structs in Elixir
-#[derive(Debug, Clone)]
-struct RawCommand {
-    db: u32,            // Database number
-    name: Vec<u8>,      // Command name like "SET", "RPUSH", etc.
-    args: Vec<Vec<u8>>, // Command arguments
 }
 
 /// Internal parser state
@@ -40,6 +31,16 @@ struct ParserState {
     // Flags for special commands encountered during parsing
     ping_received: bool,
     replconf_getack_received: bool,
+}
+
+#[derive(Default, rustler::NifMap)]
+struct FeedInfo {
+    ping: bool,
+    replconf_getack: bool,
+    snapshot_commands: usize,
+    stream_bytes: usize,
+    current_db: u32,
+    streaming_started: bool,
 }
 
 /// Replica parser resource
@@ -59,7 +60,7 @@ impl UnwindSafe for ReplicaParser {}
 impl Resource for ReplicaParser {}
 
 impl ReplicaParser {
-    fn new(pid: LocalPid, skip_rdb: bool) -> Self {
+    fn new(pid: LocalPid, skip_rdb: bool, current_db: u32) -> Self {
         ReplicaParser {
             pid,
             state: RefCell::new(ParserState {
@@ -69,7 +70,7 @@ impl ReplicaParser {
                 } else {
                     ReplicaState::WaitingRdb
                 },
-                current_db: 0,
+                current_db,
                 rdb_parser: None,
                 rdb_bulk_size: None,
                 rdb_bytes_read: 0,
@@ -79,7 +80,7 @@ impl ReplicaParser {
         }
     }
 
-    fn feed_data(&self, data: &[u8]) -> Result<(Vec<RawCommand>, bool, bool), String> {
+    fn feed_data(&self, data: &[u8]) -> Result<(Vec<RawCommand>, FeedInfo), String> {
         let mut state = self.state.borrow_mut();
 
         // Reset flags at the start of each feed_data call
@@ -92,20 +93,30 @@ impl ReplicaParser {
         // Parse and collect commands
         let mut commands = Vec::new();
 
-        while let Some(mut cmds) = state.parse_next(self.pid)? {
-            log::debug!(
-                "parse_next is some, state: {:?}, cmds: {:?}",
-                state.state,
-                cmds
-            );
-            commands.append(&mut cmds)
+        let mut info = FeedInfo::default();
+        loop {
+            let before = state.state;
+            let available = state.buffer.len();
+            let parsed = state.parse_next(self.pid)?;
+            if before == ReplicaState::Streaming {
+                info.stream_bytes += available - state.buffer.len();
+            } else if state.state == ReplicaState::Streaming {
+                info.streaming_started = true;
+            }
+            match parsed {
+                Some(mut batch) => {
+                    if before != ReplicaState::Streaming {
+                        info.snapshot_commands += batch.len();
+                    }
+                    commands.append(&mut batch);
+                }
+                None => break,
+            }
         }
-
-        Ok((
-            commands,
-            state.ping_received,
-            state.replconf_getack_received,
-        ))
+        info.ping = state.ping_received;
+        info.replconf_getack = state.replconf_getack_received;
+        info.current_db = state.current_db;
+        Ok((commands, info))
     }
 }
 
@@ -180,35 +191,15 @@ impl ParserState {
         // Feed to RDB parser
         let rdb_parser = self.rdb_parser.as_ref().ok_or("no_rdb_parser")?;
 
-        match rdb_parser.feed_data(&chunk) {
-            Ok(rdb_commands) => {
-                // Convert RDB commands to replica commands
-                // RDB commands are the raw tuples we need to re-wrap
-                let commands: Vec<RawCommand> = rdb_commands
-                    .into_iter()
-                    .map(|rdb_cmd| {
-                        // The RDB RawCommand has the same structure, just need to copy fields
-                        RawCommand {
-                            db: rdb_cmd.db,
-                            name: rdb_cmd.name,
-                            args: rdb_cmd.args,
-                        }
-                    })
-                    .collect();
-
-                // Check if RDB parsing is complete
-                if self.rdb_bytes_read >= rdb_size {
-                    // RDB transfer complete, switch to streaming
-                    self.rdb_parser = None;
-                    self.rdb_bulk_size = None;
-                    self.rdb_bytes_read = 0;
-                    self.state = ReplicaState::Streaming;
-                }
-
-                Ok(Some(commands))
-            }
-            Err(e) => Err(e),
+        let commands = rdb_parser.feed_data(&chunk)?;
+        if self.rdb_bytes_read == rdb_size {
+            self.current_db = rdb_parser.finish_snapshot()?;
+            self.rdb_parser = None;
+            self.rdb_bulk_size = None;
+            self.rdb_bytes_read = 0;
+            self.state = ReplicaState::Streaming;
         }
+        Ok(Some(commands))
     }
 
     /// Parse RESP array command: *<count>\r\n$<len>\r\n<data>\r\n...
@@ -253,7 +244,7 @@ impl ParserState {
 
             // Find next \r\n for bulk string length
             let len_start = cursor + 1;
-            let len_end = match find_crlf_from(&buf_slice[len_start..]) {
+            let len_end = match find_crlf(&buf_slice[len_start..]) {
                 Some(pos) => len_start + pos,
                 None => return Ok(None), // Need more data
             };
@@ -264,51 +255,40 @@ impl ParserState {
 
             // Read bulk string data
             let data_start = len_end + 2;
-            let data_end = data_start + len;
-
-            if data_end + 2 > buf_slice.len() {
+            let data_end = data_start.checked_add(len).ok_or("invalid_length")?;
+            let next = data_end.checked_add(2).ok_or("invalid_length")?;
+            if next > buf_slice.len() {
                 return Ok(None); // Need more data
             }
-
-            elements.push(buf_slice[data_start..data_end].to_vec());
-            cursor = data_end + 2; // Skip data + \r\n
+            if &buf_slice[data_end..next] != b"\r\n" {
+                return Err("invalid_bulk_terminator".into());
+            }
+            elements.push(&buf_slice[data_start..data_end]);
+            cursor = next;
         }
 
-        // Consume the parsed data
-        self.buffer.advance(cursor);
-
-        // Process the command
-        if elements.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-
-        // Handle special commands
-        let cmd_name = String::from_utf8_lossy(&elements[0]).to_uppercase();
-
-        match cmd_name.as_str() {
-            "SELECT" => {
-                if elements.len() >= 2 {
-                    if let Ok(db_str) = std::str::from_utf8(&elements[1]) {
-                        if let Ok(db_num) = db_str.parse::<u32>() {
-                            self.current_db = db_num;
-                        }
-                    }
-                }
+        let (name, args) = elements.split_first().ok_or("empty_command")?;
+        let result = match *name {
+            n if n.eq_ignore_ascii_case(b"SELECT") => {
+                let [_, db] = elements.as_slice() else {
+                    return Err("invalid_select".into());
+                };
+                self.current_db = std::str::from_utf8(db)
+                    .ok()
+                    .and_then(|db| db.parse().ok())
+                    .ok_or("invalid_select")?;
                 // Don't emit SELECT commands
                 Ok(Some(Vec::new()))
             }
-            "PING" => {
+            n if n.eq_ignore_ascii_case(b"PING") => {
                 // Set ping flag but don't emit command
                 self.ping_received = true;
                 Ok(Some(Vec::new()))
             }
-            "REPLCONF" => {
+            n if n.eq_ignore_ascii_case(b"REPLCONF") => {
                 // Check if this is REPLCONF GETACK
-                if elements.len() >= 2 {
-                    let subcommand = String::from_utf8_lossy(&elements[1]).to_uppercase();
-                    if subcommand == "GETACK" {
-                        self.replconf_getack_received = true;
-                    }
+                if matches!(args, [sub, b"*"] if sub.eq_ignore_ascii_case(b"GETACK")) {
+                    self.replconf_getack_received = true;
                 }
                 // Don't emit REPLCONF commands
                 Ok(Some(Vec::new()))
@@ -317,22 +297,20 @@ impl ParserState {
                 // Convert to RawCommand
                 let cmd = RawCommand {
                     db: self.current_db,
-                    name: elements[0].clone(),
-                    args: elements[1..].to_vec(),
+                    name: name.to_vec(),
+                    args: args.iter().map(|arg| arg.to_vec()).collect(),
                 };
                 Ok(Some(vec![cmd]))
             }
-        }
+        };
+        self.buffer.advance(cursor);
+        result
     }
 }
 
 // Helper functions
 
 fn find_crlf(data: &[u8]) -> Option<usize> {
-    data.windows(2).position(|w| w == b"\r\n")
-}
-
-fn find_crlf_from(data: &[u8]) -> Option<usize> {
     data.windows(2).position(|w| w == b"\r\n")
 }
 
@@ -345,8 +323,8 @@ fn find_crlf_from(data: &[u8]) -> Option<usize> {
 ///
 /// Returns a resource arc to the parser
 #[rustler::nif(name = "do_replica_create")]
-fn create_parser(env: Env, skip_rdb: bool) -> ResourceArc<ReplicaParser> {
-    ResourceArc::new(ReplicaParser::new(env.pid(), skip_rdb))
+fn create_parser(env: Env, skip_rdb: bool, current_db: u32) -> ResourceArc<ReplicaParser> {
+    ResourceArc::new(ReplicaParser::new(env.pid(), skip_rdb, current_db))
 }
 
 /// Feed data to the replica parser
@@ -364,7 +342,7 @@ fn feed_data<'a>(env: Env<'a>, parser: ResourceArc<ReplicaParser>, data: Binary)
     }
 
     match parser.feed_data(data.as_slice()) {
-        Ok((commands, ping_received, replconf_getack_received)) => {
+        Ok((commands, flags)) => {
             // Convert RawCommand to Elixir terms: {db, name, [args...]}
             let result: Vec<Term<'a>> = commands
                 .iter()
@@ -389,16 +367,6 @@ fn feed_data<'a>(env: Env<'a>, parser: ResourceArc<ReplicaParser>, data: Binary)
                 })
                 .collect();
 
-            // Build flags map with ping and replconf_getack flags
-            let flags = rustler::Term::map_from_pairs(
-                env,
-                &[
-                    (atoms::ping(), ping_received),
-                    (atoms::replconf_getack(), replconf_getack_received),
-                ],
-            )
-            .expect("failed to create flags map");
-
             // Return {:ok, commands, parser, %{ping: boolean, replconf_getack: boolean}}
             (atoms::ok(), result, parser, flags).encode(env)
         }
@@ -410,6 +378,9 @@ fn feed_data<'a>(env: Env<'a>, parser: ResourceArc<ReplicaParser>, data: Binary)
 /// Returns :waiting_rdb, :reading_rdb, or :streaming
 #[rustler::nif(name = "replica_state")]
 fn replica_state<'a>(env: Env<'a>, parser: ResourceArc<ReplicaParser>) -> Term<'a> {
+    if parser.pid != env.pid() {
+        return (atoms::error(), "parser_not_owned").encode(env);
+    }
     let state = parser.state.borrow().state;
     match state {
         ReplicaState::WaitingRdb => atoms::waiting_rdb().encode(env),

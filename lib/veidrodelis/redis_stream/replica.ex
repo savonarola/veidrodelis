@@ -432,8 +432,7 @@ defmodule Vdr.RedisStream.Replica do
           socket: nil,
           transport: nil,
           # Replication state (preserved across reconnections)
-          saved_replication_id: nil,
-          saved_replication_offset: 0,
+          stream_db: 0,
           replication_id: nil,
           replication_offset: 0,
           # Rust replica parser handles all parsing (RDB + commands)
@@ -636,8 +635,10 @@ defmodule Vdr.RedisStream.Replica do
       | socket: nil,
         transport: nil,
         # Save replication state for potential partial resync
-        saved_replication_id: state.replication_id || state.saved_replication_id,
-        saved_replication_offset: state.replication_offset,
+        replication_id:
+          if(replication_state(state) != :rdb_transfer and not match?({:parse_failed, _}, reason),
+            do: state.replication_id
+          ),
         # Clear current replication state
         replica_parser: nil,
         buffer: <<>>,
@@ -801,12 +802,12 @@ defmodule Vdr.RedisStream.Replica do
   defp send_psync(state) do
     # Try partial resync if we have saved replication state
     {repl_id, repl_offset} =
-      if state.saved_replication_id do
+      if state.replication_id do
         Logger.debug(
-          "Sending PSYNC for partial resync (#{state.saved_replication_id} #{state.saved_replication_offset})"
+          "Sending PSYNC for partial resync (#{state.replication_id} #{state.replication_offset + 1})"
         )
 
-        {state.saved_replication_id, state.saved_replication_offset}
+        {state.replication_id, state.replication_offset + 1}
       else
         Logger.debug("Sending PSYNC for full sync")
         {"?", -1}
@@ -1047,16 +1048,15 @@ defmodule Vdr.RedisStream.Replica do
     end
   end
 
-  defp handle_psync_completed({:continue, state}) do
+  defp handle_psync_completed({:continue, replication_id, state}) do
     Logger.info("PSYNC: CONTINUE - partial resync accepted")
 
     # Create parser in streaming mode (no RDB expected)
-    replica_parser = Parser.create(rdb: false)
+    replica_parser = Parser.create(rdb: false, db: state.stream_db)
 
     new_state = %{
       state
-      | replication_id: state.saved_replication_id,
-        replication_offset: state.saved_replication_offset,
+      | replication_id: replication_id,
         replica_parser: replica_parser,
         state: :replication
     }
@@ -1066,87 +1066,49 @@ defmodule Vdr.RedisStream.Replica do
 
   # Handle replication data using Rust replica parser
   defp handle_replication_data(data, state) do
-    # CRITICAL: Check parser state BEFORE feeding data
-    # According to Redis replication protocol, the offset in FULLRESYNC represents
-    # the logical position in the command stream. The RDB is sent "out of band" and
-    # should not increment the offset. Only commands after the RDB increment the offset.
-    parser_state_before = Vdr.RedisStream.Nif.replica_state(state.replica_parser)
-
-    # Feed data to replica parser (handles RDB and command stream automatically)
     case Parser.data(state.replica_parser, data) do
       {:ok, commands, new_replica_parser, flags} ->
-        # If PING or REPLCONF GETACK was received, send ACK
-        if flags.ping or flags.replconf_getack do
-          Logger.debug(
-            "Received #{if flags.ping, do: "PING", else: "REPLCONF GETACK"}, sending REPLCONF ACK #{state.replication_offset}"
-          )
+        case apply_batch(commands, flags, state) do
+          {:ok, updated} ->
+            updated = %{
+              updated
+              | replica_parser: new_replica_parser,
+                replication_offset: updated.replication_offset + flags.stream_bytes,
+                stream_db: flags.current_db
+            }
 
-          send_replconf_ack(state)
-        end
-
-        # Check parser state AFTER feeding data to detect streaming transition
-        parser_state_after = Vdr.RedisStream.Nif.replica_state(new_replica_parser)
-
-        # Only increment offset if we were in streaming mode BEFORE feeding this data
-        # If we were reading RDB, this data is RDB data and should not count
-        new_offset =
-          if parser_state_before == :streaming do
-            state.replication_offset + byte_size(data)
-          else
-            # During RDB transfer (:waiting_rdb or :reading_rdb), don't increment offset
-            state.replication_offset
-          end
-
-        # Update state with new offset BEFORE processing commands
-        # This is critical because process_commands may send REPLCONF ACK
-        # which must report the correct offset including the current data
-        state_with_offset = %{
-          state
-          | replica_parser: new_replica_parser,
-            replication_offset: new_offset
-        }
-
-        # If streaming just started (after RDB transfer completes), call handle_streaming_start
-        # This happens in FULLRESYNC after RDB is fully received and parsed
-        # This does NOT happen in PSYNC CONTINUE (parser starts directly in :streaming mode)
-        state_result =
-          if parser_state_before != :streaming and parser_state_after == :streaming do
-            case state.callback_module.handle_streaming_start(state_with_offset.callback_state) do
-              {:ok, new_callback_state} ->
-                Logger.info("handle_streaming_start callback succeeded")
-                {:ok, %{state_with_offset | callback_state: new_callback_state}}
-
-              {:error, reason} ->
-                Logger.error("handle_streaming_start callback failed: #{inspect(reason)}")
-                {:error, {:handle_streaming_start_failed, reason}}
+            if flags.ping or flags.replconf_getack do
+              send_replconf_ack(updated)
             end
-          else
-            {:ok, state_with_offset}
-          end
 
-        case state_result do
-          {:ok, state_with_offset} ->
-            # Process commands through callback
-            case process_commands(commands, state_with_offset) do
-              {:ok, new_state} ->
-                {:noreply, new_state}
-
-              {:error, reason} ->
-                {:stop, {:callback_failed, reason}, state}
-            end
+            {:noreply, updated}
 
           {:error, reason} ->
-            {:stop, reason, state}
+            {:stop, {:callback_failed, reason}, state}
         end
 
       {:error, reason} ->
         Logger.error(
-          "Replica parser error: #{inspect(reason)}, data: #{inspect(data)}, parser_state: #{inspect(Vdr.RedisStream.Nif.replica_state(state.replica_parser))}"
+          "Replica parser error: #{inspect(reason)}, parser_state: #{inspect(Vdr.RedisStream.Nif.replica_state(state.replica_parser))}"
         )
 
         {:reconnect, {:parse_failed, reason}, state}
     end
   end
+
+  defp apply_batch(commands, %{streaming_started: true, snapshot_commands: count}, state) do
+    {snapshot, live} = Enum.split(commands, count)
+
+    with {:ok, state} <- process_commands(snapshot, state),
+         {:ok, callback_state} <-
+           state.callback_module.handle_streaming_start(state.callback_state) do
+      process_commands(live, %{state | callback_state: callback_state})
+    end
+  end
+
+  defp apply_batch(commands, _flags, state), do: process_commands(commands, state)
+
+  defp process_commands([], state), do: {:ok, state}
 
   defp process_commands(commands, state) do
     replica_commands =
@@ -1236,51 +1198,26 @@ defmodule Vdr.RedisStream.Replica do
   end
 
   defp parse_psync_response(state) do
-    case state.buffer do
-      <<"\r"::binary, rest::binary>> ->
-        ## Redis sends "\r\n" or bare "\n" as some kind of pings
-        new_state = %{state | buffer: rest}
-        parse_psync_response(new_state)
-
-      <<"\n"::binary, rest::binary>> ->
-        ## Redis sends bare "\n" as some kind of pings
-        new_state = %{state | buffer: rest}
-        parse_psync_response(new_state)
-
-      <<"+FULLRESYNC "::binary, _::binary>> ->
-        case :binary.split(state.buffer, "\r\n") do
-          [<<"+FULLRESYNC "::binary, params::binary>>, rest] ->
-            [replication_id, offset_str] = String.split(params, " ", parts: 2)
-            offset = String.to_integer(offset_str)
-            new_state = %{state | buffer: rest}
-            {:ok, {:fullresync, replication_id, offset, new_state}}
-
-          _ ->
-            :incomplete
+    case parse_simple_response(state) do
+      {:ok, "FULLRESYNC " <> params, state} ->
+        with [id, offset_str] when id != "" <- :binary.split(params, " "),
+             {offset, ""} when offset >= 0 <- Integer.parse(offset_str) do
+          {:ok, {:fullresync, id, offset, state}}
+        else
+          _ -> {:error, :invalid_fullresync}
         end
 
-      <<"+CONTINUE"::binary, _::binary>> ->
-        case :binary.split(state.buffer, "\r\n") do
-          [<<"+CONTINUE"::binary, _::binary>>, rest] ->
-            new_state = %{state | buffer: rest}
+      {:ok, "CONTINUE", %{replication_id: id} = state} when is_binary(id) ->
+        {:ok, {:continue, id, state}}
 
-            {:ok, {:continue, new_state}}
+      {:ok, "CONTINUE " <> id, state} when id != "" and is_binary(state.replication_id) ->
+        {:ok, {:continue, id, state}}
 
-          _ ->
-            :incomplete
-        end
+      {:ok, _, _} ->
+        {:error, :invalid_psync_response}
 
-      <<"-"::binary, _::binary>> ->
-        case :binary.split(state.buffer, "\r\n") do
-          [<<"-"::binary, error::binary>>, _rest] ->
-            {:error, {:redis_error, error}}
-
-          _ ->
-            :incomplete
-        end
-
-      _ ->
-        :incomplete
+      other ->
+        other
     end
   end
 
