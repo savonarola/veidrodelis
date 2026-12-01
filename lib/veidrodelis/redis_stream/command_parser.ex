@@ -202,12 +202,12 @@ defmodule Vdr.RedisStream.CommandParser do
     {:ok, {:zrangestore, dest_key, source_key, min_str, max_str, opts}, [dest_key, source_key]}
   end
 
-  def parse(["ZUNIONSTORE", destination, _numkeys | rest]) do
-    parse_zstore_command(destination, rest, :union)
+  def parse(["ZUNIONSTORE", destination, numkeys | rest]) do
+    parse_zstore_command(destination, String.to_integer(numkeys), rest, :union)
   end
 
-  def parse(["ZINTERSTORE", destination, _numkeys | rest]) do
-    parse_zstore_command(destination, rest, :inter)
+  def parse(["ZINTERSTORE", destination, numkeys | rest]) do
+    parse_zstore_command(destination, String.to_integer(numkeys), rest, :inter)
   end
 
   def parse(["ZDIFFSTORE", dest_key, _numkeys | source_keys]) do
@@ -331,43 +331,71 @@ defmodule Vdr.RedisStream.CommandParser do
     [{score, member} | parse_score_member_pairs(rest)]
   end
 
-  defp parse_float("inf"), do: :pos_inf
-  defp parse_float("+inf"), do: :pos_inf
-  defp parse_float("-inf"), do: :neg_inf
+  # Redis forwards client arguments verbatim, so keywords may arrive in any case.
+  defp upcase(arg), do: String.upcase(arg, :ascii)
+
   defp parse_float("nan"), do: :nan
 
   defp parse_float(bin) when is_binary(bin) do
-    case Float.parse(bin) do
-      {float, _} ->
-        float
+    case parse_double(bin) do
+      :infinity -> :pos_inf
+      :neg_infinity -> :neg_inf
+      float -> float
+    end
+  end
 
-      :error ->
-        # Try as integer
-        case Integer.parse(bin) do
-          {int, _} -> int * 1.0
-          :error -> 0.0
+  # Parses a double the way Redis does (strtod): infinities in any case,
+  # optional sign, optional leading digits ("5", ".5", "1e3"). Raises on
+  # input Redis would have rejected.
+  defp parse_double(str) do
+    case String.downcase(str, :ascii) do
+      inf when inf in ["inf", "+inf", "infinity", "+infinity"] ->
+        :infinity
+
+      inf when inf in ["-inf", "-infinity"] ->
+        :neg_infinity
+
+      lower ->
+        normalized =
+          case lower do
+            "." <> _ -> "0" <> lower
+            "+." <> rest -> "0." <> rest
+            "-." <> rest -> "-0." <> rest
+            "+" <> rest -> rest
+            _ -> lower
+          end
+
+        case Float.parse(normalized) do
+          {float, ""} -> float
+          {float, "."} -> float
+          _ -> raise ArgumentError, "invalid double: #{inspect(str)}"
         end
     end
   end
 
-  defp parse_zstore_command(dest_key, args, type) do
-    {source_keys, rest} = Enum.split_while(args, &(&1 not in ["WEIGHTS", "AGGREGATE"]))
+  defp parse_zstore_command(dest_key, numkeys, args, type) do
+    {source_keys, rest} = Enum.split(args, numkeys)
 
     {weights, rest} =
       case rest do
-        ["WEIGHTS" | rest] ->
-          {weight_strs, rest} = Enum.split_while(rest, &(&1 != "AGGREGATE"))
-          weights = Enum.map(weight_strs, &parse_float/1)
-          {weights, rest}
+        [option | tail] ->
+          if upcase(option) == "WEIGHTS" do
+            {weight_strs, rest} = Enum.split(tail, numkeys)
+            {Enum.map(weight_strs, &parse_float/1), rest}
+          else
+            {nil, rest}
+          end
 
-        _ ->
-          {nil, rest}
+        [] ->
+          {nil, []}
       end
 
     aggregate =
       case rest do
-        ["AGGREGATE", agg_str | _] ->
-          case String.upcase(agg_str) do
+        [option, agg_str] ->
+          "AGGREGATE" = upcase(option)
+
+          case upcase(agg_str) do
             "SUM" -> :sum
             "MIN" -> :min
             "MAX" -> :max
@@ -399,14 +427,12 @@ defmodule Vdr.RedisStream.CommandParser do
     {nx_or_xx, rest} = extract_hsetex_options(args)
 
     # Should now be at ["FIELDS", numfields, field, value, ...]
-    case rest do
-      ["FIELDS", _numfields | field_value_args] ->
-        fields = parse_pairs(field_value_args)
-        {:ok, {:hsetex, key, nx_or_xx, fields}, [key]}
-
-      _ ->
-        # Malformed HSETEX, treat as generic
-        {:ok, {:generic, ["HSETEX", key | args]}, []}
+    with [keyword, _numfields | field_value_args] <- rest,
+         "FIELDS" <- upcase(keyword) do
+      {:ok, {:hsetex, key, nx_or_xx, parse_pairs(field_value_args)}, [key]}
+    else
+      # Malformed HSETEX, treat as generic
+      _ -> {:ok, {:generic, ["HSETEX", key | args]}, []}
     end
   end
 
@@ -434,7 +460,10 @@ defmodule Vdr.RedisStream.CommandParser do
 
   defp extract_hexpire_condition([]), do: {nil, []}
 
-  defp extract_hexpire_fields(["FIELDS", _numfields | fields]), do: fields
+  defp extract_hexpire_fields([keyword, _numfields | fields]) do
+    if upcase(keyword) == "FIELDS", do: fields, else: []
+  end
+
   defp extract_hexpire_fields(_), do: []
 
   defp extract_hsetex_options([], nx_or_xx), do: {nx_or_xx, []}
@@ -457,25 +486,7 @@ defmodule Vdr.RedisStream.CommandParser do
     end
   end
 
-  # Helper to parse score strings to floats (handles "-inf", "+inf", etc.)
-  defp parse_score_to_float(str) when is_binary(str) do
-    case str do
-      "-inf" ->
-        :neg_infinity
-
-      "+inf" ->
-        :infinity
-
-      "inf" ->
-        :infinity
-
-      str ->
-        case Float.parse(str) do
-          {float, _} -> float
-          :error -> String.to_integer(str) * 1.0
-        end
-    end
-  end
+  defp parse_score_to_float(str) when is_binary(str), do: parse_double(str)
 
   # Parse score bound from string to Bound tuple
   # Returns: :unbounded | {:included, score} | {:excluded, score}

@@ -108,4 +108,80 @@ defmodule Vdr.RedisStream.CommandParserTest do
       assert {:ok, {:generic, ["UNKNOWN", "arg1", "arg2"]}, []} = result
     end
   end
+
+  # Redis forwards client arguments verbatim, so keywords keep the client's case.
+  describe "keywords and numbers in client case" do
+    test "ZUNIONSTORE and ZINTERSTORE use numkeys and case-insensitive keywords" do
+      assert {:ok, {:zunionstore, "dest", ["weights", "b"], [2.0, 0.5], :max}, _} =
+               CommandParser.parse([
+                 "ZUNIONSTORE",
+                 "dest",
+                 "2",
+                 "weights",
+                 "b",
+                 "weights",
+                 "2",
+                 ".5",
+                 "aggregate",
+                 "max"
+               ])
+
+      assert {:ok, {:zinterstore, "dest", ["a"], [1.0], :min}, ["dest", "a"]} =
+               CommandParser.parse(["ZINTERSTORE", "dest", "1", "a", "Aggregate", "Min"])
+    end
+
+    test "FIELDS keyword in hash field commands" do
+      assert {:ok, {:hsetex, "h", :nx, [{"f", "v"}]}, ["h"]} =
+               CommandParser.parse(["HSETEX", "h", "fnx", "pxat", "1", "fields", "1", "f", "v"])
+
+      assert {:ok, {:hpexpireat, "h", 1, :gt, ["f"]}, ["h"]} =
+               CommandParser.parse(["HPEXPIREAT", "h", "1", "gt", "Fields", "1", "f"])
+
+      assert {:ok, {:hpersist, "h", ["f"]}, ["h"]} =
+               CommandParser.parse(["HPERSIST", "h", "fields", "1", "f"])
+
+      assert {:ok, {:hgetdel, "h", ["f"]}, ["h"]} =
+               CommandParser.parse(["HGETDEL", "h", "fields", "1", "f"])
+    end
+
+    test "scores accept every spelling Redis accepts" do
+      assert {:ok, {:zadd, "z", members, []}, ["z"]} =
+               CommandParser.parse([
+                 "ZADD",
+                 "z",
+                 "INF",
+                 "a",
+                 "-Infinity",
+                 "b",
+                 ".5",
+                 "c",
+                 "+.25",
+                 "d",
+                 "-1e3",
+                 "e",
+                 "7",
+                 "f",
+                 "+7.",
+                 "g"
+               ])
+
+      assert [
+               {:pos_inf, "a"},
+               {:neg_inf, "b"},
+               {0.5, "c"},
+               {0.25, "d"},
+               {-1000.0, "e"},
+               {7.0, "f"},
+               {7.0, "g"}
+             ] == members
+
+      assert {:ok, {:zremrangebyscore, "z", :unbounded, {:excluded, :infinity}}, ["z"]} =
+               CommandParser.parse(["ZREMRANGEBYSCORE", "z", "-INF", "(+Inf"])
+    end
+
+    test "scores Redis would reject raise instead of becoming 0.0" do
+      assert_raise ArgumentError, fn -> CommandParser.parse(["ZADD", "z", "abc", "m"]) end
+      assert_raise ArgumentError, fn -> CommandParser.parse(["ZINCRBY", "z", "1x", "m"]) end
+    end
+  end
 end
