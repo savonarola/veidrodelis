@@ -44,7 +44,11 @@ impl StorageInner {
             return Vec::new();
         };
 
-        db_map.iter().take(count).map(|(key, _)| key.clone()).collect()
+        db_map
+            .iter()
+            .take(count)
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Get the last (maximum) keys in the database in reverse order.
@@ -58,7 +62,12 @@ impl StorageInner {
             return Vec::new();
         };
 
-        db_map.iter().rev().take(count).map(|(key, _)| key.clone()).collect()
+        db_map
+            .iter()
+            .rev()
+            .take(count)
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Get the next keys after the given key in the database.

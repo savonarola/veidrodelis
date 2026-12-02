@@ -769,15 +769,9 @@ pub fn new_lua() -> Lua {
     ts_table
         .set("first", first_fn)
         .expect("Failed to set first");
-    ts_table
-        .set("last", last_fn)
-        .expect("Failed to set last");
-    ts_table
-        .set("next", next_fn)
-        .expect("Failed to set next");
-    ts_table
-        .set("prev", prev_fn)
-        .expect("Failed to set prev");
+    ts_table.set("last", last_fn).expect("Failed to set last");
+    ts_table.set("next", next_fn).expect("Failed to set next");
+    ts_table.set("prev", prev_fn).expect("Failed to set prev");
 
     // List functions
     ts_table.set("llen", llen_fn).expect("Failed to set llen");
