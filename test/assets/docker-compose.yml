@@ -1,6 +1,6 @@
 services:
   valkey-9:
-    image: valkey/valkey:9.1-alpine
+    image: valkey/valkey:9.2.1-alpine
     container_name: veidrodelis-valkey-9
     ports:
       - "16378:6379"

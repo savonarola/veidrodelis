@@ -115,6 +115,23 @@ defmodule Veidrodelis.IntegrationTest do
     if backend == :valkey do
       Redix.command!(redis, ["MSETEX", "2", "msetex_key1", "val1", "msetex_key2", "val2"])
       Redix.command!(redis, ["MSETEX", "1", "msetex_ttl_key", "ttl_val", "EX", "3600"])
+
+      Redix.command!(redis, ["SET", "delex_delete", "old"])
+      assert 1 == Redix.command!(redis, ["DELEX", "delex_delete", "IFEQ", "old"])
+      Redix.command!(redis, ["SET", "delex_keep", "old"])
+      assert 0 == Redix.command!(redis, ["DELEX", "delex_keep", "IFNE", "old"])
+
+      Redix.command!(redis, ["SET", "increx_key", "10"])
+
+      assert [15, 5] ==
+               Redix.command!(redis, ["INCREX", "increx_key", "BYINT", "5", "EX", "3600"])
+
+      Redix.command!(redis, ["SET", "increx_expired_key", "10"])
+      assert [11, 1] == Redix.command!(redis, ["INCREX", "increx_expired_key", "EXAT", "1"])
+
+      Redix.command!(redis, ["SET", "set_ifne_key", "old"])
+      assert "OK" == Redix.command!(redis, ["SET", "set_ifne_key", "new", "IFNE", "other"])
+      assert nil == Redix.command!(redis, ["SET", "set_ifne_key", "rejected", "IFNE", "new"])
     end
 
     Redix.command!(redis, ["SET", "append_key", "initial"])
@@ -565,6 +582,15 @@ defmodule Veidrodelis.IntegrationTest do
     Redix.command!(redis, ["MOVE", "move_zset", "3"])
     Redix.command!(redis, ["SELECT", "#{db}"])
 
+    if backend == :valkey do
+      Redix.command!(redis, ["SELECT", "3"])
+      Redix.command!(redis, ["SET", "move_replace", "destination"])
+      Redix.command!(redis, ["SELECT", "#{db}"])
+      Redix.command!(redis, ["SET", "move_replace", "source"])
+      assert 0 == Redix.command!(redis, ["MOVE", "move_replace", "3"])
+      assert 1 == Redix.command!(redis, ["MOVE", "move_replace", "3", "rEpLaCe"])
+    end
+
     # EXPIRE/PEXPIRE - these are ignored (no-op) but we still want to test they're parsed
     Redix.command!(redis, ["SET", "expire_test_key", "expire_value"])
     Redix.command!(redis, ["EXPIRE", "expire_test_key", "3600"])
@@ -696,6 +722,15 @@ defmodule Veidrodelis.IntegrationTest do
     if backend == :valkey do
       assert command_in_list({:msetex, _}, commands),
              "Missing MSETEX command"
+
+      assert command_in_list({:del, ["delex_delete"]}, commands)
+      refute command_in_list({:del, ["delex_keep"]}, commands)
+
+      assert command_in_list({:set, "increx_key", "15"}, commands)
+      assert command_in_list({:del, ["increx_expired_key"]}, commands)
+
+      assert command_in_list({:set, "set_ifne_key", "new"}, commands)
+      refute command_in_list({:set, "set_ifne_key", "rejected"}, commands)
     end
 
     # Get-and-modify commands
@@ -922,6 +957,11 @@ defmodule Veidrodelis.IntegrationTest do
     assert command_in_list({:move_key, "move_string", 3}, commands),
            "Missing MOVE for move_string"
 
+    if backend == :valkey do
+      assert [{:move_key, "move_replace", 3}] ==
+               filter_commands({:move_key, "move_replace", _}, commands)
+    end
+
     # EXPIRE/PEXPIRE/EXPIREAT - these are converted to PEXPIREAT in replication
     assert command_in_list({:pexpireat, "expire_test_key", _}, commands),
            "Missing PEXPIREAT (from EXPIRE/PEXPIRE/EXPIREAT)"
@@ -992,7 +1032,7 @@ defmodule Veidrodelis.IntegrationTest do
       assert_within 3000 do
         callback_state = Replica.get_callback_state(replica)
         db1_commands = CollectorCallback.commands_for_db(callback_state, 1)
-        assert 50 < length(db1_commands)
+        assert command_in_list({:pexpireat, "expire_test_key", _}, db1_commands)
       end
 
       Logger.info("=== [Replica] Phase 5: Verifying streaming commands ===")
@@ -1205,6 +1245,7 @@ defmodule Veidrodelis.IntegrationTest do
         assert {:ok, 3} == Veidrodelis.scard(@id, 1, "myset")
         assert {:ok, 3} == Veidrodelis.hlen(@id, 1, "myhash")
         assert {:ok, 3} == Veidrodelis.zcard(@id, 1, "myzset")
+        assert {:ok, "expire_value"} == Veidrodelis.get(@id, 1, "expire_test_key")
       end
 
       Logger.info("=== [Veidrodelis] Phase 5: Verifying streaming data via query API ===")
@@ -1213,6 +1254,16 @@ defmodule Veidrodelis.IntegrationTest do
       assert {:ok, "simple_value"} == Veidrodelis.get(@id, 1, "simple_key")
       assert {:ok, "mval1"} == Veidrodelis.get(@id, 1, "mkey1")
       assert {:ok, "initial_appended"} == Veidrodelis.get(@id, 1, "append_key")
+
+      if backend == :valkey do
+        assert {:ok, nil} == Veidrodelis.get(@id, 1, "delex_delete")
+        assert {:ok, "old"} == Veidrodelis.get(@id, 1, "delex_keep")
+        assert {:ok, "15"} == Veidrodelis.get(@id, 1, "increx_key")
+        assert {:ok, nil} == Veidrodelis.get(@id, 1, "increx_expired_key")
+        assert {:ok, "new"} == Veidrodelis.get(@id, 1, "set_ifne_key")
+        assert {:ok, nil} == Veidrodelis.get(@id, 1, "move_replace")
+        assert {:ok, "source"} == Veidrodelis.get(@id, 3, "move_replace")
+      end
 
       # List values
       assert {:ok, 4} == Veidrodelis.llen(@id, 1, "mylist")

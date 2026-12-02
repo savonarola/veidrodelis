@@ -3,6 +3,8 @@
 Veidrodelis keeps a local, read-only replica of your Redis or Valkey data (strings, lists, sets, sorted sets, hashes)
 inside the Erlang/Elixir node so your application can write through a standard client (for example, Redix) and read from a fast, in-process projection using the `Veidrodelis` module.
 
+On Valkey 9.2 and later, Veidrodelis replicates `MOVE key db REPLACE`, including overwriting an existing key in the destination database. It also projects writes from `DELEX`, `INCREX`, and `SET … IFNE`. If you use a write-command ACL allowlist, add `+delex` and `+increx` on Valkey servers that support them.
+
 ### 1. Simple read/write
 
 ```elixir

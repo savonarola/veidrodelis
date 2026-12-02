@@ -6,7 +6,7 @@
 | EXPIREAT | 1.2.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ (ignored) | `PExpireAt` |
 | FLUSHALL | 1.0.0 | server | WRITE, ALL_DBS | DANGEROUS, KEYSPACE, SLOW, WRITE | ✅ | `FlushAll` |
 | FLUSHDB | 1.0.0 | server | WRITE | DANGEROUS, KEYSPACE, SLOW, WRITE | ✅ | `FlushDB` |
-| MOVE | 1.0.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ | `Move` |
+| MOVE | 1.0.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ (including `REPLACE` on Valkey 9.2+) | `Move` |
 | PERSIST | 2.2.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ (ignored) | `Persist` |
 | PEXPIRE | 2.6.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ (ignored) | `PExpireAt` |
 | PEXPIREAT | 2.6.0 | generic | WRITE, FAST | FAST, KEYSPACE, WRITE | ✅ (ignored) | `PExpireAt` |

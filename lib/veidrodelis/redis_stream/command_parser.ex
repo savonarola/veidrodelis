@@ -18,6 +18,9 @@ defmodule Vdr.RedisStream.CommandParser do
       iex> parse(["SADD", "myset", "m1", "m2"])
       {:ok, {:sadd, "myset", ["m1", "m2"]}, ["myset"]}
 
+      iex> parse(["MOVE", "key", "3", "REPLACE"])
+      {:ok, {:move_key, "key", 3}, ["key"]}
+
       iex> parse(["UNKNOWN", "arg"])
       {:ok, {:generic, ["UNKNOWN", "arg"]}, []}
   """
@@ -272,6 +275,14 @@ defmodule Vdr.RedisStream.CommandParser do
 
   def parse(["MOVE", key, target_db]) do
     {:ok, {:move_key, key, String.to_integer(target_db)}, [key]}
+  end
+
+  def parse(["MOVE", key, target_db, option] = args) do
+    if String.upcase(option, :ascii) == "REPLACE" do
+      parse(["MOVE", key, target_db])
+    else
+      {:ok, {:generic, args}, []}
+    end
   end
 
   def parse(["PEXPIREAT", key, timestamp_ms]) do
