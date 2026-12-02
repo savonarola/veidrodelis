@@ -289,7 +289,7 @@ fn lua_value_to_term<'a>(
         mlua::Value::Nil => Ok(atoms::nil().encode(env)),
         mlua::Value::Boolean(b) => Ok(b.encode(env)),
         mlua::Value::Integer(i) => Ok(i.encode(env)),
-        mlua::Value::Number(n) => Ok(n.encode(env)),
+        mlua::Value::Number(n) => Ok(read_commands::encode_score(env, n)),
         mlua::Value::String(s) => {
             let bytes = s.as_bytes();
             let mut binary = rustler::types::OwnedBinary::new(bytes.len()).unwrap();

@@ -192,7 +192,7 @@ Veidrodelis API → Registry Lookup →
 - **Function naming**: Lua functions should match Elixir function names (e.g., `ts.get`, `ts.hget`, `ts.zfirst`)
 - **Return values from Lua scripts** (types preserved):
   - Strings: Return as Elixir binary
-  - Numbers: Return as Elixir integer or float
+  - Numbers: Return as Elixir integer or float (`inf`, `-inf` and NaN become `:pos_inf`, `:neg_inf` and `:nan`)
   - Booleans: Return as Elixir boolean (true/false)
   - nil: Return as Elixir nil atom
   - Lua tables (array-like, 1-indexed): Return as Elixir list

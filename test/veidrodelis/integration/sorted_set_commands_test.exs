@@ -1944,5 +1944,44 @@ defmodule Veidrodelis.Integration.SortedSetCommandsTest do
                  {:zlast, key, 2}
                ])
     end
+
+    test "reads infinite scores as :pos_inf and :neg_inf", %{redis: redis} do
+      key = "integration_zset_infinite_#{:erlang.unique_integer([:positive])}"
+      # Different spellings, as clients may send them.
+      Redix.command!(redis, ["ZADD", key, "-INF", "low", "1.5", "mid", "+inf", "high"])
+
+      assert_within 1000 do
+        assert {:ok, 3} == Veidrodelis.zcard(vdr_id(), 0, key)
+      end
+
+      all = [{"low", :neg_inf}, {"mid", 1.5}, {"high", :pos_inf}]
+      assert {:ok, :pos_inf} == Veidrodelis.zscore(vdr_id(), 0, key, "high")
+      assert {:ok, :neg_inf} == Veidrodelis.zscore(vdr_id(), 0, key, "low")
+      assert {:ok, all} == Veidrodelis.zrange(vdr_id(), 0, key, 0, -1)
+
+      assert {:ok, all} ==
+               Veidrodelis.zrangebyscore(vdr_id(), 0, key, :neg_inf, :pos_inf, true)
+
+      assert {:ok, [{"mid", 1.5}, {"high", :pos_inf}]} ==
+               Veidrodelis.zrangebyscore(vdr_id(), 0, key, 1.0, :pos_inf, true)
+
+      # Navigation walks members in byte order: "high" < "low" < "mid".
+      assert {:ok, [{:pos_inf, "high"}, {:neg_inf, "low"}, {1.5, "mid"}]} ==
+               Veidrodelis.zfirst(vdr_id(), 0, key, 3)
+
+      assert {:ok, [{1.5, "mid"}, {:neg_inf, "low"}, {:pos_inf, "high"}]} ==
+               Veidrodelis.zlast(vdr_id(), 0, key, 3)
+
+      assert {:ok, [{:neg_inf, "low"}]} == Veidrodelis.znext(vdr_id(), 0, key, "high", 1)
+      assert {:ok, [{:pos_inf, "high"}]} == Veidrodelis.zprev(vdr_id(), 0, key, "low", 1)
+
+      script = """
+      local entries = ts.zfirst("#{key}", 3)
+      return {ts.zscore("#{key}", "high"), ts.zscore("#{key}", "low"), entries[2][1], 0/0}
+      """
+
+      assert {:ok, [:pos_inf, :neg_inf, :neg_inf, :nan]} ==
+               Veidrodelis.read_tx(vdr_id(), 0, script)
+    end
   end
 end

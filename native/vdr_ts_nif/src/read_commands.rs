@@ -6,6 +6,33 @@ use rustler::Encoder;
 
 type ReadResult<'a> = Result<rustler::Term<'a>, &'static str>;
 
+/// Encodes a float for Elixir. BEAM floats cannot be infinite or NaN, so those
+/// use the atoms that write commands accept: `:pos_inf`, `:neg_inf`, `:nan`.
+pub(crate) fn encode_score<'a>(env: rustler::Env<'a>, score: f64) -> rustler::Term<'a> {
+    if score == f64::INFINITY {
+        atoms::pos_inf().encode(env)
+    } else if score == f64::NEG_INFINITY {
+        atoms::neg_inf().encode(env)
+    } else if score.is_nan() {
+        atoms::nan().encode(env)
+    } else {
+        score.encode(env)
+    }
+}
+
+/// Decodes a score range bound: a float, `:pos_inf` or `:neg_inf`.
+fn decode_range_score(term: rustler::Term) -> Result<f64, rustler::Error> {
+    if let Ok(atom) = term.decode::<rustler::Atom>() {
+        if atom == atoms::pos_inf() {
+            return Ok(f64::INFINITY);
+        } else if atom == atoms::neg_inf() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        return Err(rustler::Error::BadArg);
+    }
+    term.decode::<f64>()
+}
+
 pub fn execute<'a>(
     env: rustler::Env<'a>,
     inner: &StorageInner,
@@ -1150,7 +1177,7 @@ fn handle_zscore<'a>(
     };
 
     match inner.zscore(db, key.as_slice(), member.as_slice()) {
-        Ok(Some(score)) => Ok((atoms::ok(), score.into_inner()).encode(env)),
+        Ok(Some(score)) => Ok((atoms::ok(), encode_score(env, score.into_inner())).encode(env)),
         Ok(None) => Ok((atoms::ok(), atoms::nil()).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
@@ -1206,7 +1233,7 @@ fn handle_zrange<'a>(
 
                     if with_scores {
                         if let Some(score) = opt_score {
-                            (member_term, score.into_inner()).encode(env)
+                            (member_term, encode_score(env, score.into_inner())).encode(env)
                         } else {
                             member_term.encode(env)
                         }
@@ -1233,11 +1260,11 @@ fn handle_zrangebyscore<'a>(
 
     let (Ok(key), Ok(min), Ok(max), Ok(with_scores)) = (
         args[0].decode::<rustler::Binary>(),
-        args[1].decode::<f64>(),
-        args[2].decode::<f64>(),
+        decode_range_score(args[1]),
+        decode_range_score(args[2]),
         args[3].decode::<bool>(),
     ) else {
-        return Err("ZRANGEBYSCORE key must be a binary, min and max must be floats, with_scores must be a boolean");
+        return Err("ZRANGEBYSCORE key must be a binary, min and max must be floats, :pos_inf or :neg_inf, with_scores must be a boolean");
     };
 
     match inner.zrangebyscore(
@@ -1257,7 +1284,7 @@ fn handle_zrangebyscore<'a>(
 
                     if with_scores {
                         if let Some(score) = opt_score {
-                            (member_term, score.into_inner()).encode(env)
+                            (member_term, encode_score(env, score.into_inner())).encode(env)
                         } else {
                             member_term.encode(env)
                         }
@@ -1362,12 +1389,15 @@ fn handle_zfirst<'a>(
     let count = usize::try_from(count).map_err(|_| "ZFIRST count is too large")?;
     match inner.zfirst(db, key.as_slice(), count) {
         Ok(entries) => {
-            let encoded: Vec<(f64, rustler::Binary)> = entries
+            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
                 .map(|(score, member)| {
                     let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
                     member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (score.into_inner(), member_bin.release(env))
+                    (
+                        encode_score(env, score.into_inner()),
+                        member_bin.release(env),
+                    )
                 })
                 .collect();
             Ok((atoms::ok(), encoded).encode(env))
@@ -1394,12 +1424,15 @@ fn handle_zlast<'a>(
     let count = usize::try_from(count).map_err(|_| "ZLAST count is too large")?;
     match inner.zlast(db, key.as_slice(), count) {
         Ok(entries) => {
-            let encoded: Vec<(f64, rustler::Binary)> = entries
+            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
                 .map(|(score, member)| {
                     let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
                     member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (score.into_inner(), member_bin.release(env))
+                    (
+                        encode_score(env, score.into_inner()),
+                        member_bin.release(env),
+                    )
                 })
                 .collect();
             Ok((atoms::ok(), encoded).encode(env))
@@ -1429,12 +1462,15 @@ fn handle_znext<'a>(
     let count = usize::try_from(count).map_err(|_| "ZNEXT count is too large")?;
     match inner.znext(db, key.as_slice(), member.as_slice(), count) {
         Ok(entries) => {
-            let encoded: Vec<(f64, rustler::Binary)> = entries
+            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
                 .map(|(score, member)| {
                     let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
                     member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (score.into_inner(), member_bin.release(env))
+                    (
+                        encode_score(env, score.into_inner()),
+                        member_bin.release(env),
+                    )
                 })
                 .collect();
             Ok((atoms::ok(), encoded).encode(env))
@@ -1464,12 +1500,15 @@ fn handle_zprev<'a>(
     let count = usize::try_from(count).map_err(|_| "ZPREV count is too large")?;
     match inner.zprev(db, key.as_slice(), member.as_slice(), count) {
         Ok(entries) => {
-            let encoded: Vec<(f64, rustler::Binary)> = entries
+            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
                 .map(|(score, member)| {
                     let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
                     member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (score.into_inner(), member_bin.release(env))
+                    (
+                        encode_score(env, score.into_inner()),
+                        member_bin.release(env),
+                    )
                 })
                 .collect();
             Ok((atoms::ok(), encoded).encode(env))

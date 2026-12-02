@@ -351,7 +351,7 @@ defmodule Vdr.RedisStream.RDBTest do
       ["HSET", key.("hash") | Enum.flat_map(members, &[&1, "value:" <> &1])],
       ["HSET", key.("hash_big_value"), "field", :crypto.strong_rand_bytes(100_000)],
       ["ZADD", key.("zset") | Enum.flat_map(1..1000, &["#{&1 / 8}", "member:#{&1}"])],
-      ["ZADD", key.("zset"), "-1.5e300", big_member],
+      ["ZADD", key.("zset"), "-inf", big_member, "inf", "member:inf"],
       ["RPUSH", key.("list") | Enum.map(1..20_000, &"item:#{&1}")],
       ["RPUSH", key.("list_plain_nodes") | Enum.map(1..3, &String.duplicate("#{&1}", 20_000))],
       ["SET", key.("string_random"), :crypto.strong_rand_bytes(2_000_000)],
@@ -409,6 +409,9 @@ defmodule Vdr.RedisStream.RDBTest do
   defp replicated_value(id, :zset, key), do: unwrap(Veidrodelis.zrange(id, 0, key, 0, -1))
 
   defp unwrap({:ok, value}), do: value
+
+  defp parse_score("inf"), do: :pos_inf
+  defp parse_score("-inf"), do: :neg_inf
 
   defp parse_score(score) do
     {value, ""} = Float.parse(score)

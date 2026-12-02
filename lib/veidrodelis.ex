@@ -66,7 +66,11 @@ defmodule Veidrodelis do
   @type instance_id :: term()
   @type key :: binary()
   @type hash_key :: binary()
-  @type score :: float()
+  @typedoc """
+  A sorted set score. BEAM floats cannot be infinite, so `+inf` and `-inf`
+  scores are represented by the atoms `:pos_inf` and `:neg_inf`.
+  """
+  @type score :: float() | :pos_inf | :neg_inf
   @type value :: binary()
   @type db :: non_neg_integer()
   @type command :: tuple()
@@ -684,6 +688,7 @@ defmodule Veidrodelis do
 
   @doc """
   Returns all members in the sorted set stored at key with scores between min and max (inclusive).
+  Use `:neg_inf` and `:pos_inf` for unbounded ranges.
 
   If `with_scores` is `true`, returns a list of `{member, score}` tuples.
   If `with_scores` is `false`, returns a list of members only.
