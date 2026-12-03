@@ -185,53 +185,45 @@ defmodule Vdr.TSProj do
   end
 
   def handle_call(%__MODULE__{} = state, {:unwatch, pid, db, key}) do
-    case Vdr.TS.Watch.delete(state.watch, pid, db, key) do
-      {:ok, new_watch, 0} ->
-        # Last watch for this pid - demonitor
-        case Map.get(state.monitors, pid) do
-          nil -> :ok
-          monitor_ref -> Process.demonitor(monitor_ref, [:flush])
-        end
-
-        new_monitors = Map.delete(state.monitors, pid)
-        new_state = %{state | watch: new_watch, monitors: new_monitors}
-        {:reply, :ok, new_state}
-
-      {:ok, new_watch, _remaining} ->
-        # Pid still has other watches - keep monitoring
-        new_state = %{state | watch: new_watch}
-        {:reply, :ok, new_state}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
+    state.watch
+    |> Vdr.TS.Watch.delete(pid, db, key)
+    |> handle_unwatch(state, pid)
   end
 
   def handle_call(%__MODULE__{} = state, {:unwatch_prefix, pid, db, prefix}) do
-    case Vdr.TS.Watch.delete_prefix(state.watch, pid, db, prefix) do
-      {:ok, new_watch, 0} ->
-        # Last watch for this pid - demonitor
-        case Map.get(state.monitors, pid) do
-          nil -> :ok
-          monitor_ref -> Process.demonitor(monitor_ref, [:flush])
-        end
-
-        new_monitors = Map.delete(state.monitors, pid)
-        new_state = %{state | watch: new_watch, monitors: new_monitors}
-        {:reply, :ok, new_state}
-
-      {:ok, new_watch, _remaining} ->
-        # Pid still has other watches - keep monitoring
-        new_state = %{state | watch: new_watch}
-        {:reply, :ok, new_state}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
+    state.watch
+    |> Vdr.TS.Watch.delete_prefix(pid, db, prefix)
+    |> handle_unwatch(state, pid)
   end
 
   def handle_call(%__MODULE__{} = state, _message) do
     {:reply, {:error, :not_implemented}, state}
+  end
+
+  # Replies `{:ok, ref}` when the caller may drop pending `{ref, _}` events.
+  # All events for the deleted watch were sent before this reply, so they are
+  # already in the caller's mailbox. Replies `:ok` when another watch of the
+  # caller uses the same ref, because dropping would lose its events.
+  defp handle_unwatch({:ok, new_watch, remaining, ref}, state, pid) do
+    monitors =
+      if remaining == 0 do
+        # Last watch for this pid - demonitor
+        case Map.get(state.monitors, pid) do
+          nil -> :ok
+          monitor_ref -> Process.demonitor(monitor_ref, [:flush])
+        end
+
+        Map.delete(state.monitors, pid)
+      else
+        state.monitors
+      end
+
+    reply = if Vdr.TS.Watch.ref_in_use?(new_watch, pid, ref), do: :ok, else: {:ok, ref}
+    {:reply, reply, %{state | watch: new_watch, monitors: monitors}}
+  end
+
+  defp handle_unwatch({:error, reason}, state, _pid) do
+    {:reply, {:error, reason}, state}
   end
 
   @impl Vdr.RedisStream.Callback

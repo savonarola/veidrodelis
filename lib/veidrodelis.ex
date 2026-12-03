@@ -316,6 +316,12 @@ defmodule Veidrodelis do
   @doc """
   Unsubscribes from updates for a specific key.
 
+  Must be called from the process that called `watch/5`. The function removes
+  messages for this watch that are already in the mailbox of the calling process.
+  No messages for this watch arrive after the function returns. When another watch
+  of the calling process uses the same `ref`, the function keeps the messages for
+  that `ref`.
+
   ## Parameters
 
     * `id` - Veidrodelis instance ID
@@ -339,7 +345,9 @@ defmodule Veidrodelis do
   def unwatch(id, db, key, timeout \\ 5000) when is_integer(db) and is_binary(key) do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.call(pid, {:unwatch, self(), db, key}, timeout)
+        pid
+        |> Replica.call({:unwatch, self(), db, key}, timeout)
+        |> flush_watch_events()
 
       :not_found ->
         {:error, :not_found}
@@ -348,6 +356,12 @@ defmodule Veidrodelis do
 
   @doc """
   Unsubscribes from updates for a specific key prefix.
+
+  Must be called from the process that called `watch_prefix/5`. The function removes
+  messages for this watch that are already in the mailbox of the calling process.
+  No messages for this watch arrive after the function returns. When another watch
+  of the calling process uses the same `ref`, the function keeps the messages for
+  that `ref`.
 
   ## Parameters
 
@@ -372,12 +386,27 @@ defmodule Veidrodelis do
       when is_integer(db) and is_binary(prefix) do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.call(pid, {:unwatch_prefix, self(), db, prefix}, timeout)
+        pid
+        |> Replica.call({:unwatch_prefix, self(), db, prefix}, timeout)
+        |> flush_watch_events()
 
       :not_found ->
         {:error, :not_found}
     end
   end
+
+  # The replica sends watch events and the unwatch reply from the same process,
+  # so all events for the removed watch are already in the mailbox.
+  defp flush_watch_events({:ok, ref}) do
+    receive do
+      {^ref, %Vdr.WatchEvent.Update{}} -> flush_watch_events({:ok, ref})
+      {^ref, %Vdr.WatchEvent.Init{}} -> flush_watch_events({:ok, ref})
+    after
+      0 -> :ok
+    end
+  end
+
+  defp flush_watch_events(reply), do: reply
 
   # Data access methods
 

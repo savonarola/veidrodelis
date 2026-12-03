@@ -194,6 +194,42 @@ defmodule Veidrodelis.Integration.WatchTest do
       refute_receive {^ref, _}, 1000
     end
 
+    test "unwatch drops pending events for the watch and keeps other events", %{redis: redis} do
+      ref = make_ref()
+      other_ref = make_ref()
+      :ok = Veidrodelis.watch(vdr_id(), 0, "pending:key", ref)
+      :ok = Veidrodelis.watch(vdr_id(), 0, "pending:other", other_ref)
+
+      Redix.command!(redis, ["SET", "pending:key", "value1"])
+      Redix.command!(redis, ["SET", "pending:key", "value2"])
+      Redix.command!(redis, ["SET", "pending:other", "value"])
+      wait_for_pending_events(ref, 2)
+      wait_for_pending_events(other_ref, 1)
+
+      :ok = Veidrodelis.unwatch(vdr_id(), 0, "pending:key")
+
+      refute_received {^ref, _}
+      assert_received {^other_ref, %Vdr.WatchEvent.Update{command: {:set, "pending:other", _}}}
+    end
+
+    test "unwatch keeps pending events when another watch uses the same ref", %{redis: redis} do
+      ref = make_ref()
+      :ok = Veidrodelis.watch(vdr_id(), 0, "shared_ref:key", ref)
+      :ok = Veidrodelis.watch_prefix(vdr_id(), 0, "shared_ref:prefix:", ref)
+
+      Redix.command!(redis, ["SET", "shared_ref:key", "value"])
+      wait_for_pending_events(ref, 1)
+
+      :ok = Veidrodelis.unwatch(vdr_id(), 0, "shared_ref:key")
+
+      assert_received {^ref, %Vdr.WatchEvent.Update{command: {:set, "shared_ref:key", _}}}
+
+      Redix.command!(redis, ["SET", "shared_ref:prefix:1", "value"])
+
+      assert_receive {^ref, %Vdr.WatchEvent.Update{command: {:set, "shared_ref:prefix:1", _}}},
+                     2000
+    end
+
     test "watches are per-database scoped", %{redis: redis} do
       ref_db0 = make_ref()
       ref_db1 = make_ref()
@@ -341,6 +377,19 @@ defmodule Veidrodelis.Integration.WatchTest do
       Redix.command!(redis, ["SET", "prefix:temp:key", "value"])
 
       refute_receive {^ref, _}, 1000
+    end
+
+    test "unwatch_prefix drops pending events for the watch", %{redis: redis} do
+      ref = make_ref()
+      :ok = Veidrodelis.watch_prefix(vdr_id(), 0, "prefix:pending:", ref)
+
+      Redix.command!(redis, ["SET", "prefix:pending:1", "value"])
+      Redix.command!(redis, ["SET", "prefix:pending:2", "value"])
+      wait_for_pending_events(ref, 2)
+
+      :ok = Veidrodelis.unwatch_prefix(vdr_id(), 0, "prefix:pending:")
+
+      refute_received {^ref, _}
     end
 
     test "returns error when trying to watch same prefix twice from same process" do
@@ -707,6 +756,14 @@ defmodule Veidrodelis.Integration.WatchTest do
       :ok = wait_min_version(vdr_id(), ref, "events_version", version)
 
       # 4. Here we are sure that `["LPUSH", "events", "myevent"]` is replicated to the local Veidrodelis instance.
+    end
+  end
+
+  # Waits until `count` events for `ref` are in the mailbox without receiving them.
+  defp wait_for_pending_events(ref, count) do
+    assert_within 2000 do
+      {:messages, messages} = Process.info(self(), :messages)
+      assert count == Enum.count(messages, &match?({^ref, _}, &1))
     end
   end
 end

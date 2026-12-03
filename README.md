@@ -288,6 +288,11 @@ The watches produce two types of events:
 - Init event: `{ref, %Vdr.WatchEvent.Init{}}`
   Sent when Veidrodelis (re)connected and finished initialization of the local projection, i.e. reading the RDB snapshot.
 
+Call `unwatch` and `unwatch_prefix` from the process that created the watch.
+When they return, the mailbox of that process holds no events for the removed watch, and no new events for it arrive.
+When another watch of the same process uses the same `ref`, the events for that `ref` stay in the mailbox.
+Use a distinct `ref` for each watch to get the guarantee for every watch.
+
 Watches have the following properties:
 - Each process can watch the same key only once.
 - Each process can watch the same prefix only once.

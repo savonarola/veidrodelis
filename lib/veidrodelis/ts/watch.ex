@@ -25,8 +25,8 @@ defmodule Vdr.TS.Watch do
       [{:my_ref, _pid}] = Vdr.TS.Watch.lookup(watch, 0, "user:123")
       [{:prefix_ref, _pid}] = Vdr.TS.Watch.lookup_prefix(watch, 0, "team:42:user:1")
 
-      {:ok, watch, _remaining} = Vdr.TS.Watch.delete(watch, self(), 0, "user:123")
-      {:ok, watch, _remaining} = Vdr.TS.Watch.delete_prefix(watch, self(), 0, "team:42:")
+      {:ok, watch, _remaining, :my_ref} = Vdr.TS.Watch.delete(watch, self(), 0, "user:123")
+      {:ok, watch, _remaining, :prefix_ref} = Vdr.TS.Watch.delete_prefix(watch, self(), 0, "team:42:")
 
       watch = Vdr.TS.Watch.delete_all(watch, self())
   """
@@ -170,9 +170,9 @@ defmodule Vdr.TS.Watch do
   @doc """
   Deletes a single watch entry for the given pid, database, and key.
 
-  Returns `{:ok, updated_watch, remaining_count}` on success, where `remaining_count`
-  is the number of watches remaining for the pid. Returns `{:error, reason}` if the
-  watch entry does not exist.
+  Returns `{:ok, updated_watch, remaining_count, ref}` on success, where `remaining_count`
+  is the number of watches remaining for the pid and `ref` is the reference of the
+  deleted watch. Returns `{:error, reason}` if the watch entry does not exist.
 
   ## Parameters
 
@@ -185,13 +185,15 @@ defmodule Vdr.TS.Watch do
 
       iex> watch = Vdr.TS.Watch.create()
       iex> {:ok, watch} = Vdr.TS.Watch.add(watch, self(), 0, "key1", :ref1)
-      iex> {:ok, watch, 0} = Vdr.TS.Watch.delete(watch, self(), 0, "key1")
+      iex> {:ok, watch, 0, :ref1} = Vdr.TS.Watch.delete(watch, self(), 0, "key1")
       iex> {:error, :not_found} = Vdr.TS.Watch.delete(watch, self(), 0, "key1")
   """
   @spec delete(t(), pid(), non_neg_integer(), String.t()) ::
-          {:ok, t(), non_neg_integer()} | {:error, atom()}
+          {:ok, t(), non_neg_integer(), term()} | {:error, atom()}
   def delete(%__MODULE__{} = watch, pid, db, key) when is_integer(db) and is_binary(key) do
-    unless get_in(watch.key_to_pids, [db, key, pid]) do
+    ref = get_in(watch.key_to_pids, [db, key, pid])
+
+    unless ref do
       {:error, :not_found}
     else
       key_to_pids = delete_pid_from_db_value(watch.key_to_pids, db, key, pid)
@@ -223,16 +225,16 @@ defmodule Vdr.TS.Watch do
 
       remaining_count = exact_count + prefix_watch_count(watch, pid)
 
-      {:ok, %{watch | key_to_pids: key_to_pids, pid_to_keys: pid_to_keys}, remaining_count}
+      {:ok, %{watch | key_to_pids: key_to_pids, pid_to_keys: pid_to_keys}, remaining_count, ref}
     end
   end
 
   @doc """
   Deletes a single prefix watch entry for the given pid, database, and prefix.
 
-  Returns `{:ok, updated_watch, remaining_count}` on success, where `remaining_count`
-  is the number of watches remaining for the pid. Returns `{:error, reason}` if the
-  prefix watch entry does not exist.
+  Returns `{:ok, updated_watch, remaining_count, ref}` on success, where `remaining_count`
+  is the number of watches remaining for the pid and `ref` is the reference of the
+  deleted watch. Returns `{:error, reason}` if the prefix watch entry does not exist.
 
   ## Parameters
 
@@ -245,14 +247,16 @@ defmodule Vdr.TS.Watch do
 
       iex> watch = Vdr.TS.Watch.create()
       iex> {:ok, watch} = Vdr.TS.Watch.add_prefix(watch, self(), 0, "user:", :ref1)
-      iex> {:ok, watch, 0} = Vdr.TS.Watch.delete_prefix(watch, self(), 0, "user:")
+      iex> {:ok, watch, 0, :ref1} = Vdr.TS.Watch.delete_prefix(watch, self(), 0, "user:")
       iex> {:error, :not_found} = Vdr.TS.Watch.delete_prefix(watch, self(), 0, "user:")
   """
   @spec delete_prefix(t(), pid(), non_neg_integer(), String.t()) ::
-          {:ok, t(), non_neg_integer()} | {:error, atom()}
+          {:ok, t(), non_neg_integer(), term()} | {:error, atom()}
   def delete_prefix(%__MODULE__{} = watch, pid, db, prefix)
       when is_integer(db) and is_binary(prefix) do
-    unless get_in(watch.prefix_to_pids, [db, prefix, pid]) do
+    ref = get_in(watch.prefix_to_pids, [db, prefix, pid])
+
+    unless ref do
       {:error, :not_found}
     else
       idx = Map.fetch!(watch.idx_by_pid, pid)
@@ -298,8 +302,30 @@ defmodule Vdr.TS.Watch do
            pid_to_prefixes: pid_to_prefixes,
            pid_by_idx: pid_by_idx,
            idx_by_pid: idx_by_pid
-       }, remaining_count}
+       }, remaining_count, ref}
     end
+  end
+
+  @doc """
+  Returns `true` when the pid has an exact or prefix watch that uses `ref`.
+
+  ## Examples
+
+      iex> watch = Vdr.TS.Watch.create()
+      iex> {:ok, watch} = Vdr.TS.Watch.add(watch, self(), 0, "key1", :ref1)
+      iex> {:ok, watch} = Vdr.TS.Watch.add_prefix(watch, self(), 0, "user:", :ref1)
+      iex> {:ok, watch, 1, :ref1} = Vdr.TS.Watch.delete(watch, self(), 0, "key1")
+      iex> Vdr.TS.Watch.ref_in_use?(watch, self(), :ref1)
+      true
+  """
+  @spec ref_in_use?(t(), pid(), term()) :: boolean()
+  def ref_in_use?(%__MODULE__{} = watch, pid, ref) do
+    uses_ref? = fn value_to_pids, db_values ->
+      Enum.any?(db_values, fn {db, value} -> get_in(value_to_pids, [db, value, pid]) === ref end)
+    end
+
+    uses_ref?.(watch.key_to_pids, Map.get(watch.pid_to_keys, pid, MapSet.new())) or
+      uses_ref?.(watch.prefix_to_pids, Map.get(watch.pid_to_prefixes, pid, MapSet.new()))
   end
 
   @doc """
