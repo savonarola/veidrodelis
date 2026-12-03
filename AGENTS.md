@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working with code in this repository.
 
 ## Project Overview
 
@@ -45,6 +45,9 @@ mix test --trace
 
 # Run a specific test file
 mix test test/veidrodelis/rdb_test.exs
+
+# Include slow tests (reconnection, periodic ACK), excluded by default
+mix test --include slow
 ```
 
 To restart docker containers for testing, run:
@@ -59,6 +62,9 @@ mix format
 
 # Check if code is formatted
 mix format --check-formatted
+
+# Format Rust code (the pre-commit hook checks it)
+cargo fmt
 ```
 
 ## Architecture
@@ -78,8 +84,7 @@ Redis Primary or Replica → TCP/SSL → Vdr.RedisStream.Replica →
 
 ```
 Veidrodelis API → Registry Lookup →
-  TSProj.get(ts_storage, db, key) →
-  Vdr.TS.get(ts_storage, db, key) (direct NIF call, no GenServer)
+  Vdr.TS.read_tx(ts_storage, db, [command]) (direct NIF call, no GenServer)
 ```
 
 ### Core Components
@@ -87,14 +92,15 @@ Veidrodelis API → Registry Lookup →
 **Vdr.TS - Term Storage ([lib/veidrodelis/ts.ex](lib/veidrodelis/ts.ex))**
 - High-performance, thread-safe Rust-native storage for all Redis data types
 - NIF implementation: [native/vdr_ts_nif/src/lib.rs](native/vdr_ts_nif/src/lib.rs)
-- Storage implementation: [native/vdr_ts_nif/src/storage.rs](native/vdr_ts_nif/src/storage.rs)
+- Storage implementation: [native/vdr_ts_nif/src/storage/](native/vdr_ts_nif/src/storage/)
+- Command dispatch: [native/vdr_ts_nif/src/read_commands.rs](native/vdr_ts_nif/src/read_commands.rs), [native/vdr_ts_nif/src/write_commands.rs](native/vdr_ts_nif/src/write_commands.rs)
 - Multi-database support (db parameter)
 - **Batch command execution** via `tx/2` - executes multiple write commands under single mutex lock
 - Direct read operations (no GenServer overhead)
-- Rc-based reference counting for efficient memory management
-- **Lua transaction interface** via `read_tx/3` and `lua_load/2`:
-- **Write operations** (via `tx/2` only):
-- **Read operations** (direct function calls)
+- Arc-based reference counting for efficient memory management
+- **Lua transaction interface** via `read_tx/3` and `lua_load/2`
+- **Write operations** via `tx/2` only
+- **Read operations** via `read_tx/3` with a list of command tuples
 - Rust dependencies: `im` (immutable data structures), `indexset`, `ordered-float`, `mlua` (LuaJIT)
 
 **Vdr.TSProj - TS-based Projection ([lib/veidrodelis/ts_proj.ex](lib/veidrodelis/ts_proj.ex))**
@@ -115,28 +121,26 @@ Veidrodelis API → Registry Lookup →
 - SSL/TLS support
 - Periodic REPLCONF ACK
 - State machine: init → auth → ping → replconf → psync → replication
-- Callbacks: `init`, `handle_replication_start`, `handle_streaming_start`, `handle_command`, `handle_call`, `handle_destroy`
+- Callbacks: `init`, `handle_replication_start`, `handle_streaming_start`, `handle_commands`, `handle_call`, `handle_info`, `handle_destroy`
 
 **Vdr.RedisStream.Parser - Rust-based Parser ([lib/veidrodelis/redis_stream/parser.ex](lib/veidrodelis/redis_stream/parser.ex))**
 - Rust NIF wrapper for streaming parser
 - NIF implementation: [native/vdr_redis_nif/src/replica.rs](native/vdr_redis_nif/src/replica.rs)
 - Handles RDB + command stream parsing
 - States: WaitingRdb → ReadingRdb → Streaming
-- Returns parsed commands via callbacks
+- Returns parsed commands and flags to `Vdr.RedisStream.Replica`
 
 **RDB Parser ([lib/veidrodelis/redis_stream/rdb.ex](lib/veidrodelis/redis_stream/rdb.ex))**
-- Rust-based RDB parser with Elixir wrapper
+- Rust-based RDB parser, used by the replica parser
 - NIF implementation: [native/vdr_redis_nif/src/rdb.rs](native/vdr_redis_nif/src/rdb.rs)
-- Entry point: `Vdr.RedisStream.RDB.create()` and `Vdr.RedisStream.RDB.data(parser, chunk)`
-- Stateless streaming parser that processes opcodes sequentially
-- Supports all Redis data types: strings, lists, sets, sorted sets, hashes
-- Handles multiple encoding formats: ziplist, listpack, intset, quicklist variants
-- Comprehensive documentation and examples
-- Type specifications for better tooling support
+- The Elixir wrapper `Vdr.RedisStream.RDB.create()` / `Vdr.RedisStream.RDB.data(parser, chunk)` is used only by tests
+- Stateful streaming parser that processes opcodes sequentially
+- Supports strings, lists, sets, sorted sets, hashes (including hashes with field TTLs)
+- Handles listpack, intset, quicklist v2 and LZF encodings; skips streams, module values and function libraries
 
 **RedisStream Callback Behavior ([lib/veidrodelis/redis_stream/callback.ex](lib/veidrodelis/redis_stream/callback.ex))**
 - Defines callbacks for replication lifecycle events
-- Main callback: `on_command/3` - called for each parsed Redis command
+- Main callback: `handle_commands/2` - called with each batch of parsed commands
 - Returns: `{:ok, new_state}` or `{:error, reason}`
 
 **Vdr.Registry ([lib/veidrodelis/registry.ex](lib/veidrodelis/registry.ex))**
@@ -149,9 +153,9 @@ Veidrodelis API → Registry Lookup →
 ### Working with TS Storage
 - TS (Term Storage) is a Rust NIF providing thread-safe storage with internal locking
 - For atomic multi-command operations, always use `Vdr.TS.tx/2` to execute under a single mutex lock
-- TS storage uses Rc-based reference counting - no need to manually manage memory
+- TS storage uses Arc-based reference counting - no need to manually manage memory
 - Direct NIF calls bypass GenServer overhead for maximum read performance
-- Multi-database support via the `db` parameter (defaults to 0)
+- Multi-database support via the `db` parameter
 - **CRITICAL**: All mutating functions (write operations) should return `Result<(), &'static str>` (i.e., `Ok(())` on success). They are only used for replication where return values are not needed. Only read operations should return meaningful data (counts, values, etc.)
 
 ### Working with Transactions
@@ -171,11 +175,11 @@ Veidrodelis API → Registry Lookup →
 
 ### Working with the Lua Interface
 - **Architecture**: Each TS storage instance contains an embedded LuaJIT VM
-- **Initialization**: Lua VM and all `ts.*` functions are created once during `StorageInner::new()` in [native/vdr_ts_nif/src/storage.rs](native/vdr_ts_nif/src/storage.rs)
+- **Initialization**: Lua VM and all `ts.*` functions are created once in `new_lua()` in [native/vdr_ts_nif/src/storage/lua.rs](native/vdr_ts_nif/src/storage/lua.rs), called from `StorageInner::new()`
 - **Function exposure**: All read-only TS functions are exposed to Lua via the `ts` global table
 - **Execution model**:
   - Scripts/bytecode execute atomically under the storage mutex
-  - Storage pointer passed via `LightUserData` in Lua globals
+  - Storage pointer passed via `LightUserData` in the `__storage_ptr` Lua global
   - Database ID passed via `__db` global variable
   - Functions use `get_tx_ctx()` helper to extract storage and db
 - **Performance optimizations**:
@@ -183,12 +187,12 @@ Veidrodelis API → Registry Lookup →
   - Zero overhead function calls from Lua
   - Bytecode compilation via `lua_load/2` for script reuse
 - **Adding new Lua functions**: When adding new read-only TS operations:
-  1. Create the Lua function in `StorageInner::new()` following the pattern
+  1. Create the Lua function in `new_lua()` following the pattern
   2. Use `get_tx_ctx(&lua_ctx)` to get storage and db
   3. Call the underlying storage method
   4. Convert result to appropriate Lua type
   5. Register function in the `ts` table
-  6. Add corresponding test in `ts_test.exs` (both direct and via `read_tx`)
+  6. Add corresponding tests in `test/veidrodelis/integration/` (both direct and via `read_tx`)
 - **Function naming**: Lua functions should match Elixir function names (e.g., `ts.get`, `ts.hget`, `ts.zfirst`)
 - **Return values from Lua scripts** (types preserved):
   - Strings: Return as Elixir binary
@@ -203,15 +207,13 @@ Veidrodelis API → Registry Lookup →
 
 ### When adding new features
 - Implement in Elixir in `lib/veidrodelis/*.ex`
-- If adding to TS storage, also update Rust code in `native/vdr_ts_nif/src/storage.rs` and `native/vdr_ts_nif/src/lib.rs`
-- **CRITICAL**: When adding new read-only TS functions, ALWAYS add corresponding Lua function in `StorageInner::new()`:
+- If adding to TS storage, also update Rust code in `native/vdr_ts_nif/src/storage/` and the dispatch in `native/vdr_ts_nif/src/read_commands.rs` or `native/vdr_ts_nif/src/write_commands.rs`
+- **CRITICAL**: When adding new read-only TS functions, ALWAYS add corresponding Lua function in `new_lua()`:
   - Follow the existing pattern using `get_tx_ctx()` helper
   - Register the function in the `ts` table
-  - Add tests in `ts_proj/` for both direct call and Lua execution via `tx`
+  - Add tests in `test/veidrodelis/integration/` for both direct call and Lua execution via `read_tx`
   - This ensures feature parity between direct access and Lua transactions
-  - Add smoke `integration/` tests
-- **CRITICAL**: When adding mutating ts functions:
-  - Do not add `ts_proj/` tests. Instead, add `integration/` tetst.
+- **CRITICAL**: When adding mutating ts functions, add `test/veidrodelis/integration/` tests.
 - Add comprehensive documentation with `@doc` and examples
 - Add tests in `test/veidrodelis/*_test.exs` (ExUnit). Do not start ad-hoc elixir scripts for testing, add a proper test module instead.
 - Ensure proper typespecs for better tooling support
