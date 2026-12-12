@@ -1,0 +1,107 @@
+defmodule Writes do
+  @moduledoc """
+  Run `mix do compile --force + run benchmark/writes.exs` to build a release NIF.
+  KEYS, OPS, BATCH and BYTES control the single-writer workload.
+  Times are medians of five runs. Inputs and scripts are prepared before timing.
+  """
+  alias Veidrodelis, as: V
+
+  def run do
+    keys = integer("KEYS", 100_000)
+    ops = integer("OPS", 100_000)
+    batch = integer("BATCH", 8)
+    bytes = integer("BYTES", 16)
+    true = keys >= batch and ops >= batch and batch > 0 and bytes > 0
+    {:ok, store} = V.new()
+    table = :ets.new(:writes, [:set, :public, write_concurrency: true])
+    value = :binary.copy("x", bytes)
+    IO.puts("keys=#{keys} ops=#{ops} batch=#{batch} bytes=#{bytes} (ns/update)")
+
+    for i <- 1..keys do
+      k = "key:#{i}"
+      true = :ets.insert(table, {k, value})
+      {:ok, true} = V.set(store, 0, k, value)
+    end
+
+    :rand.seed(:exsss, {1, 2, 3})
+    inputs = for _ <- 1..max(batch, 4096), do: "key:#{:rand.uniform(keys)}"
+    singles = List.to_tuple(inputs)
+    measure("ETS insert", ops, 1, singles, fn k -> true = :ets.insert(table, {k, value}) end)
+    measure("V set", ops, 1, singles, fn k -> {:ok, true} = V.set(store, 0, k, value) end)
+
+    :ets.insert(table, {"n", 0})
+    {:ok, true} = V.set(store, 0, "n", "0")
+    counter = fn _ -> :ets.update_counter(table, "n", 1) end
+    measure("ETS update_counter", ops, 1, {nil}, counter)
+    measure("V incr", ops, 1, {nil}, fn _ -> {:ok, _} = V.incr(store, 0, "n") end)
+
+    batches = Enum.chunk_every(inputs, batch, batch, :discard)
+    rows = List.to_tuple(for ks <- batches, do: for(k <- ks, do: {k, value}))
+    commands = List.to_tuple(for ks <- batches, do: for(k <- ks, do: {:set, k, value}))
+    measure("ETS insert list", ops, batch, rows, fn items -> true = :ets.insert(table, items) end)
+
+    measure("ETS set loop", ops, batch, commands, fn items ->
+      {:ok, Enum.map(items, fn {:set, k, v} -> {:ok, :ets.insert(table, {k, v})} end)}
+    end)
+
+    expected = {:ok, List.duplicate({:ok, true}, batch)}
+    ^expected = V.write_tx(store, 0, elem(commands, 0))
+
+    measure("V write_tx set", ops, batch, commands, fn items ->
+      {:ok, _} = V.write_tx(store, 0, items)
+    end)
+
+    increments = List.duplicate({:incr, "n"}, batch)
+    counters = List.duplicate({2, 1}, batch)
+    source = "local n; for i=1,#{batch} do n=ts.incr('n') end; return n"
+    {:ok, compiled} = V.lua_load(store, source)
+
+    measure("ETS counter list", ops, batch, {counters}, fn items ->
+      :ets.update_counter(table, "n", items)
+    end)
+
+    measure("ETS incr loop", ops, batch, {increments}, fn items ->
+      {:ok, Enum.map(items, fn {:incr, k} -> {:ok, :ets.update_counter(table, k, 1)} end)}
+    end)
+
+    measure("V write_tx incr", ops, batch, {increments}, fn items ->
+      {:ok, _} = V.write_tx(store, 0, items)
+    end)
+
+    for {label, script} <- [{"source", source}, {"compiled", compiled}] do
+      measure("V Lua #{label}", ops, batch, {script}, fn script ->
+        {:ok, _} = V.write_tx(store, 0, script)
+      end)
+    end
+
+    total = :ets.lookup_element(table, "n", 2) + batch * calls(div(ops, batch))
+    {:ok, count} = V.get(store, 0, "n")
+    ^total = String.to_integer(count)
+  end
+
+  defp integer(name, default), do: String.to_integer(System.get_env(name, to_string(default)))
+  defp calls(n), do: 5 * n + min(n, 1000)
+
+  defp measure(label, ops, batch, inputs, fun) do
+    n = div(ops, batch)
+    loop(min(n, 1000), inputs, fun)
+
+    times =
+      for _ <- 1..5 do
+        start = System.monotonic_time(:nanosecond)
+        loop(n, inputs, fun)
+        (System.monotonic_time(:nanosecond) - start) / (n * batch)
+      end
+
+    IO.puts("#{String.pad_trailing(label, 22)} #{round(Enum.at(Enum.sort(times), 2))}")
+  end
+
+  defp loop(0, _, _), do: :ok
+
+  defp loop(n, inputs, fun) do
+    fun.(elem(inputs, rem(n, tuple_size(inputs))))
+    loop(n - 1, inputs, fun)
+  end
+end
+
+Writes.run()

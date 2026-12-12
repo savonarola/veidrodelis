@@ -110,6 +110,40 @@ defmodule Vdr.TS do
   @spec tx(storage(), [tuple()], boolean()) :: [term()]
   def tx(_storage, _commands, _fail_closed), do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec write(storage(), non_neg_integer(), tuple() | [tuple()] | binary() | reference()) ::
+          {:ok, term()} | {:error, term()}
+  def write(store, db, script) when is_binary(script) or is_reference(script),
+    do: write_tx_lua(store, db, script)
+
+  def write(store, db, {:incr, key} = cmd) when is_binary(key) and byte_size(key) <= 4096 do
+    case try_incr(store, db, key) do
+      :busy -> write_wait(store, db, cmd)
+      result -> result
+    end
+  end
+
+  def write(store, db, {:set, key, value} = cmd)
+      when is_binary(key) and is_binary(value) and byte_size(key) <= 4096 and
+             byte_size(value) <= 4096 do
+    case try_set(store, db, key, value) do
+      :busy -> write_wait(store, db, cmd)
+      result -> result
+    end
+  end
+
+  def write(store, db, commands) do
+    case try_write(store, db, commands) do
+      :busy -> write_wait(store, db, commands)
+      result -> result
+    end
+  end
+
+  defp try_write(_store, _db, _input), do: :erlang.nif_error(:nif_not_loaded)
+  defp try_incr(_store, _db, _key), do: :erlang.nif_error(:nif_not_loaded)
+  defp try_set(_store, _db, _key, _value), do: :erlang.nif_error(:nif_not_loaded)
+  defp write_wait(_store, _db, _input), do: :erlang.nif_error(:nif_not_loaded)
+  defp write_tx_lua(_store, _db, _script), do: :erlang.nif_error(:nif_not_loaded)
+
   @spec lua_load(source(), binary()) ::
           {:ok, Veidrodelis.lua_compiled_script()} | {:error, term()}
   def lua_load(_source, _script), do: :erlang.nif_error(:nif_not_loaded)

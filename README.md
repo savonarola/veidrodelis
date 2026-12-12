@@ -7,9 +7,9 @@
 
 # Veidrodelis
 
-**Local Read-Only Projection of Valkey/Redis Data**
+**In-process storage with optional Valkey/Redis replication**
 
-Veidrodelis connects to Valkey or Redis as a replica and builds a local, read-only projection of the data inside your Erlang/Elixir node.
+Veidrodelis can run as a writable local store or connect to Valkey or Redis as a replica and build a local, read-only projection inside your Erlang/Elixir node.
 
 This allows to implement patterns with frequent reads and less frequent writes efficiently. Write commands are issued to the remote Valkey/Redis instance via a standard client like Redix, while reads are served from the local projection with little latency.
 
@@ -55,7 +55,40 @@ end
 
 ## Usage
 
-### Simple example
+### Standalone storage
+
+Create a store and share its handle with processes on the same node. The store
+uses binary keys and values. It lasts until the VM collects the last reference.
+
+```elixir
+alias Veidrodelis, as: V
+{:ok, store} = V.new()
+{:ok, true} = V.setnx(store, 0, "counter", "0")
+{:ok, 1} = V.incr(store, 0, "counter")
+
+{:ok, [{:ok, 1}, {:ok, 1}]} = V.write_tx(store, 0, [
+  {:hset, "user:1", "name", "Alice"},
+  {:zadd, "ranking", [{100, "user:1"}]}
+])
+
+{:ok, script} = V.lua_load(store, """
+if ts.get('counter') == '1' then return ts.incr('counter') end
+""")
+{:ok, 2} = V.write_tx(store, 0, script)
+{:ok, "2"} = V.get(store, 0, "counter")
+```
+
+Use `set`, `setnx`, `del`, `incr`, `incrby`, `hset`, `hincrby`, `hdel`,
+`sadd`, `srem`, `lpush`, `rpush`, `lpop`, `rpop`, `zadd` and `zrem` directly,
+in a command list or through Lua `ts` functions. Each batch or script holds one
+exclusive lock. A command error does not stop a batch. A script error stops the
+script. Earlier changes persist in both cases. Reads use the same API as replicas.
+
+Run `mix do compile --force + run benchmark/writes.exs` to compare local writes
+with ETS using the release build. Set `BATCH` to change the number of updates
+per transaction.
+
+### Replication example
 
 The most basic setup: connect Veidrodelis for reads, Redix for writes.
 

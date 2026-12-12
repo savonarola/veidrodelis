@@ -48,7 +48,7 @@ impl StorageInner {
         key: &[u8],
         members: &[(Score, &[u8])],
         options: &[ZAddOption],
-    ) -> Result<(), &'static str> {
+    ) -> Result<usize, &'static str> {
         // Parse options
         let mut nx = false;
         let mut xx = false;
@@ -101,6 +101,7 @@ impl StorageInner {
         };
 
         let zset = Arc::make_mut(zset);
+        let before = zset.entries.len();
         for (score, member) in members {
             // Fetch old score once and reuse it
             let old_score = zset.entries.get(*member).copied();
@@ -149,17 +150,17 @@ impl StorageInner {
             zset.insert(member, final_score);
         }
 
-        Ok(())
+        Ok(zset.entries.len() - before)
     }
 
     /// Remove members from sorted set.
-    pub fn zrem(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn zrem(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<usize, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let zset = match value {
@@ -167,9 +168,11 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
+        let mut removed = 0;
         for member in members {
             // Use direct HashMap removal with &[u8]
             if let Some(score) = zset.entries.remove(*member) {
+                removed += 1;
                 // Use ZSetIndexKeyRef for removal
                 let lookup_key = ZSetIndexKey::create_ref(score, member);
                 zset.index.remove(&lookup_key);
@@ -181,7 +184,7 @@ impl StorageInner {
             db_map.remove(key);
         }
 
-        Ok(())
+        Ok(removed)
     }
 
     /// Get the score of a member in sorted set.

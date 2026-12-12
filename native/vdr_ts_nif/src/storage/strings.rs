@@ -155,6 +155,20 @@ impl StorageInner {
     /// Set a key-value pair in a specific database
     pub fn set(&mut self, db: u64, key: &[u8], value: &[u8]) {
         let db_map = self.map.entry(db).or_default();
+        if let Some(current) = db_map.get_mut(key) {
+            if let StorageValue::String(bytes) = current {
+                if let Some(bytes) = Arc::get_mut(bytes) {
+                    if bytes.capacity() <= 8192 || bytes.capacity() <= value.len().saturating_mul(2)
+                    {
+                        bytes.clear();
+                        bytes.extend_from_slice(value);
+                        return;
+                    }
+                }
+            }
+            *current = StorageValue::String(Arc::new(value.to_vec()));
+            return;
+        }
         db_map.insert(
             Bytes::new(key),
             StorageValue::String(Arc::new(value.to_vec())),
@@ -178,10 +192,21 @@ impl StorageInner {
     }
 
     /// Delete a key from a specific database
-    pub fn del(&mut self, db: u64, key: &[u8]) {
-        if let Some(db_map) = self.map.get_mut(&db) {
-            db_map.remove(key);
+    pub fn del(&mut self, db: u64, key: &[u8]) -> usize {
+        usize::from(
+            self.map
+                .get_mut(&db)
+                .and_then(|map| map.remove(key))
+                .is_some(),
+        )
+    }
+
+    pub fn setnx(&mut self, db: u64, key: &[u8], value: &[u8]) -> bool {
+        if let Entry::Vacant(entry) = self.map.entry(db).or_default().entry(Bytes::new(key)) {
+            entry.insert(StorageValue::String(Arc::new(value.to_vec())));
+            return true;
         }
+        false
     }
 
     /// Null handler for PEXPIREAT - accepts but ignores expiration timestamp
@@ -387,65 +412,35 @@ impl StorageInner {
     }
 
     /// Increment the integer value of a key by 1. Creates key if it doesn't exist (starting from 0).
-    pub fn incr(&mut self, db: u64, key: &[u8]) -> Result<(), &'static str> {
-        let db_map = self.map.entry(db).or_default();
-
-        match db_map.entry(Bytes::new(key)) {
-            Entry::Occupied(mut e) => {
-                match e.get_mut() {
-                    StorageValue::String(existing) => {
-                        // Parse current value as integer
-                        let current_str = String::from_utf8_lossy(existing.as_slice());
-                        let current: i64 = current_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
-
-                        let new_value = current.checked_add(1).ok_or("increment would overflow")?;
-
-                        *existing = Arc::new(new_value.to_string().into_bytes());
-                        Ok(())
-                    }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
-                }
-            }
-            Entry::Vacant(e) => {
-                // Key doesn't exist, start from 0 and increment to 1
-                e.insert(StorageValue::String(Arc::new(b"1".to_vec())));
-                Ok(())
-            }
-        }
+    pub fn incr(&mut self, db: u64, key: &[u8]) -> Result<i64, &'static str> {
+        self.incrby(db, key, 1)
     }
 
     /// Increment the integer value of a key by the given amount. Creates key if it doesn't exist (starting from 0).
-    pub fn incrby(&mut self, db: u64, key: &[u8], increment: i64) -> Result<(), &'static str> {
+    pub fn incrby(&mut self, db: u64, key: &[u8], increment: i64) -> Result<i64, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
-        match db_map.entry(Bytes::new(key)) {
-            Entry::Occupied(mut e) => {
-                match e.get_mut() {
-                    StorageValue::String(existing) => {
-                        // Parse current value as integer
-                        let current_str = String::from_utf8_lossy(existing.as_slice());
-                        let current: i64 = current_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
-
-                        let new_value = current
-                            .checked_add(increment)
-                            .ok_or("increment would overflow")?;
-
-                        *existing = Arc::new(new_value.to_string().into_bytes());
-                        Ok(())
-                    }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
-                }
+        match db_map.get_mut(key) {
+            Some(StorageValue::String(existing)) => {
+                let current = std::str::from_utf8(existing)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or("value is not an integer or out of range")?;
+                let new_value = current
+                    .checked_add(increment)
+                    .ok_or("increment would overflow")?;
+                let bytes = Arc::make_mut(existing);
+                bytes.clear();
+                bytes.extend_from_slice(itoa::Buffer::new().format(new_value).as_bytes());
+                Ok(new_value)
             }
-            Entry::Vacant(e) => {
-                // Key doesn't exist, start from 0 and add increment
-                e.insert(StorageValue::String(Arc::new(
-                    increment.to_string().into_bytes(),
-                )));
-                Ok(())
+            Some(_) => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            None => {
+                db_map.insert(
+                    Bytes::new(key),
+                    StorageValue::String(Arc::new(increment.to_string().into_bytes())),
+                );
+                Ok(increment)
             }
         }
     }

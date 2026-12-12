@@ -404,7 +404,7 @@ fn handle_incr<'a>(
     let Ok(key) = args[0].decode::<rustler::Binary>() else {
         return Err("INCR requires 1 argument: key must be a binary");
     };
-    inner.incr(db, key.as_slice())
+    inner.incr(db, key.as_slice()).map(drop)
 }
 
 fn handle_incrby<'a>(
@@ -418,7 +418,7 @@ fn handle_incrby<'a>(
             "INCRBY requires 2 arguments: key must be a binary, increment must be an integer",
         );
     };
-    inner.incrby(db, key.as_slice(), increment)
+    inner.incrby(db, key.as_slice(), increment).map(drop)
 }
 
 fn handle_decr<'a>(
@@ -519,7 +519,7 @@ fn handle_sadd<'a>(
         );
     };
     let members_slices: Vec<&[u8]> = members.iter().map(|b| b.as_slice()).collect();
-    inner.sadd(db, key.as_slice(), &members_slices)
+    inner.sadd(db, key.as_slice(), &members_slices).map(drop)
 }
 
 fn handle_srem<'a>(
@@ -536,7 +536,7 @@ fn handle_srem<'a>(
         );
     };
     let members_slices: Vec<&[u8]> = members.iter().map(|b| b.as_slice()).collect();
-    inner.srem(db, key.as_slice(), &members_slices)
+    inner.srem(db, key.as_slice(), &members_slices).map(drop)
 }
 
 fn handle_smove<'a>(
@@ -621,7 +621,7 @@ fn handle_lpush<'a>(
         );
     };
     let values_slices: Vec<&[u8]> = values.iter().map(|b| b.as_slice()).collect();
-    inner.lpush(db, key.as_slice(), &values_slices)
+    inner.lpush(db, key.as_slice(), &values_slices).map(drop)
 }
 
 fn handle_rpush<'a>(
@@ -638,7 +638,7 @@ fn handle_rpush<'a>(
         );
     };
     let values_slices: Vec<&[u8]> = values.iter().map(|b| b.as_slice()).collect();
-    inner.rpush(db, key.as_slice(), &values_slices)
+    inner.rpush(db, key.as_slice(), &values_slices).map(drop)
 }
 
 fn handle_lpop<'a>(
@@ -649,7 +649,7 @@ fn handle_lpop<'a>(
     let Ok(key) = args[0].decode::<rustler::Binary>() else {
         return Err("LPOP requires 1 argument: key must be a binary");
     };
-    inner.lpop(db, key.as_slice())
+    inner.lpop(db, key.as_slice()).map(drop)
 }
 
 fn handle_rpop<'a>(
@@ -660,7 +660,7 @@ fn handle_rpop<'a>(
     let Ok(key) = args[0].decode::<rustler::Binary>() else {
         return Err("RPOP requires 1 argument: key must be a binary");
     };
-    inner.rpop(db, key.as_slice())
+    inner.rpop(db, key.as_slice()).map(drop)
 }
 
 fn handle_lset<'a>(
@@ -852,7 +852,9 @@ fn handle_hset<'a>(
     ) else {
         return Err("HSET requires 3 arguments: key, field, and value must be binaries");
     };
-    inner.hset(db, key.as_slice(), field.as_slice(), value.as_slice())
+    inner
+        .hset(db, key.as_slice(), field.as_slice(), value.as_slice())
+        .map(drop)
 }
 
 fn handle_hmset<'a>(
@@ -887,7 +889,7 @@ fn handle_hdel<'a>(
         );
     };
     let fields_slices: Vec<&[u8]> = fields.iter().map(|f| f.as_slice()).collect();
-    inner.hdel(db, key.as_slice(), &fields_slices)
+    inner.hdel(db, key.as_slice(), &fields_slices).map(drop)
 }
 
 fn handle_hgetdel<'a>(
@@ -925,7 +927,9 @@ fn handle_hincrby<'a>(
     ) else {
         return Err("HINCRBY requires 3 arguments: key and field must be binaries, delta must be an integer");
     };
-    inner.hincrby(db, key.as_slice(), field.as_slice(), delta)
+    inner
+        .hincrby(db, key.as_slice(), field.as_slice(), delta)
+        .map(drop)
 }
 
 fn handle_hincrbyfloat<'a>(
@@ -1039,7 +1043,9 @@ fn handle_zadd<'a>(
         .iter()
         .map(|(score, member)| (OrderedFloat(*score), member.as_slice()))
         .collect();
-    inner.zadd(db, key.as_slice(), &members_slices, &options)
+    inner
+        .zadd(db, key.as_slice(), &members_slices, &options)
+        .map(drop)
 }
 
 fn handle_zrem<'a>(
@@ -1056,7 +1062,7 @@ fn handle_zrem<'a>(
         );
     };
     let members_slices: Vec<&[u8]> = members.iter().map(|m| m.as_slice()).collect();
-    inner.zrem(db, key.as_slice(), &members_slices)
+    inner.zrem(db, key.as_slice(), &members_slices).map(drop)
 }
 
 fn handle_zpopmax<'a>(
@@ -1346,7 +1352,7 @@ fn decode_weights(term: rustler::Term) -> Result<Vec<f64>, rustler::Error> {
         .collect()
 }
 
-fn decode_score(term: rustler::Term) -> Result<f64, rustler::Error> {
+pub(crate) fn decode_score(term: rustler::Term) -> Result<f64, rustler::Error> {
     // IMPORTANT: Check for atoms FIRST! If we try f64 first, atoms decode as 0
     if let Ok(atom) = term.decode::<rustler::Atom>() {
         if atom == atoms::pos_inf() || atom == atoms::infinity() {

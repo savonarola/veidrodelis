@@ -65,6 +65,7 @@ defmodule Veidrodelis do
 
   @type instance_id :: term()
   @opaque read_handle :: {Vdr.ReadHandle, Vdr.TS.reader()}
+  @opaque store :: {Vdr.Store, Vdr.TS.storage()}
   @type key :: binary()
   @type hash_key :: binary()
   @typedoc """
@@ -79,6 +80,96 @@ defmodule Veidrodelis do
   @opaque lua_compiled_script :: reference()
 
   # Public API
+
+  @doc """
+  Creates a local store without a replication connection.
+
+  Pass the handle to any read or write function. Processes on this node can
+  share it. The VM releases the store when the last reference is collected.
+  The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
+
+      {:ok, store} = Veidrodelis.new()
+      {:ok, true} = Veidrodelis.set(store, 0, "name", "Alice")
+      {:ok, "Alice"} = Veidrodelis.get(store, 0, "name")
+  """
+  @spec new(keyword()) :: {:ok, store()}
+  def new(opts \\ []) do
+    Keyword.validate!(opts, [:lua_instruction_limit, :lua_memory_limit])
+    {:ok, {Vdr.Store, Vdr.TS.create(opts)}}
+  end
+
+  @doc """
+  Runs a list of writes or a Lua script under one exclusive store lock.
+
+  Each tuple contains a write function name and its arguments after the database.
+  Commands run in order. An error appears in the result list and later commands
+  still run. A Lua error stops the script. Neither form rolls back earlier writes.
+
+  Scripts can call all reads and writes through `ts`. Use Lua arrays for lists
+  and score-member pairs. Compile repeated scripts with `lua_load/2`.
+  `read_tx/3` rejects writes, even for a compiled script.
+
+      {:ok, store} = Veidrodelis.new()
+      {:ok, [{:ok, 1}, {:ok, 4}]} =
+        Veidrodelis.write_tx(store, 0, [{:incr, "n"}, {:incrby, "n", 3}])
+      {:ok, 5} = Veidrodelis.write_tx(store, 0, "return ts.incr('n')")
+  """
+  @spec write_tx(store(), db(), [command()] | lua_script() | lua_compiled_script()) ::
+          {:ok, term()} | {:error, term()}
+  def write_tx({Vdr.Store, store}, db, input)
+      when is_list(input) or is_binary(input) or is_reference(input),
+      do: Vdr.TS.write(store, db, input)
+
+  def write_tx({Vdr.Store, _}, _, _), do: {:error, :invalid_write_input}
+  def write_tx(_, _, _), do: {:error, :read_only}
+
+  for {name, args, result, description} <- [
+        {:set, [:value], quote(do: true), "Sets a binary value and returns true."},
+        {:setnx, [:value], quote(do: boolean()),
+         "Sets a missing key and returns whether it was inserted."},
+        {:del, [], quote(do: 0 | 1), "Deletes one key and returns the number removed."},
+        {:incr, [], quote(do: integer()), "Increments a counter and returns its new value."},
+        {:incrby, [:delta], quote(do: integer()),
+         "Adds a signed integer and returns the new counter value."},
+        {:hset, [:field, :value], quote(do: 0 | 1),
+         "Sets a hash field and returns 1 for a new field or 0 for an update."},
+        {:hincrby, [:field, :delta], quote(do: integer()),
+         "Adds a signed integer to a hash field and returns its new value."},
+        {:hdel, [:fields], quote(do: non_neg_integer()),
+         "Deletes hash fields and returns the number removed."},
+        {:sadd, [:members], quote(do: non_neg_integer()),
+         "Adds set members and returns the number inserted."},
+        {:srem, [:members], quote(do: non_neg_integer()),
+         "Removes set members and returns the number removed."},
+        {:lpush, [:values], quote(do: non_neg_integer()),
+         "Prepends values in order and returns the new list length."},
+        {:rpush, [:values], quote(do: non_neg_integer()),
+         "Appends values and returns the new list length."},
+        {:lpop, [], quote(do: binary() | nil), "Removes and returns the first value or nil."},
+        {:rpop, [], quote(do: binary() | nil), "Removes and returns the last value or nil."},
+        {:zadd, [:pairs], quote(do: non_neg_integer()),
+         "Adds or updates score-member pairs and returns the number inserted."},
+        {:zrem, [:members], quote(do: non_neg_integer()),
+         "Removes sorted set members and returns the number removed."}
+      ] do
+    types =
+      Enum.map(args, fn
+        :delta -> quote(do: integer())
+        :pairs -> quote(do: nonempty_list({score() | integer(), binary()}))
+        arg when arg in [:members, :fields, :values] -> quote(do: nonempty_list(binary()))
+        _ -> quote(do: binary())
+      end)
+
+    vars = Enum.map(args, &Macro.var(&1, nil))
+    @doc description
+    @spec unquote(name)(store(), db(), key(), unquote_splicing(types)) ::
+            {:ok, unquote(result)} | {:error, term()}
+    def unquote(name)({Vdr.Store, store}, db, key, unquote_splicing(vars)),
+      do: Vdr.TS.write(store, db, {unquote(name), key, unquote_splicing(vars)})
+
+    def unquote(name)(_, _, _, unquote_splicing(List.duplicate(quote(do: _), length(args)))),
+      do: {:error, :read_only}
+  end
 
   @doc """
   Returns a local read handle for a registered instance.
@@ -861,7 +952,7 @@ defmodule Veidrodelis do
   """
   @spec read_tx(instance_id(), db(), [command()] | lua_script() | lua_compiled_script()) ::
           {:ok, term() | [{:ok, term()} | {:error, term()}]} | {:error, term()}
-  def read_tx({Vdr.ReadHandle, reader}, db, commands) do
+  def read_tx({kind, reader}, db, commands) when kind in [Vdr.ReadHandle, Vdr.Store] do
     Vdr.TS.read_tx(reader, db, commands)
   end
 
@@ -877,7 +968,7 @@ defmodule Veidrodelis do
   end
 
   @doc """
-  Compiles Lua source into an opaque resource for repeated reads on this node.
+  Compiles Lua source into an opaque resource for repeated reads or writes on this node.
 
   Pass the opaque compiled script to `read_tx/3` instead of a script string.
   It can be reused on the same BEAM node. Recompile from source after a restart.
@@ -893,7 +984,8 @@ defmodule Veidrodelis do
       {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, compiled)
   """
   @spec lua_load(instance_id(), lua_script()) :: {:ok, lua_compiled_script()} | {:error, term()}
-  def lua_load({Vdr.ReadHandle, reader}, script) when is_binary(script) do
+  def lua_load({kind, reader}, script)
+      when kind in [Vdr.ReadHandle, Vdr.Store] and is_binary(script) do
     Vdr.TS.lua_load(reader, script)
   end
 
@@ -918,5 +1010,6 @@ defmodule Veidrodelis do
   @spec read_source(instance_id() | read_handle()) ::
           Vdr.TS.source() | :not_connected | :diverged | :not_ready
   defp read_source({Vdr.ReadHandle, reader}), do: reader
+  defp read_source({Vdr.Store, store}), do: store
   defp read_source(id), do: Vdr.Registry.read_source(id)
 end

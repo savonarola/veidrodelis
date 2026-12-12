@@ -5,14 +5,16 @@ use std::cell::Cell;
 
 thread_local! {
     static ACTIVE_READ: Cell<Option<(*const StorageInner, u64)>> = const { Cell::new(None) };
+    static ACTIVE_WRITE: Cell<Option<(*mut StorageInner, u64)>> = const { Cell::new(None) };
     static INSTRUCTION_BLOCKS: Cell<u64> = const { Cell::new(0) };
 }
 
-struct ActiveRead;
+struct ActiveTransaction;
 
-impl Drop for ActiveRead {
+impl Drop for ActiveTransaction {
     fn drop(&mut self) {
         ACTIVE_READ.set(None);
+        ACTIVE_WRITE.set(None);
     }
 }
 
@@ -22,9 +24,126 @@ fn get_tx_ctx(_lua_ctx: &mlua::Lua) -> mlua::Result<(&StorageInner, u64)> {
         .get()
         .ok_or_else(|| mlua::Error::runtime("no active read transaction"))?;
     // The synchronous callback runs on the thread holding the storage lock.
-    // ActiveRead clears the pointer before tx returns or unwinds.
+    // ActiveTransaction clears the pointer before tx returns or unwinds.
     let storage = unsafe { &*ptr };
     Ok((storage, db))
+}
+
+fn write<T>(
+    apply: impl FnOnce(&mut StorageInner, u64) -> Result<T, &'static str>,
+) -> mlua::Result<T> {
+    let (ptr, db) = ACTIVE_WRITE
+        .get()
+        .ok_or_else(|| mlua::Error::runtime("write requires write_tx"))?;
+    // Only write_tx installs this pointer under an exclusive lock. The callback
+    // calls storage methods synchronously and never reenters Lua with this borrow.
+    apply(unsafe { &mut *ptr }, db).map_err(mlua::Error::runtime)
+}
+
+fn register_writes(lua: &Lua, ts: &mlua::Table) -> mlua::Result<()> {
+    use mlua::String as Str;
+    ts.set(
+        "set",
+        lua.create_function(|_, (key, value): (Str, Str)| {
+            write(|s, db| {
+                s.set(db, &key.as_bytes(), &value.as_bytes());
+                Ok(true)
+            })
+        })?,
+    )?;
+    ts.set(
+        "setnx",
+        lua.create_function(|_, (key, value): (Str, Str)| {
+            write(|s, db| Ok(s.setnx(db, &key.as_bytes(), &value.as_bytes())))
+        })?,
+    )?;
+    ts.set(
+        "del",
+        lua.create_function(|_, key: Str| write(|s, db| Ok(s.del(db, &key.as_bytes()))))?,
+    )?;
+    ts.set(
+        "incr",
+        lua.create_function(|_, key: Str| write(|s, db| s.incr(db, &key.as_bytes())))?,
+    )?;
+    ts.set(
+        "incrby",
+        lua.create_function(|_, (key, n): (Str, i64)| {
+            write(|s, db| s.incrby(db, &key.as_bytes(), n))
+        })?,
+    )?;
+    ts.set(
+        "hset",
+        lua.create_function(|_, (key, field, value): (Str, Str, Str)| {
+            write(|s, db| s.hset(db, &key.as_bytes(), &field.as_bytes(), &value.as_bytes()))
+        })?,
+    )?;
+    ts.set(
+        "hincrby",
+        lua.create_function(|_, (key, field, n): (Str, Str, i64)| {
+            write(|s, db| s.hincrby(db, &key.as_bytes(), &field.as_bytes(), n))
+        })?,
+    )?;
+    for (name, pop) in [
+        (
+            "lpop",
+            StorageInner::lpop as fn(&mut StorageInner, u64, &[u8]) -> _,
+        ),
+        ("rpop", StorageInner::rpop),
+    ] {
+        ts.set(
+            name,
+            lua.create_function(move |lua, key: Str| {
+                let item = write(|s, db| pop(s, db, &key.as_bytes()))?;
+                item.map(|v| lua.create_string(v.as_slice())).transpose()
+            })?,
+        )?;
+    }
+    type Multi = fn(&mut StorageInner, u64, &[u8], &[&[u8]]) -> Result<usize, &'static str>;
+    for (name, op) in [
+        ("sadd", StorageInner::sadd as Multi),
+        ("srem", StorageInner::srem),
+        ("hdel", StorageInner::hdel),
+        ("zrem", StorageInner::zrem),
+        ("lpush", StorageInner::lpush),
+        ("rpush", StorageInner::rpush),
+    ] {
+        ts.set(
+            name,
+            lua.create_function(move |_, (key, items): (Str, Vec<Str>)| {
+                if items.is_empty() {
+                    return Err(mlua::Error::runtime("expected a nonempty array"));
+                }
+                let bytes: Vec<_> = items.iter().map(Str::as_bytes).collect();
+                let slices: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
+                write(|s, db| op(s, db, &key.as_bytes(), &slices))
+            })?,
+        )?;
+    }
+    ts.set(
+        "zadd",
+        lua.create_function(|_, (key, items): (Str, Vec<mlua::Table>)| {
+            if items.is_empty() {
+                return Err(mlua::Error::runtime("expected a nonempty array"));
+            }
+            let mut pairs = Vec::with_capacity(items.len());
+            for pair in items {
+                let score: f64 = pair.raw_get(1)?;
+                if score.is_nan() {
+                    return Err(mlua::Error::runtime("invalid score"));
+                }
+                pairs.push((OrderedFloat(score), pair.raw_get::<Str>(2)?));
+            }
+            let bytes: Vec<_> = pairs
+                .iter()
+                .map(|(score, v)| (*score, v.as_bytes()))
+                .collect();
+            let members: Vec<_> = bytes
+                .iter()
+                .map(|(score, v)| (*score, v.as_ref()))
+                .collect();
+            write(|s, db| s.zadd(db, &key.as_bytes(), &members, &[]))
+        })?,
+    )
 }
 
 /// Create and initialize a new Lua VM with all ts.* functions
@@ -906,6 +1025,7 @@ pub fn new_lua(memory: usize) -> Lua {
         .set("zprev", zprev_fn)
         .expect("Failed to set zprev");
 
+    register_writes(&lua, &ts_table).expect("Failed to register writes");
     lua.globals()
         .set("ts", ts_table)
         .expect("Failed to set ts global");
@@ -962,8 +1082,22 @@ impl StorageInner {
         run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
     ) -> Result<LuaValue, String> {
         INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
-        let _active = ActiveRead;
+        let _active = ActiveTransaction;
         ACTIVE_READ.set(Some((self, db)));
+        run(lua).map_err(|e| e.to_string())
+    }
+
+    pub fn write_tx(
+        &mut self,
+        db: u64,
+        lua: &Lua,
+        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
+        let _active = ActiveTransaction;
+        let ptr = self as *mut StorageInner;
+        ACTIVE_READ.set(Some((ptr, db)));
+        ACTIVE_WRITE.set(Some((ptr, db)));
         run(lua).map_err(|e| e.to_string())
     }
 }

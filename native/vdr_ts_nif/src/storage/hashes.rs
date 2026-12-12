@@ -10,19 +10,20 @@ impl StorageInner {
         key: &[u8],
         field: &[u8],
         value: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<usize, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.get_mut(key) {
             Some(StorageValue::Hash(hash)) => {
                 if let Some(existing) = hash.get_mut(field) {
                     *existing = Bytes::new(value);
+                    Ok(0)
                 } else {
                     hash.insert(Bytes::new(field), Bytes::new(value));
+                    Ok(1)
                 }
-                Ok(())
             }
-            None => self.hmset(db, key, &[(field, value)]),
+            None => self.hmset(db, key, &[(field, value)]).map(|_| 1),
             _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         }
     }
@@ -156,13 +157,13 @@ impl StorageInner {
     }
 
     /// Delete fields from hash.
-    pub fn hdel(&mut self, db: u64, key: &[u8], fields: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn hdel(&mut self, db: u64, key: &[u8], fields: &[&[u8]]) -> Result<usize, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let hash = match value {
@@ -170,16 +171,17 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        for field in fields {
-            hash.remove(field);
-        }
+        let removed = fields
+            .iter()
+            .filter(|field| hash.remove(field).is_some())
+            .count();
 
         // Remove key if hash is empty
         if hash.is_empty() {
             db_map.remove(key);
         }
 
-        Ok(())
+        Ok(removed)
     }
 
     /// Get the first (minimum) fields from hash.
@@ -356,7 +358,7 @@ impl StorageInner {
         key: &[u8],
         field: &[u8],
         delta: i64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<i64, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         // Check if key exists and validate type
@@ -397,7 +399,7 @@ impl StorageInner {
         let result_bytes = new_value.to_string().into_bytes();
         hash.insert(Bytes::new(field), Bytes::new(&result_bytes));
 
-        Ok(())
+        Ok(new_value)
     }
 
     /// Increment float field value in hash.

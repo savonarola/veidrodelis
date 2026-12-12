@@ -1,6 +1,7 @@
 mod atoms;
 mod handle;
 mod read_commands;
+mod standalone;
 mod storage;
 mod write_commands;
 
@@ -347,42 +348,59 @@ fn execute_tx_lua<'a>(
     source.with_storage(env, |storage| {
         let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
         let inner = storage.data.read();
-
-        // Execute the Lua script or bytecode
         if inner.diverged {
             return (atoms::error(), atoms::diverged()).encode(env);
         }
-        let result = if script.is_binary() {
-            let source = script.decode::<rustler::Binary>().unwrap();
-            inner.tx(db, &lua, |lua| {
-                lua.load(source.as_slice())
-                    .set_mode(mlua::ChunkMode::Text)
-                    .eval()
-            })
-        } else if let Ok(compiled) = script.decode::<rustler::ResourceArc<CompiledScript>>() {
-            inner.tx(db, &lua, |lua| {
-                let mut cached = compiled.cached.lock().unwrap_or_else(|e| e.into_inner());
-                if cached.0 != lua.weak() {
-                    let function = lua
-                        .load(&compiled.bytecode)
-                        .set_mode(mlua::ChunkMode::Binary)
-                        .into_function()?;
-                    *cached = (lua.weak(), function);
-                }
-                cached.1.call(())
-            })
-        } else {
-            return (atoms::error(), "invalid compiled script").encode(env);
-        };
+        let result = inner.tx(db, &lua, |lua| run_script(lua, script));
         drop(inner);
-        match result {
-            Ok(lua_value) => match lua_value_to_term(env, lua_value, 0, &mut 1_000_000) {
-                Ok(term) => (atoms::ok(), term).encode(env),
-                Err(e) => (atoms::error(), e).encode(env),
-            },
-            Err(e) => (atoms::error(), e).encode(env),
-        }
+        lua_result(env, result)
     })
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn write_tx_lua<'a>(
+    env: rustler::Env<'a>,
+    storage: &TStorage,
+    db: u64,
+    script: rustler::Term<'a>,
+) -> rustler::Term<'a> {
+    let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
+    let result = storage
+        .data
+        .write()
+        .write_tx(db, &lua, |lua| run_script(lua, script));
+    lua_result(env, result)
+}
+
+fn run_script(lua: &mlua::Lua, script: rustler::Term) -> mlua::Result<mlua::Value> {
+    if script.is_binary() {
+        let source = script.decode::<rustler::Binary>().unwrap();
+        lua.load(source.as_slice())
+            .set_mode(mlua::ChunkMode::Text)
+            .eval()
+    } else if let Ok(compiled) = script.decode::<rustler::ResourceArc<CompiledScript>>() {
+        let mut cached = compiled.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.0 != lua.weak() {
+            let function = lua
+                .load(&compiled.bytecode)
+                .set_mode(mlua::ChunkMode::Binary)
+                .into_function()?;
+            *cached = (lua.weak(), function);
+        }
+        cached.1.call(())
+    } else {
+        Err(mlua::Error::runtime("invalid compiled script"))
+    }
+}
+
+fn lua_result<'a>(env: rustler::Env<'a>, result: Result<mlua::Value, String>) -> rustler::Term<'a> {
+    match result {
+        Ok(lua_value) => match lua_value_to_term(env, lua_value, 0, &mut 1_000_000) {
+            Ok(term) => (atoms::ok(), term).encode(env),
+            Err(e) => (atoms::error(), e).encode(env),
+        },
+        Err(e) => (atoms::error(), e).encode(env),
+    }
 }
 
 rustler::init!("Elixir.Vdr.TS", load = load_nif);

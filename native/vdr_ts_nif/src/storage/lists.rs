@@ -5,7 +5,7 @@ use im::Vector;
 
 impl StorageInner {
     /// Push elements to the left (head) of the list.
-    pub fn lpush(&mut self, db: u64, key: &[u8], values: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn lpush(&mut self, db: u64, key: &[u8], values: &[&[u8]]) -> Result<usize, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         // Check if key exists and validate type
@@ -31,11 +31,11 @@ impl StorageInner {
             list.push_front(Bytes::new(value));
         }
 
-        Ok(())
+        Ok(list.len())
     }
 
     /// Push elements to the right (tail) of the list.
-    pub fn rpush(&mut self, db: u64, key: &[u8], values: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn rpush(&mut self, db: u64, key: &[u8], values: &[&[u8]]) -> Result<usize, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         // Check if key exists and validate type
@@ -61,17 +61,17 @@ impl StorageInner {
             list.push_back(Bytes::new(value));
         }
 
-        Ok(())
+        Ok(list.len())
     }
 
     /// Pop element from the left (head) of the list.
-    pub fn lpop(&mut self, db: u64, key: &[u8]) -> Result<(), &'static str> {
+    pub fn lpop(&mut self, db: u64, key: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let list = match value {
@@ -79,26 +79,24 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        if !list.is_empty() {
-            **list = list.skip(1); // Remove first element
-        }
+        let result = list.pop_front();
 
         // Remove key if list is empty
         if list.is_empty() {
             db_map.remove(key);
         }
 
-        Ok(())
+        Ok(result)
     }
 
     /// Pop element from the right (tail) of the list.
-    pub fn rpop(&mut self, db: u64, key: &[u8]) -> Result<(), &'static str> {
+    pub fn rpop(&mut self, db: u64, key: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let list = match value {
@@ -106,16 +104,14 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        if !list.is_empty() {
-            list.pop_back();
-        }
+        let result = list.pop_back();
 
         // Remove key if list is empty
         if list.is_empty() {
             db_map.remove(key);
         }
 
-        Ok(())
+        Ok(result)
     }
 
     /// Push elements to the left (head) of the list only if list exists.

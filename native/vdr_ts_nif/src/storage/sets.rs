@@ -6,7 +6,7 @@ use std::collections::BTreeSet as StdBTreeSet;
 
 impl StorageInner {
     /// Add members to a set.
-    pub fn sadd(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn sadd(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<usize, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         // Check if key exists and validate type
@@ -27,21 +27,22 @@ impl StorageInner {
             _ => unreachable!(), // We already validated the type above
         };
 
+        let before = set.len();
         for member in members {
             set.insert(Bytes::new(member));
         }
 
-        Ok(())
+        Ok(set.len() - before)
     }
 
     /// Remove members from a set. Removes key if set becomes empty.
-    pub fn srem(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<(), &'static str> {
+    pub fn srem(&mut self, db: u64, key: &[u8], members: &[&[u8]]) -> Result<usize, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let set = match value {
@@ -54,16 +55,14 @@ impl StorageInner {
             }
         };
 
-        for member in members {
-            set.remove(*member);
-        }
+        let removed = members.iter().filter(|member| set.remove(**member)).count();
 
         // Remove key if set is empty
         if set.is_empty() {
             db_map.remove(key);
         }
 
-        Ok(())
+        Ok(removed)
     }
 
     /// Move a member from source to destination set. Deletes source if it becomes empty.

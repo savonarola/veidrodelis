@@ -32,7 +32,7 @@ fn binary<'a>(env: Env<'a>, bytes: &[u8], retain: impl FnOnce() -> LargeBinary) 
     value.into()
 }
 
-fn field_binary<'a>(env: Env<'a>, v: &Bytes) -> Term<'a> {
+pub(crate) fn field_binary<'a>(env: Env<'a>, v: &Bytes) -> Term<'a> {
     binary(env, v.as_slice(), || LargeBinary::Field(v.clone()))
 }
 
