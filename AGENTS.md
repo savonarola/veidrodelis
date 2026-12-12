@@ -13,7 +13,7 @@ The project is implemented in **Elixir** with **Rust NIFs** for critical parts:
 ### Key Features
 - Full Redis replication protocol support (PSYNC)
 - High-performance Rust-based storage backend (TSProj)
-- Replica-side transaction support via `__vdr_tx` marker protocol
+- Replica-side transaction support via `MULTI` and `EXEC`
 - Batch command execution for atomic multi-operation updates
 - Direct NIF access for high-performance reads (TSProj)
 - Support for all Redis data types: strings, lists, sets, sorted sets, hashes
@@ -32,7 +32,7 @@ mix compile
 # The compile step automatically builds:
 # - Rust NIF: vdr_redis_nif (RDB and replication parser)
 # - Rust NIF: vdr_ts_nif (Term Storage)
-# - C code: LZF compression (legacy, wrapped by vdr_redis_nif)
+# The RDB parser decompresses LZF strings in Rust.
 ```
 
 ### Testing
@@ -105,10 +105,10 @@ Veidrodelis API → Registry Lookup →
 
 **Vdr.TSProj - TS-based Projection ([lib/veidrodelis/ts_proj.ex](lib/veidrodelis/ts_proj.ex))**
 - Redis replication processor using Rust-native TS storage
-- **Replica-side transaction support** via `__vdr_tx` marker key protocol:
-  - Transaction start: `SET __vdr_tx <value>` - begins buffering commands
+- **Replica-side transaction support** via replication stream boundaries:
+  - `MULTI` begins buffering commands.
   - Commands buffered during transaction
-  - Transaction end: `DEL __vdr_tx` - atomically applies all buffered commands via `Vdr.TS.tx/2`
+  - `EXEC` applies all buffered commands atomically via `Vdr.TS.tx/2`.
 - Double-buffering during RDB transfer (new_ts_storage/ts_storage swap)
 - Direct TS storage access for reads (no GenServer calls)
 - All Redis command types supported
@@ -159,11 +159,7 @@ Veidrodelis API → Registry Lookup →
 - **CRITICAL**: All mutating functions (write operations) should return `Result<(), &'static str>` (i.e., `Ok(())` on success). They are only used for replication where return values are not needed. Only read operations should return meaningful data (counts, values, etc.)
 
 ### Working with Transactions
-- Transactions are detected via the `__vdr_tx` marker key
-- Transaction protocol:
-  1. `SET __vdr_tx <value>` starts buffering commands
-  2. All subsequent commands are buffered (not applied)
-  3. `DEL __vdr_tx` triggers atomic application via `Vdr.TS.tx/2`
+- `MULTI` starts buffering replicated commands. `EXEC` triggers atomic application via `Vdr.TS.tx/2`.
 - Transaction state is tracked in the projection GenServer (buffer list)
 
 ### Working with the RDB parser
@@ -179,8 +175,7 @@ Veidrodelis API → Registry Lookup →
 - **Function exposure**: All read-only TS functions are exposed to Lua via the `ts` global table
 - **Execution model**:
   - Scripts/bytecode execute atomically under the storage mutex
-  - Storage pointer passed via `LightUserData` in the `__storage_ptr` Lua global
-  - Database ID passed via `__db` global variable
+  - A thread-local guard exposes the storage pointer and database ID only during a synchronous read.
   - Functions use `get_tx_ctx()` helper to extract storage and db
 - **Performance optimizations**:
   - Lua functions created once (not per-execution)
@@ -228,5 +223,5 @@ Veidrodelis API → Registry Lookup →
 - Two Rust crates: `vdr_redis_nif` (parsing) and `vdr_ts_nif` (storage)
 - Both use Rustler for Elixir-Rust interop
 - Compile automatically via `mix compile` (handled by Rustler)
-- LZF compression uses legacy C code, wrapped by Rust NIF
+- The RDB parser uses a safe Rust LZF decoder.
 - Rust code should handle errors gracefully and return proper Elixir error tuples

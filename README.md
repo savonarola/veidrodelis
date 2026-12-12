@@ -15,7 +15,15 @@ This allows to implement patterns with frequent reads and less frequent writes e
 
 A live demo is available at [https://veidrodelis-demo.rubybox.dev](https://veidrodelis-demo.rubybox.dev).
 
+Tested servers include Valkey 9.1 and 9.2 and Redis 7.2. The parser rejects Redis RDB versions above 12. It loads hash fields from snapshots without their field TTLs. The primary sends `HDEL` when a field expires, so the projection removes it when it receives that command.
+
 ## Architecture
+
+### When to use Veidrodelis
+
+Use Veidrodelis when the data lives in Redis or Valkey, changes moderately often, and many nodes read it very often. Each node keeps a full copy and reads it in-process, like ETS. Reads may lag a little behind writes. A writer can wait until its own write is visible locally.
+
+See [the comparison with other options](doc/about.md#when-to-use-veidrodelis).
 
 <img src="doc/veidrodelis.png" alt="Architecture" width="70%">
 
@@ -29,6 +37,8 @@ Veidrodelis implements the Valkey/Redis replication protocol to receive all writ
 4. In-process clients can read the data from the local projection with little latency.
 
 ## Installation
+
+**TLS change:** Direct replication connections now verify the server certificate and hostname by default using the system trust store. For a private CA, pass `ssl: true, ssl_opts: [cacertfile: "/path/to/ca.pem"]`. To retain the previous behaviour, explicitly set `ssl_opts: [verify: :verify_none]`. Redix connections used for Sentinel discovery use Redix TLS defaults, including peer verification; configure their trust roots through `:socket_opts`.
 
 Add to your `mix.exs`:
 
@@ -98,10 +108,16 @@ Veidrodelis supports replication of [string](doc/string-write.md), [hash](doc/ha
 
 Unsupported write commands are:
 
-- `SORT`
+- `SORT … STORE`
 - `RESTORE`
+- `PFADD`, `PFMERGE`, and `PFCOUNT` when it updates the cached cardinality
+- `GEOSEARCHSTORE` and `GEORADIUS … STORE`
 
-and all the commands that are not related to string, hash, list, set, sorted set data types.
+and all the commands that are not related to string, hash, list, set, sorted set data types. Stream commands are ignored. `GEOADD` replicates as `ZADD`. The list was checked on Redis 7.2 and Valkey 9.2.
+
+By default, an unsupported or failed replicated write forces a full resync (`on_write_error: :resync`). Reads return `{:error, :diverged}` until the replacement snapshot is ready, and `get_replication_state/1` returns `:diverged`. Repeated resyncs back off up to `max_reconnect_delay_ms`. The delay resets after streaming has run for `max_reconnect_delay_ms`. `on_write_error: :log` logs write failures and keeps serving reads. Use it only if stale or incomplete reads are acceptable.
+
+The `[:veidrodelis, :divergence]` telemetry event reports `%{count: 1}` with `:db`, `:command` (name), `:keys` (known keys), `:reason` and `:resync_delay_ms` (`nil` for `on_write_error: :log`). A transaction that exceeds `transaction_limit` reports `reason: :transaction_limit`. Logs and events omit command values.
 
 > [!TIP]
 > To prevent unexpected behavior, it is recommended to configure Valkey/Redis ACLs to deny unsupported write commands.
@@ -130,32 +146,25 @@ The following read operations are supported on the local projection:
 > [!NOTE]
 > These operations resemble the Valkey/Redis commands for better intuition, but they are not exactly the same. E.g. Xfirst/Xlast/Xnext/Xprev commands do not present in Valkey/Redis.
 
+Negative counts for `hrandfield` and `srandmember` request samples with replacement. A request for more than one million entries returns an error.
+
 ### Transactions
 
-Valkey/Redis supports simple write transactions (atomic writes of multiple keys) via the `MULTI` and `EXEC` commands. Also, Valkey/Redis supports Lua scripts for more complex atomic write operations. However, replicas receive plain stream of mutating commands. So, when reading from a replica, you may see partial transaction state.
+Veidrodelis buffers writes between `MULTI` and `EXEC` in the replication stream and applies them under one storage lock. The server also uses these boundaries for multi-write scripts and functions. Watches receive updates after commit.
 
-Veidrodelis, being an in-process replica, supports a convention to avoid seeing partial transaction state.
-
-When issuing a write transaction, one may set an arbitrary value to the special key `__vdr_tx` as the first command and remove it as the last command of the transaction.
-
-Then Veidrodelis will treat all the commands between the set and del commands as a single transaction and will apply them atomically.
-
-In this way, Veidrodelis local readers will never see partial transaction state.
+**Migration:** The previous transaction marker is now an ordinary key. Use a server transaction or script to group writes.
 
 ```elixir
-# Start transaction by setting the __vdr_tx key with expiration
-# The expiration is recommended - it garantees the end of the transaction
-# If you e.g. forget to delete __vdr_tx, it will auto-close when it expires
 Redix.pipeline!(rdx,[
   ["MULTI"],
-  ["SET", "__vdr_tx", "in_progress"],
   ["SET", "account:123:balance", "1000"],
   ["SET", "account:456:balance", "2000"],
   ["SET", "transfer:789:amount", "100"],
-  ["DEL", "__vdr_tx"],
   ["EXEC"]
 ])
 ```
+
+`transaction_limit` defaults to 100,000 buffered commands. If a transaction exceeds the limit, the replica drops the buffer and requests a new snapshot. Reads return `{:error, :diverged}` until the replacement snapshot is ready. See [Unsupported Write Commands](#unsupported-write-commands) for failed writes. Ordinary reconnects keep serving the previous snapshot.
 
 ### Read Transactions
 
@@ -235,16 +244,20 @@ return timeline
 
 The operations supported in read Lua scripts are the same as the direct read operations supported by the `Veidrodelis` module. `Veidrodelis.hget("hash", "field")` corresponds to Lua's `ts.hget('hash', 'field')` and so on.
 
-To improve performance, scripts can be compiled to bytecode once and reused many times:
+`lua_load/2` compiles source into an opaque resource for reuse on this node. It previously returned a bytecode binary. Recompile saved scripts from source. `read_tx/3` accepts source text and compiled resources. Use a compiled script with the instance that compiled it. Calls through other instances wait for each other and reload the script each time the instance changes.
+
+Run trusted scripts only. Source and compiled scripts share globals across reads and databases on the same VM. Use `local` for temporary values. A snapshot swap replaces the VM and resets its globals.
+
+Scripts can use read-only storage functions through `ts`, basic Lua functions and the table, string and math libraries. Scripts cannot load modules, access files or run shell commands. `lua_memory_limit` defaults to 64 MiB per VM. The minimum is 1 MiB. `lua_instruction_limit` defaults to one million instructions per read, checked in blocks of 10,000. C library calls, including `string.find`, `match`, `gmatch` and `gsub`, can hold the storage lock without consuming Lua instructions. The instruction budget does not bound their runtime. Returned tables are limited to 64 levels and one million converted values. Exceeding a limit returns an error.
 
 ```elixir
-# Compile script to bytecode
+# Compile once
 script = "return ts.get('user:123:name')"
-{:ok, bytecode} = Veidrodelis.lua_load(:my_vdr_id, script)
+{:ok, compiled} = Veidrodelis.lua_load(:my_vdr_id, script)
 
-# Reuse bytecode for faster execution
-{:ok, result1} = Veidrodelis.read_tx(:my_vdr_id, 0, bytecode)
-{:ok, result2} = Veidrodelis.read_tx(:my_vdr_id, 0, bytecode)
+# Reuse the compiled script
+{:ok, result1} = Veidrodelis.read_tx(:my_vdr_id, 0, compiled)
+{:ok, result2} = Veidrodelis.read_tx(:my_vdr_id, 0, compiled)
 ```
 
 ### Key Watches

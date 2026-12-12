@@ -5,6 +5,55 @@ inside the Erlang/Elixir node so your application can write through a standard c
 
 On Valkey 9.2 and later, Veidrodelis replicates `MOVE key db REPLACE`, including overwriting an existing key in the destination database. It also projects writes from `DELEX`, `INCREX`, and `SET … IFNE`. If you use a write-command ACL allowlist, add `+delex` and `+increx` on Valkey servers that support them.
 
+## When to use Veidrodelis
+
+Use Veidrodelis when:
+
+- the data lives in a Redis or Valkey primary;
+- the data changes moderately often;
+- many nodes read it very often and need each read to be fast;
+- reads may lag a little behind writes. A writer that needs its own write can wait until it is visible locally (see [Watches for sync writes](#7-watches-for-sync-writes)).
+
+Each node keeps a full copy and reads it in-process, like ETS.
+
+| Option | Read time | Data on the node | Reads can be stale |
+| --- | --- | --- | --- |
+| Redix to the primary | 41 µs + network | none | no |
+| Local Valkey replica, Unix socket | 20 µs | all | yes, by replication lag |
+| Client-side caching (`CLIENT TRACKING`) | local on hit, network on miss | keys read before | briefly, until invalidation |
+| ETS or Cachex with TTL | local on hit, network on miss | keys read before | up to the TTL |
+| ETS updated through pub/sub | local | all, loaded by your code | yes; lost messages leave wrong values |
+| `:persistent_term` | local | all, loaded by your code | yes; each update triggers a global GC |
+| **Veidrodelis** | **local** | **all** | **yes, by replication lag** |
+
+Do not use Veidrodelis when:
+
+- the data does not fit in each node twice (a full resync holds two copies);
+- requests read only a small part of a large dataset. Use client-side caching instead;
+- you use Redis Cluster or a service that blocks `SYNC`/`PSYNC`.
+
+### Measurements
+
+Compare Redix and Veidrodelis reads on your own hardware:
+`mix run benchmark/read_latency.exs HOST PORT LOCAL_REPLICA_SOCKET STRING_KEY`.
+Use an existing, stable string in database 0. The script reports p50 and p99 for 10,000 sequential reads and checks each result.
+
+Results on one Linux host with Valkey 9.2.1 in Docker:
+
+| Read | p50 | p99 |
+| --- | --- | --- |
+| Redix over TCP to Valkey on the same host | 41 µs | 84 µs |
+| Redix over a Unix socket to a local Valkey replica | 20 µs | 41 µs |
+| `Veidrodelis.get/3` | 1 µs | 3 µs |
+
+The TCP numbers do not include a network hop between hosts.
+
+### Consistency and deployment limits
+
+Replication preserves the write order on a node. Different nodes can observe different offsets at the same moment. A full snapshot from a lagging upstream replica can move the visible state backwards. Allow memory for both the old and new datasets during a full resync.
+
+Each connection counts as a replica for `WAIT` and `min-replicas-to-write`. Acknowledgement does not imply durable storage. Many simultaneous restarts can trigger snapshot forks and large full-sync transfers. Size the primary's `client-output-buffer-limit replica` for the expected backlog.
+
 ### 1. Simple read/write
 
 ```elixir
@@ -43,26 +92,20 @@ discover and connect to the current primary or replica server.
 
 ### 3. Transactional writes
 
-Redis/Valkey supports simple write transactions via the `MULTI` and `EXEC` commands. Also, Redis/Valkey supports Lua scripts for more complex atomic write operations. However, replicas receive plain stream of mutating commands, so when reading from a replica, you may see partial transaction state.
+Redis and Valkey wrap multi-write transactions, scripts and functions in `MULTI` and `EXEC` in the replication stream. Veidrodelis buffers the writes and commits them under one storage lock when `EXEC` arrives.
 
-To solve this problem, Veidrodelis supports a convention to avoid exposing intermediate transaction state.
-
-Veidrodelis buffers replicated writes between setting and removing the special guard key `__vdr_tx` (e.g., `SET __vdr_tx …` and `DEL __vdr_tx`).
+Single writes need no wrapper. Valkey also omits a wrapper for writes from directly invoked commands marked `CMD_TOUCHES_ARBITRARY_KEYS` (`SCAN` and `RANDOMKEY` in Valkey 9). Expiry and eviction can propagate individual deletions outside a client transaction.
 
 ```elixir
 Redix.pipeline!(rdx, [
     ["MULTI"],
-    ["SETEX", "__vdr_tx", "5", "in_progress"])
     ["SET", "tx:from", "100"],
     ["SET", "tx:to", "200"],
-    ["DEL", "__vdr_tx"],
     ["EXEC"]
 ])
 ```
 
-Veidrodelis executes every command in the transaction in one batch once `__vdr_tx` is deleted, so reads that follow see the fully committed state.
-
-When using such write transactions, always give the guard key an expiration (e.g., use `SETEX`/`PSETEX`) to guarantee the transaction closes even if the writer crashes.
+If a replicated write fails or the transaction buffer exceeds its limit, the default policy requests a new snapshot. Reads return `{:error, :diverged}` until the snapshot is ready. Set `on_write_error: :log` to continue serving data after write failures.
 
 ### 4. Transactional read (lists)
 
@@ -117,7 +160,7 @@ return ts.hget('user:' .. owner_id, 'name')
 """
 ```
 
-You can also load the script once with `Veidrodelis.lua_load/2` and reuse the bytecode for faster execution.
+Use `Veidrodelis.lua_load/2` to compile source once. Pass the returned opaque resource to `read_tx/3` on the same node. Recompile from source after a restart.
 
 ### 6. Watches
 
