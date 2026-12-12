@@ -9,6 +9,8 @@ defmodule Mix.Tasks.Benchmark do
   ## Options
 
       --duration SECONDS   Override scenario duration
+      --port PORT          Use a disposable Redis server on this port (default 6379; data is flushed)
+      --precompile         Compile the lua_aggregate script before the initial snapshot
       --intensity N        Override commands per second
       --readers N          Override number of reader processes
       --list               List available scenarios
@@ -65,10 +67,18 @@ defmodule Mix.Tasks.Benchmark do
 
     {opts, positional, _invalid} =
       OptionParser.parse(args,
-        strict: [list: :boolean, duration: :integer, intensity: :integer, readers: :integer]
+        strict: [
+          list: :boolean,
+          duration: :integer,
+          intensity: :integer,
+          readers: :integer,
+          port: :integer,
+          precompile: :boolean
+        ]
       )
 
     overrides = %{
+      precompile: Keyword.get(opts, :precompile, false),
       duration: Keyword.get(opts, :duration),
       intensity: Keyword.get(opts, :intensity),
       readers: Keyword.get(opts, :readers)
@@ -79,10 +89,10 @@ defmodule Mix.Tasks.Benchmark do
         list_scenarios()
 
       {[scenario_filter], _opts} ->
-        run_benchmarks(scenario_filter, overrides)
+        run_benchmarks(scenario_filter, overrides, Keyword.get(opts, :port, @redis_port))
 
       {[], _opts} ->
-        run_benchmarks(nil, overrides)
+        run_benchmarks(nil, overrides, Keyword.get(opts, :port, @redis_port))
 
       _ ->
         Mix.shell().error("Invalid arguments. Usage: mix benchmark [scenario_name] [options]")
@@ -105,7 +115,7 @@ defmodule Mix.Tasks.Benchmark do
     end)
   end
 
-  defp run_benchmarks(scenario_filter, overrides) do
+  defp run_benchmarks(scenario_filter, overrides, port) do
     Logger.configure(level: :info)
     Mix.shell().info("=== Veidrodelis Replication Lag Benchmark ===")
     Mix.shell().info("")
@@ -151,8 +161,27 @@ defmodule Mix.Tasks.Benchmark do
     File.mkdir_p!("benchmark/results")
 
     # Setup
-    {:ok, redis_conn} = setup_redis()
-    {:ok, vdr_pid} = setup_veidrodelis()
+    {:ok, redis_conn} = setup_redis(port)
+    {:ok, vdr_pid} = setup_veidrodelis(port)
+
+    scenarios =
+      Enum.map(scenarios, fn
+        %{name: "lua_aggregate", read_fn: prepare} = scenario when overrides.precompile ->
+          prepared = prepare.(@vdr_id)
+
+          unless Veidrodelis.get(@vdr_id, 0, "benchmark:probe") == {:error, :not_ready} do
+            Mix.shell().error(
+              "Warning: the first snapshot finished before --precompile compiled the script"
+            )
+          end
+
+          %{scenario | read_fn: fn _ -> prepared end}
+
+        scenario ->
+          scenario
+      end)
+
+    wait_for_replication(vdr_pid)
     {:ok, _tracker_pid} = setup_lag_tracker(redis_conn)
 
     # Run scenarios
@@ -194,10 +223,10 @@ defmodule Mix.Tasks.Benchmark do
   defp maybe_override(scenario, _key, nil), do: scenario
   defp maybe_override(scenario, key, value), do: Map.put(scenario, key, value)
 
-  defp setup_redis do
-    Mix.shell().info("Connecting to Redis at #{@redis_host}:#{@redis_port}...")
+  defp setup_redis(port) do
+    Mix.shell().info("Connecting to Redis at #{@redis_host}:#{port}...")
 
-    case Redix.start_link(host: @redis_host, port: @redis_port) do
+    case Redix.start_link(host: @redis_host, port: port) do
       {:ok, conn} ->
         Mix.shell().info("Connected to Redis")
 
@@ -211,23 +240,22 @@ defmodule Mix.Tasks.Benchmark do
       {:error, reason} ->
         Mix.shell().error("Error: Failed to connect to Redis: #{inspect(reason)}")
         Mix.shell().info("")
-        Mix.shell().info("Make sure Redis is running on #{@redis_host}:#{@redis_port}")
+        Mix.shell().info("Make sure Redis is running on #{@redis_host}:#{port}")
         exit({:shutdown, 1})
     end
   end
 
-  defp setup_veidrodelis do
+  defp setup_veidrodelis(port) do
     Mix.shell().info("Starting Veidrodelis replica...")
 
     case Veidrodelis.start_link(
            id: @vdr_id,
            host: @redis_host,
-           port: @redis_port,
+           port: port,
            command_filter: LagTracker.command_filter()
          ) do
       {:ok, pid} ->
         # Wait for replication to start
-        wait_for_replication(pid)
         Mix.shell().info("Veidrodelis replica started")
         {:ok, pid}
 
