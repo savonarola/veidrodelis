@@ -147,9 +147,6 @@ impl StorageInner {
         dest_key: &[u8],
         source_keys: &[&[u8]],
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         // Collect all unique members from source sets
         let mut union_set = StdBTreeSet::new();
 
@@ -177,6 +174,8 @@ impl StorageInner {
         if !union_set.is_empty() {
             let db_map = self.map.entry(db).or_default();
             db_map.insert(Bytes::new(dest_key), StorageValue::Set(union_set));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -189,10 +188,8 @@ impl StorageInner {
         dest_key: &[u8],
         source_keys: &[&[u8]],
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         if source_keys.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
@@ -236,6 +233,8 @@ impl StorageInner {
         if !intersection_set.is_empty() {
             let db_map = self.map.entry(db).or_default();
             db_map.insert(Bytes::new(dest_key), StorageValue::Set(intersection_set));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -248,10 +247,8 @@ impl StorageInner {
         dest_key: &[u8],
         source_keys: &[&[u8]],
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         if source_keys.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
@@ -294,6 +291,8 @@ impl StorageInner {
         if !diff_set.is_empty() {
             let db_map = self.map.entry(db).or_default();
             db_map.insert(Bytes::new(dest_key), StorageValue::Set(diff_set));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -514,7 +513,7 @@ impl StorageInner {
             Ok(result)
         } else {
             // Return abs(count) members, allowing duplicates
-            let count = count.unsigned_abs() as usize;
+            let count = super::repeated_sample_size(count)?;
             Ok((0..count)
                 .map(|_| members.choose(&mut rng).unwrap().clone())
                 .collect())

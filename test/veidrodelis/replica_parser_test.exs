@@ -25,6 +25,14 @@ defmodule Vdr.RedisStream.ParserTest do
   end
 
   describe "basic functionality" do
+    test "recognizes mixed-case transaction boundaries and preserves raw names" do
+      parser = Vdr.RedisStream.Parser.create(rdb: false)
+      stream = "*1\r\n$5\r\nMulti\r\n*1\r\n$4\r\nexec\r\n"
+
+      assert {:ok, [{0, {:multi}, ["Multi"], []}, {0, {:exec}, ["exec"], []}], _, _} =
+               Vdr.RedisStream.Parser.data(parser, stream)
+    end
+
     test "create returns a parser reference" do
       parser = Vdr.RedisStream.Parser.create()
       assert is_reference(parser)

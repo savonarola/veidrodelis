@@ -8,7 +8,8 @@ defmodule Vdr.RedisStream.CommandParser do
   @doc """
   Parse a Redis command represented as a list of binary arguments into a command tuple.
 
-  Returns `{:ok, command_tuple, affected_keys}` for all commands. Unknown commands return a generic tuple.
+  Returns `{:ok, command_tuple, affected_keys}` for all commands.
+  Commands that TS skips return `{:ignored, args}`. Unknown commands return `{:generic, args}`.
 
   ## Examples
 
@@ -56,6 +57,14 @@ defmodule Vdr.RedisStream.CommandParser do
   def parse(["SETBIT", key, offset, value]) do
     bit_value = String.to_integer(value)
     {:ok, {:setbit, key, String.to_integer(offset), bit_value}, [key]}
+  end
+
+  def parse(["BITOP", op, dest | sources]) do
+    {:ok, {:bitop, String.upcase(op, :ascii), dest, sources}, [dest | sources]}
+  end
+
+  def parse(["BITFIELD", key | args]) do
+    {:ok, {:bitfield, key, bitfield_writes(args, "WRAP")}, [key]}
   end
 
   def parse(["INCR", key]),
@@ -189,8 +198,8 @@ defmodule Vdr.RedisStream.CommandParser do
   end
 
   def parse(["ZREMRANGEBYSCORE", key, min_str, max_str]) do
-    min_bound = parse_score_bound(min_str)
-    max_bound = parse_score_bound(max_str)
+    min_bound = parse_score_bound(min_str, :neg_inf)
+    max_bound = parse_score_bound(max_str, :pos_inf)
     {:ok, {:zremrangebyscore, key, min_bound, max_bound}, [key]}
   end
 
@@ -202,6 +211,14 @@ defmodule Vdr.RedisStream.CommandParser do
 
   def parse(["ZRANGESTORE", dest_key, source_key, min_str, max_str | options]) do
     opts = (options || []) |> Enum.map(&String.upcase/1)
+
+    {min_str, max_str} =
+      if "BYSCORE" in opts do
+        {decimal_bound(min_str), decimal_bound(max_str)}
+      else
+        {min_str, max_str}
+      end
+
     {:ok, {:zrangestore, dest_key, source_key, min_str, max_str, opts}, [dest_key, source_key]}
   end
 
@@ -261,8 +278,16 @@ defmodule Vdr.RedisStream.CommandParser do
   def parse(["UNLINK" | keys]), do: {:ok, {:del, keys}, keys}
 
   def parse(["COPY", source, destination | options]) do
-    replace = "REPLACE" in Enum.map(options, &String.upcase/1)
-    {:ok, {:copy, source, destination, replace}, [source, destination]}
+    options = Enum.map(options, &String.upcase(&1, :ascii))
+    command = {:copy, source, destination, "REPLACE" in options}
+
+    case Enum.drop_while(options, &(&1 != "DB")) do
+      ["DB", db | _] ->
+        {:ok, Tuple.insert_at(command, 4, String.to_integer(db)), [source, destination]}
+
+      [] ->
+        {:ok, command, [source, destination]}
+    end
   end
 
   def parse(["RENAME", old_key, new_key]) do
@@ -297,12 +322,20 @@ defmodule Vdr.RedisStream.CommandParser do
     {:ok, {:flushall}, []}
   end
 
+  def parse(["MULTI"]), do: {:ok, {:multi}, []}
+  def parse(["EXEC"]), do: {:ok, {:exec}, []}
+
   def parse(["FLUSHDB" | _options]) do
     {:ok, {:flushdb}, []}
   end
 
   def parse(["SWAPDB", db1, db2]) do
     {:ok, {:swapdb, String.to_integer(db1), String.to_integer(db2)}, []}
+  end
+
+  def parse([name | _] = args)
+      when name in ~w(FUNCTION PUBLISH SPUBLISH XADD XDEL XTRIM XACK XGROUP XCLAIM XAUTOCLAIM XSETID) do
+    {:ok, {:ignored, args}, []}
   end
 
   def parse(args) do
@@ -366,6 +399,15 @@ defmodule Vdr.RedisStream.CommandParser do
       inf when inf in ["-inf", "-infinity"] ->
         :neg_infinity
 
+      "0x" <> digits ->
+        parse_hex_float(digits)
+
+      "+0x" <> digits ->
+        parse_hex_float(digits)
+
+      "-0x" <> digits ->
+        -parse_hex_float(digits)
+
       lower ->
         normalized =
           case lower do
@@ -381,6 +423,43 @@ defmodule Vdr.RedisStream.CommandParser do
           {float, "."} -> float
           _ -> raise ArgumentError, "invalid double: #{inspect(str)}"
         end
+    end
+  end
+
+  defp parse_hex_float(digits) do
+    {mantissa, exponent} =
+      case :binary.split(digits, "p") do
+        [mantissa, exponent] -> {mantissa, String.to_integer(exponent)}
+        [mantissa] -> {mantissa, 0}
+      end
+
+    {integer, fraction} =
+      case :binary.split(mantissa, ".") do
+        [integer, fraction] -> {integer, fraction}
+        [integer] -> {integer, ""}
+      end
+
+    significand = String.to_integer(integer <> fraction, 16)
+    power = exponent - 4 * byte_size(fraction)
+
+    cond do
+      significand == 0 ->
+        0.0
+
+      power > 1024 ->
+        raise ArgumentError, "hexadecimal score out of range"
+
+      power >= 0 ->
+        Bitwise.bsl(significand, power) / 1
+
+      power + 4 * byte_size(mantissa) < -1075 ->
+        0.0
+
+      true ->
+        # n / 2^k = n * 5^k / 10^k. Round once using the decimal float parser.
+        decimal = Integer.to_string(significand * Integer.pow(5, -power))
+        {value, ""} = Float.parse(decimal <> "e" <> Integer.to_string(power))
+        value
     end
   end
 
@@ -497,27 +576,53 @@ defmodule Vdr.RedisStream.CommandParser do
     end
   end
 
-  defp parse_score_to_float(str) when is_binary(str), do: parse_double(str)
+  defp decimal_bound("(" <> value), do: "(" <> decimal_bound(value)
 
-  # Parse score bound from string to Bound tuple
-  # Returns: :unbounded | {:included, score} | {:excluded, score}
-  defp parse_score_bound(str) do
-    cond do
-      # Check for exclusive prefix "("
-      String.starts_with?(str, "(") ->
-        score_str = String.slice(str, 1..-1//1)
-        score = parse_score_to_float(score_str)
-        {:excluded, score}
+  defp decimal_bound(value) do
+    case parse_double(value) do
+      :infinity ->
+        "inf"
 
-      # Otherwise inclusive
-      true ->
-        score = parse_score_to_float(str)
+      :neg_infinity ->
+        "-inf"
 
-        if score == :neg_infinity or score == :infinity do
-          :unbounded
-        else
-          {:included, score}
-        end
+      score ->
+        Float.to_string(score)
+    end
+  end
+
+  defp bitfield_writes([], _mode), do: []
+
+  defp bitfield_writes([command | args], mode) do
+    case {String.upcase(command, :ascii), args} do
+      {"OVERFLOW", [next | rest]} ->
+        bitfield_writes(rest, String.upcase(next, :ascii))
+
+      {"GET", [_type, _offset | rest]} ->
+        bitfield_writes(rest, mode)
+
+      {op, [<<sign, width::binary>>, offset, value | rest]} when op in ["SET", "INCRBY"] ->
+        width = String.to_integer(width)
+
+        start =
+          case offset do
+            "#" <> index -> width * String.to_integer(index)
+            index -> String.to_integer(index)
+          end
+
+        [
+          {op == "INCRBY", sign == ?i, width, start, String.to_integer(value), mode}
+          | bitfield_writes(rest, mode)
+        ]
+    end
+  end
+
+  defp parse_score_bound("(" <> value, _), do: {:excluded, parse_double(value)}
+
+  defp parse_score_bound(value, unbounded) do
+    case parse_float(value) do
+      ^unbounded -> :unbounded
+      score -> {:included, score}
     end
   end
 

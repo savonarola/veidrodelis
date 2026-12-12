@@ -3,8 +3,10 @@ use super::types::{StorageValue, ZAddOption, ZSet};
 use super::zset_index::{Score, ZSetIndexKey};
 use crate::storage::StorageInner;
 use ordered_float::OrderedFloat;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// Aggregation type for sorted set operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +14,29 @@ pub enum Aggregate {
     Sum,
     Min,
     Max,
+}
+
+fn scored_members(
+    value: Option<&StorageValue>,
+) -> Result<Cow<'_, BTreeMap<Bytes, Score>>, &'static str> {
+    match value {
+        Some(StorageValue::ZSet(zset)) => Ok(Cow::Borrowed(&zset.entries)),
+        Some(StorageValue::Set(set)) => Ok(Cow::Owned(
+            set.iter()
+                .map(|member| (member.clone(), OrderedFloat(1.0)))
+                .collect(),
+        )),
+        None => Ok(Cow::Owned(BTreeMap::new())),
+        _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+    }
+}
+
+fn normalize_score(score: Score) -> Score {
+    if score.is_nan() {
+        OrderedFloat(0.0)
+    } else {
+        score
+    }
 }
 
 impl StorageInner {
@@ -69,12 +94,13 @@ impl StorageInner {
         // Get or create the zset
         let zset = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::ZSet(ZSet::new()));
+            .or_insert_with(|| StorageValue::ZSet(Arc::new(ZSet::new())));
 
         let StorageValue::ZSet(zset) = zset else {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
+        let zset = Arc::make_mut(zset);
         for (score, member) in members {
             // Fetch old score once and reuse it
             let old_score = zset.entries.get(*member).copied();
@@ -115,8 +141,12 @@ impl StorageInner {
             }
 
             // Add new entries
-            zset.entries.insert(Bytes::new(member), final_score);
-            zset.index.insert(ZSetIndexKey::create(final_score, member));
+            let member = zset
+                .entries
+                .get_key_value(*member)
+                .map(|(key, _)| key.clone())
+                .unwrap_or_else(|| Bytes::new(member));
+            zset.insert(member, final_score);
         }
 
         Ok(())
@@ -133,7 +163,7 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
@@ -215,28 +245,9 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        let len = zset.len() as i64;
-
-        if len == 0 {
+        let Some((start_pos, stop_pos)) = super::rank_range(zset.len(), start, stop) else {
             return Ok(Vec::new());
-        }
-
-        // Normalize negative indices
-        let start_pos = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            start.min(len - 1).max(0) as usize
         };
-
-        let stop_pos = if stop < 0 {
-            (len + stop).max(0) as usize
-        } else {
-            stop.min(len - 1).max(0) as usize
-        };
-
-        if start_pos > stop_pos || start_pos >= len as usize {
-            return Ok(Vec::new());
-        }
 
         let result: Vec<(Bytes, Option<Score>)> = zset
             .index
@@ -423,13 +434,13 @@ impl StorageInner {
         // Get or create the zset
         let zset = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::ZSet(ZSet::new()));
+            .or_insert_with(|| StorageValue::ZSet(Arc::new(ZSet::new())));
 
         let StorageValue::ZSet(zset) = zset else {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        // Use direct HashMap lookup for old score with &[u8]
+        let zset = Arc::make_mut(zset);
         let old_score = zset
             .entries
             .get(member)
@@ -445,9 +456,12 @@ impl StorageInner {
         }
 
         // Add new entries
-        zset.entries.insert(Bytes::new(member), new_score);
-        // Use ZSetIndexKey for insertion
-        zset.index.insert(ZSetIndexKey::create(new_score, member));
+        let member = zset
+            .entries
+            .get_key_value(member)
+            .map(|(key, _)| key.clone())
+            .unwrap_or_else(|| Bytes::new(member));
+        zset.insert(member, new_score);
 
         Ok(())
     }
@@ -602,7 +616,7 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
@@ -639,7 +653,7 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
@@ -681,31 +695,13 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        let len = zset.len() as i64;
-        if len == 0 {
+        let Some((start_pos, stop_pos)) = super::rank_range(zset.len(), start, stop) else {
             return Ok(());
-        }
-
-        // Normalize negative indices
-        let start_pos = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            start.min(len - 1).max(0) as usize
         };
-
-        let stop_pos = if stop < 0 {
-            (len + stop).max(0) as usize
-        } else {
-            stop.min(len - 1).max(0) as usize
-        };
-
-        if start_pos > stop_pos {
-            return Ok(());
-        }
 
         // Collect members and scores to remove using range_idx
         let members_to_remove: Vec<(Bytes, Score)> = zset
@@ -752,7 +748,7 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
@@ -843,7 +839,7 @@ impl StorageInner {
         };
 
         let zset = match value {
-            StorageValue::ZSet(zset) => zset,
+            StorageValue::ZSet(zset) => Arc::make_mut(zset),
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
@@ -891,10 +887,8 @@ impl StorageInner {
         weights: &[f64],
         aggregate: Aggregate,
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         if source_keys.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
@@ -916,23 +910,11 @@ impl StorageInner {
         for (i, source_key) in source_keys.iter().enumerate() {
             let weight = OrderedFloat(*weights.get(i).unwrap_or(&1.0));
 
-            match db_map.get(*source_key) {
-                Some(StorageValue::ZSet(zset)) => {
-                    for (member, score) in &zset.entries {
-                        let weighted_score = *score * weight;
-                        union_map
-                            .entry(member.clone())
-                            .or_default()
-                            .push(weighted_score);
-                    }
-                }
-                Some(StorageValue::String(_))
-                | Some(StorageValue::List(_))
-                | Some(StorageValue::Hash(_))
-                | Some(StorageValue::Set(_)) => {
-                    return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-                }
-                None => continue,
+            for (member, score) in scored_members(db_map.get(*source_key))?.iter() {
+                union_map
+                    .entry(member.clone())
+                    .or_default()
+                    .push(normalize_score(*score * weight));
             }
         }
 
@@ -940,18 +922,20 @@ impl StorageInner {
             let mut new_zset = ZSet::new();
             for (member, scores) in union_map {
                 let final_score = match aggregate {
-                    Aggregate::Sum => scores.iter().sum(),
+                    Aggregate::Sum => scores
+                        .into_iter()
+                        .reduce(|a, b| normalize_score(a + b))
+                        .unwrap(),
                     Aggregate::Min => *scores.iter().min().unwrap(),
                     Aggregate::Max => *scores.iter().max().unwrap(),
                 };
-                new_zset.entries.insert(member.clone(), final_score);
-                new_zset
-                    .index
-                    .insert(ZSetIndexKey::create(final_score, member.as_slice()));
+                new_zset.insert(member, final_score);
             }
 
             let db_map = self.map.entry(db).or_default();
-            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(new_zset));
+            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(Arc::new(new_zset)));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -966,10 +950,8 @@ impl StorageInner {
         weights: &[f64],
         aggregate: Aggregate,
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         if source_keys.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
@@ -986,73 +968,47 @@ impl StorageInner {
         };
 
         // Start with first zset
-        let first_zset = match db_map.get(source_keys[0]) {
-            Some(StorageValue::ZSet(zset)) => zset,
-            Some(StorageValue::String(_))
-            | Some(StorageValue::List(_))
-            | Some(StorageValue::Hash(_))
-            | Some(StorageValue::Set(_)) => {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-            }
-            None => return Ok(()),
-        };
+        let first_zset = scored_members(db_map.get(source_keys[0]))?;
 
         let weight0 = OrderedFloat(weights.first().copied().unwrap_or(1.0));
         let mut intersection_map: HashMap<Bytes, Vec<Score>> = first_zset
-            .entries
             .iter()
-            .map(|(member, score)| (member.clone(), vec![*score * weight0]))
+            .map(|(member, score)| (member.clone(), vec![normalize_score(*score * weight0)]))
             .collect();
 
         // Intersect with remaining zsets
         for (i, source_key) in source_keys[1..].iter().enumerate() {
             let weight = OrderedFloat(*weights.get(i + 1).unwrap_or(&1.0));
 
-            match db_map.get(*source_key) {
-                Some(StorageValue::ZSet(zset)) => {
-                    // Keep only members that exist in both
-                    intersection_map.retain(|member, scores| {
-                        if let Some(score) = zset.entries.get(member) {
-                            scores.push(*score * weight);
-                            true
-                        } else {
-                            false
-                        }
-                    });
+            let source = scored_members(db_map.get(*source_key))?;
+            intersection_map.retain(|member, scores| {
+                if let Some(score) = source.get(member) {
+                    scores.push(normalize_score(*score * weight));
+                    true
+                } else {
+                    false
                 }
-                Some(StorageValue::String(_))
-                | Some(StorageValue::List(_))
-                | Some(StorageValue::Hash(_))
-                | Some(StorageValue::Set(_)) => {
-                    return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-                }
-                None => {
-                    // Intersection with empty set is empty
-                    return Ok(());
-                }
-            }
-
-            if intersection_map.is_empty() {
-                return Ok(());
-            }
+            });
         }
 
         if !intersection_map.is_empty() {
             let mut new_zset = ZSet::new();
             for (member, scores) in intersection_map {
                 let final_score = match aggregate {
-                    Aggregate::Sum => scores.iter().sum(),
+                    Aggregate::Sum => scores
+                        .into_iter()
+                        .reduce(|a, b| normalize_score(a + b))
+                        .unwrap(),
                     Aggregate::Min => *scores.iter().min().unwrap(),
                     Aggregate::Max => *scores.iter().max().unwrap(),
                 };
-                new_zset.entries.insert(member.clone(), final_score);
-                new_zset
-                    .index
-                    .insert(ZSetIndexKey::create(final_score, member.as_slice()));
+                new_zset.insert(member, final_score);
             }
 
             let db_map = self.map.entry(db).or_default();
-            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(new_zset));
+            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(Arc::new(new_zset)));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -1065,10 +1021,8 @@ impl StorageInner {
         dest_key: &[u8],
         source_keys: &[&[u8]],
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         if source_keys.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
@@ -1077,54 +1031,31 @@ impl StorageInner {
         };
 
         // Start with first zset
-        let first_zset = match db_map.get(source_keys[0]) {
-            Some(StorageValue::ZSet(zset)) => zset,
-            Some(StorageValue::String(_))
-            | Some(StorageValue::List(_))
-            | Some(StorageValue::Hash(_))
-            | Some(StorageValue::Set(_)) => {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-            }
-            None => return Ok(()),
-        };
+        let first_zset = scored_members(db_map.get(source_keys[0]))?;
 
         // Clone members from first set
         let mut diff_map: HashMap<Bytes, Score> = first_zset
-            .entries
             .iter()
             .map(|(member, score)| (member.clone(), *score))
             .collect();
 
         // Remove members that exist in any of the other sets
         for source_key in source_keys.iter().skip(1) {
-            match db_map.get(*source_key) {
-                Some(StorageValue::ZSet(zset)) => {
-                    // Remove any member that exists in this zset
-                    for member in zset.entries.keys() {
-                        diff_map.remove(member);
-                    }
-                }
-                Some(StorageValue::String(_))
-                | Some(StorageValue::List(_))
-                | Some(StorageValue::Hash(_))
-                | Some(StorageValue::Set(_)) => {
-                    return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-                }
-                None => continue,
+            for member in scored_members(db_map.get(*source_key))?.keys() {
+                diff_map.remove(member);
             }
         }
 
         if !diff_map.is_empty() {
             let mut new_zset = ZSet::new();
             for (member, score) in diff_map {
-                new_zset.entries.insert(member.clone(), score);
-                new_zset
-                    .index
-                    .insert(ZSetIndexKey::create(score, member.as_slice()));
+                new_zset.insert(member, score);
             }
 
             let db_map = self.map.entry(db).or_default();
-            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(new_zset));
+            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(Arc::new(new_zset)));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -1145,9 +1076,6 @@ impl StorageInner {
         rev: bool,
         limit: Option<(i64, i64)>, // (offset, count)
     ) -> Result<(), &'static str> {
-        // First delete destination
-        self.del(db, dest_key);
-
         let Some(db_map) = self.map.get(&db) else {
             return Ok(());
         };
@@ -1160,15 +1088,24 @@ impl StorageInner {
             | Some(StorageValue::Set(_)) => {
                 return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
             }
-            None => return Ok(()),
+            None => {
+                self.del(db, dest_key);
+                return Ok(());
+            }
         };
 
         if source_zset.is_empty() {
+            self.del(db, dest_key);
             return Ok(());
         }
 
         let mut new_zset = ZSet::new();
 
+        let (min_str, max_str) = if rev && (by_lex || by_score) {
+            (max_str, min_str)
+        } else {
+            (min_str, max_str)
+        };
         if by_lex {
             // BYLEX: lexicographic range using entries.range() for efficiency
             let min_bound = self.parse_lex_bound(min_str)?;
@@ -1201,10 +1138,7 @@ impl StorageInner {
             let collected = self.apply_limit(collected, limit);
 
             for (member, score) in collected {
-                new_zset.entries.insert(member.clone(), score);
-                new_zset
-                    .index
-                    .insert(ZSetIndexKey::create(score, member.as_slice()));
+                new_zset.insert(member, score);
             }
         } else if by_score {
             // BYSCORE: score range using index.range() for efficiency
@@ -1257,33 +1191,22 @@ impl StorageInner {
             let collected = self.apply_limit(collected, limit);
 
             for (member, score) in collected {
-                new_zset.entries.insert(member.clone(), score);
-                new_zset
-                    .index
-                    .insert(ZSetIndexKey::create(score, member.as_slice()));
+                new_zset.insert(member, score);
             }
         } else {
             // BYRANK (default): rank-based range
             let min_rank = min_str.parse::<i64>().map_err(|_| "invalid min rank")?;
             let max_rank = max_str.parse::<i64>().map_err(|_| "invalid max rank")?;
 
-            let len = source_zset.len() as i64;
-
-            // Normalize negative indices
-            let start = if min_rank < 0 {
-                ((len + min_rank).max(0)) as usize
-            } else {
-                min_rank.min(len) as usize
-            };
-            let stop = if max_rank < 0 {
-                ((len + max_rank).max(0)) as usize
-            } else {
-                max_rank.min(len - 1) as usize
-            };
-
-            if start <= stop && start < source_zset.len() {
+            if let Some((start, stop)) = super::rank_range(source_zset.len(), min_rank, max_rank) {
                 let range_iter: Box<dyn Iterator<Item = &ZSetIndexKey>> = if rev {
-                    Box::new(source_zset.index.range_idx(start..=stop).rev())
+                    let last = source_zset.len() - 1;
+                    Box::new(
+                        source_zset
+                            .index
+                            .range_idx(last - stop..=last - start)
+                            .rev(),
+                    )
                 } else {
                     Box::new(source_zset.index.range_idx(start..=stop))
                 };
@@ -1298,17 +1221,16 @@ impl StorageInner {
                 let collected = self.apply_limit(collected, limit);
 
                 for (member, score) in collected {
-                    new_zset.entries.insert(member.clone(), score);
-                    new_zset
-                        .index
-                        .insert(ZSetIndexKey::create(score, member.as_slice()));
+                    new_zset.insert(member, score);
                 }
             }
         }
 
         if !new_zset.is_empty() {
             let db_map = self.map.entry(db).or_default();
-            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(new_zset));
+            db_map.insert(Bytes::new(dest_key), StorageValue::ZSet(Arc::new(new_zset)));
+        } else {
+            self.del(db, dest_key);
         }
 
         Ok(())
@@ -1320,8 +1242,8 @@ impl StorageInner {
         limit: Option<(i64, i64)>,
     ) -> Vec<(Bytes, Score)> {
         if let Some((offset, count)) = limit {
-            let offset = offset.max(0) as usize;
-            let count = count.max(0) as usize;
+            let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
 
             items.into_iter().skip(offset).take(count).collect()
         } else {
@@ -1332,9 +1254,7 @@ impl StorageInner {
     fn parse_score_bound(&self, s: &str) -> Result<std::ops::Bound<Score>, &'static str> {
         use std::ops::Bound;
 
-        if s == "-inf" || s == "+inf" {
-            Ok(Bound::Unbounded)
-        } else if let Some(stripped) = s.strip_prefix('(') {
+        if let Some(stripped) = s.strip_prefix('(') {
             // Exclusive bound
             let score = stripped.parse::<f64>().map_err(|_| "invalid score")?;
             Ok(Bound::Excluded(OrderedFloat(score)))

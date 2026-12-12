@@ -69,7 +69,7 @@ impl StorageInner {
     }
 
     /// Get field value from hash. Returns None if key or field doesn't exist.
-    pub fn hget(&self, db: u64, key: &[u8], field: &[u8]) -> Result<Option<Bytes>, &'static str> {
+    pub fn hget(&self, db: u64, key: &[u8], field: &[u8]) -> Result<Option<&Bytes>, &'static str> {
         let Some(db_map) = self.map.get(&db) else {
             return Ok(None);
         };
@@ -82,7 +82,7 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        Ok(hash.get(field).cloned())
+        Ok(hash.get(field))
     }
 
     /// Get multiple field values from hash.
@@ -633,7 +633,7 @@ impl StorageInner {
                 .collect())
         } else if count < 0 {
             // Return |count| fields with repetition allowed
-            let sample_size = (-count) as usize;
+            let sample_size = super::repeated_sample_size(count)?;
             let mut results = Vec::with_capacity(sample_size);
             for _ in 0..sample_size {
                 if let Some((field, value)) = fields.choose(&mut rng) {

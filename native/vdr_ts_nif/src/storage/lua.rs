@@ -1,27 +1,41 @@
 use crate::storage::StorageInner;
 use mlua::{Lua, Value as LuaValue};
 use ordered_float::OrderedFloat;
+use std::cell::Cell;
+
+thread_local! {
+    static ACTIVE_READ: Cell<Option<(*const StorageInner, u64)>> = const { Cell::new(None) };
+    static INSTRUCTION_BLOCKS: Cell<u64> = const { Cell::new(0) };
+}
+
+struct ActiveRead;
+
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        ACTIVE_READ.set(None);
+    }
+}
 
 /// Helper function to extract storage and db from Lua context
-fn get_tx_ctx(lua_ctx: &mlua::Lua) -> mlua::Result<(&StorageInner, u64)> {
-    let db: u64 = lua_ctx.globals().get("__db")?;
-    let storage_ptr: mlua::LightUserData = lua_ctx.globals().get("__storage_ptr")?;
-    // SAFETY: The pointer is valid for the duration of tx() call
-    let storage = unsafe { &*(storage_ptr.0 as *const StorageInner) };
+fn get_tx_ctx(_lua_ctx: &mlua::Lua) -> mlua::Result<(&StorageInner, u64)> {
+    let (ptr, db) = ACTIVE_READ
+        .get()
+        .ok_or_else(|| mlua::Error::runtime("no active read transaction"))?;
+    // The synchronous callback runs on the thread holding the storage lock.
+    // ActiveRead clears the pointer before tx returns or unwinds.
+    let storage = unsafe { &*ptr };
     Ok((storage, db))
 }
 
 /// Create and initialize a new Lua VM with all ts.* functions
-pub fn new_lua() -> Lua {
-    let lua = Lua::new();
-
-    // Initialize globals once
-    lua.globals()
-        .set("__db", 0u64)
-        .expect("Failed to set __db global");
-    lua.globals()
-        .set("__storage_ptr", mlua::LightUserData(std::ptr::null_mut()))
-        .expect("Failed to set __storage_ptr");
+pub fn new_lua(memory: usize) -> Lua {
+    let lua = Lua::new_with(
+        mlua::StdLib::TABLE | mlua::StdLib::STRING | mlua::StdLib::MATH | mlua::StdLib::JIT,
+        mlua::LuaOptions::default(),
+    )
+    .expect("Failed to initialize Lua");
+    // Compiled traces can skip instruction hooks.
+    lua.load("jit.off()").exec().expect("Failed to disable JIT");
 
     // Create ts.get function once
     let get_fn = lua
@@ -896,6 +910,46 @@ pub fn new_lua() -> Lua {
         .set("ts", ts_table)
         .expect("Failed to set ts global");
 
+    let globals: mlua::Table = lua
+        .load(
+            r#"
+        local base = {
+            assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
+            select = select, tonumber = tonumber, tostring = tostring, type = type,
+            unpack = unpack, setmetatable = setmetatable
+        }
+        local function library(original)
+            local proxy = newproxy(true)
+            local meta = getmetatable(proxy)
+            meta.__index = original
+            meta.__metatable = false
+            return proxy
+        end
+        base.ts, base.math = library(ts), library(math)
+        base.table, base.string = library(table), library(string)
+        base._G = base
+        return base
+    "#,
+        )
+        .eval()
+        .expect("Failed to initialize script globals");
+    lua.set_globals(globals)
+        .expect("Failed to install script globals");
+    lua.set_hook(
+        mlua::HookTriggers::new().every_nth_instruction(10_000),
+        |_, _| {
+            let remaining = INSTRUCTION_BLOCKS.get();
+            if remaining == 0 {
+                return Err(mlua::Error::runtime("Lua instruction limit exceeded"));
+            }
+            INSTRUCTION_BLOCKS.set(remaining - 1);
+            Ok(mlua::VmState::Continue)
+        },
+    )
+    .expect("Failed to install Lua instruction hook");
+
+    lua.set_memory_limit(memory)
+        .expect("Failed to limit Lua memory");
     lua
 }
 
@@ -903,52 +957,27 @@ impl StorageInner {
     /// Compile a Lua script to bytecode for later execution
     ///
     /// The script has access to all ts.* functions for read-only operations.
-    /// Returns bytecode that can be passed to tx() for execution.
-    pub fn lua_load(&self, script: &[u8]) -> Result<Vec<u8>, String> {
+    /// Returns a function for the compiled script resource.
+    pub fn lua_load(&self, script: &[u8]) -> Result<mlua::Function, String> {
         // Compile the script to bytecode
         let func = self
             .lua
             .load(script)
+            .set_mode(mlua::ChunkMode::Text)
             .into_function()
             .map_err(|e| e.to_string())?;
-        Ok(func.dump(false))
+        Ok(func)
     }
 
-    /// Execute a Lua script or bytecode with access to storage
-    ///
-    /// Sets up the Lua context with:
-    /// - __db: The database number
-    /// - __storage_ptr: Pointer to this StorageInner instance
-    /// - ts.*: All read-only storage functions
-    ///
-    /// The script/bytecode is executed atomically and can access storage via ts.* functions.
-    pub fn tx(&self, db: u64, script_or_bytecode: &[u8]) -> Result<LuaValue, String> {
-        // Set the current database and storage pointer in global variables
-        self.lua
-            .globals()
-            .set("__db", db)
-            .map_err(|e| e.to_string())?;
-        self.lua
-            .globals()
-            .set(
-                "__storage_ptr",
-                mlua::LightUserData(self as *const _ as *mut _),
-            )
-            .map_err(|e| e.to_string())?;
-
-        // Execute the script or bytecode (mlua's load() handles both)
-        let result: LuaValue = self
-            .lua
-            .load(script_or_bytecode)
-            .eval()
-            .map_err(|e| e.to_string())?;
-
-        // Clear the storage pointer for safety
-        self.lua
-            .globals()
-            .set("__storage_ptr", mlua::LightUserData(std::ptr::null_mut()))
-            .map_err(|e| e.to_string())?;
-
-        Ok(result)
+    /// Execute a script while the storage lock is held.
+    pub fn tx(
+        &self,
+        db: u64,
+        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
+        let _active = ActiveRead;
+        ACTIVE_READ.set(Some((self, db)));
+        run(&self.lua).map_err(|e| e.to_string())
     }
 }

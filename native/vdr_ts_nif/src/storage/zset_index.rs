@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 pub type Score = OrderedFloat<f64>;
 
+#[derive(Clone)]
 pub enum ZSetIndexKey {
     Key { score: Score, entry: Bytes },
     // We do not actually store these Keys, but we use them for searching
@@ -13,11 +14,8 @@ pub enum ZSetIndexKey {
 }
 
 impl ZSetIndexKey {
-    pub fn create(score: Score, data: &[u8]) -> Self {
-        ZSetIndexKey::Key {
-            score,
-            entry: Bytes::new(data),
-        }
+    pub fn create(score: Score, entry: Bytes) -> Self {
+        ZSetIndexKey::Key { score, entry }
     }
 
     pub fn min_score_key(score: Score) -> Self {

@@ -17,19 +17,71 @@ pub use zsets::Aggregate;
 
 use mlua::Lua;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+
+type Databases = BTreeMap<u64, BTreeMap<Bytes, StorageValue>>;
+
+fn repeated_sample_size(count: i64) -> Result<usize, &'static str> {
+    let size = count.unsigned_abs();
+    if size > 1_000_000 {
+        return Err("random sample exceeds one million entries");
+    }
+    Ok(size as usize)
+}
+
+fn rank_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
+    let len = len as i64;
+    let absolute = |index| if index < 0 { len + index } else { index };
+    let start = absolute(start).max(0);
+    let stop = absolute(stop).min(len - 1);
+    (start <= stop).then_some((start as usize, stop as usize))
+}
 
 /// Inner storage structure
 pub struct StorageInner {
-    pub(crate) map: BTreeMap<u64, BTreeMap<Bytes, StorageValue>>,
+    pub(crate) diverged: bool,
     pub(crate) lua: Lua,
+    pub(crate) instruction_blocks: u64,
+    pub(crate) map: Databases,
+    drop_queue: Option<mpsc::Sender<Databases>>,
+}
+
+impl Drop for StorageInner {
+    fn drop(&mut self) {
+        // A reader may still hold the old storage after a snapshot swap.
+        // Release its dataset only when the last resource reference is gone.
+        let databases = std::mem::take(&mut self.map);
+        self.retire_databases(databases);
+    }
 }
 
 impl StorageInner {
+    fn retire_databases(&mut self, databases: Databases) {
+        if databases.is_empty() {
+            return;
+        }
+        let queue = self.drop_queue.get_or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel::<Databases>();
+            let _ = std::thread::Builder::new()
+                .name("vdr-storage-drop".into())
+                .spawn(move || {
+                    for databases in receiver {
+                        drop(databases);
+                    }
+                });
+            sender
+        });
+        let _ = queue.send(databases);
+    }
+
     /// Create a new empty storage with Lua VM initialized
-    pub fn new() -> Self {
+    pub fn new(instructions: u64, memory: usize) -> Self {
         StorageInner {
+            diverged: false,
             map: BTreeMap::new(),
-            lua: lua::new_lua(),
+            drop_queue: None,
+            lua: lua::new_lua(memory),
+            instruction_blocks: instructions.div_ceil(10_000),
         }
     }
 

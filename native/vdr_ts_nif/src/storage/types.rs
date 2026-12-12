@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet as StdBTreeSet};
 
 /// Sorted set (zset) data structure
 /// Maintains both a sorted index and a member->score map for efficient operations
+#[derive(Clone)]
 pub struct ZSet {
     /// Sorted index for range queries and sorted iteration
     /// Uses indexset::BTreeSet for efficient rank and range operations
@@ -32,19 +33,9 @@ impl ZSet {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-}
-
-impl Clone for ZSet {
-    fn clone(&self) -> Self {
-        // Clone by rebuilding from entries
-        let mut new_zset = ZSet::new();
-        for (member, score) in &self.entries {
-            let new_member = Bytes::new(member.as_slice());
-            let new_key = ZSetIndexKey::create(*score, new_member.as_slice());
-            new_zset.index.insert(new_key);
-            new_zset.entries.insert(new_member, *score);
-        }
-        new_zset
+    pub fn insert(&mut self, member: Bytes, score: Score) {
+        self.entries.insert(member.clone(), score);
+        self.index.insert(ZSetIndexKey::create(score, member));
     }
 }
 
@@ -78,9 +69,9 @@ pub enum HSetEXMode {
 /// Storage value types
 #[derive(Clone)]
 pub enum StorageValue {
-    String(Bytes),
+    String(std::sync::Arc<Vec<u8>>),
     Set(StdBTreeSet<Bytes>),
     List(Vector<Bytes>),
     Hash(BTreeMap<Bytes, Bytes>),
-    ZSet(ZSet),
+    ZSet(std::sync::Arc<ZSet>),
 }

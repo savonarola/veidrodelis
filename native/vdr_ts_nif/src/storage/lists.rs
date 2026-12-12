@@ -190,6 +190,9 @@ impl StorageInner {
 
         let value_bytes = Bytes::new(value);
 
+        if !list.contains(&value_bytes) {
+            return Ok(());
+        }
         if count == 0 {
             // Remove all occurrences
             *list = list
@@ -212,7 +215,7 @@ impl StorageInner {
             *list = new_list;
         } else {
             // Remove from tail to head (count < 0)
-            let max_remove = (-count) as usize;
+            let max_remove = count.unsigned_abs();
             let mut new_list = Vector::new();
             let mut removed = 0;
             for item in list.iter().rev() {
@@ -254,30 +257,10 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        let len = list.len() as i64;
-
-        if len == 0 {
-            return Ok(());
-        }
-
-        // Normalize negative indices
-        let start_pos = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            start.min(len - 1).max(0) as usize
-        };
-
-        let stop_pos = if stop < 0 {
-            (len + stop).max(0) as usize
-        } else {
-            stop.min(len - 1).max(0) as usize
-        };
-
-        // If range is invalid, delete the key
-        if start_pos > stop_pos || start_pos >= len as usize {
+        let Some((start_pos, stop_pos)) = super::rank_range(list.len(), start, stop) else {
             db_map.remove(key);
             return Ok(());
-        }
+        };
 
         // Trim from front using skip, then trim from back to desired length
         let desired_len = stop_pos - start_pos + 1;
@@ -366,28 +349,9 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        let len = list.len() as i64;
-
-        if len == 0 {
+        let Some((start_pos, stop_pos)) = super::rank_range(list.len(), start, stop) else {
             return Ok(Vec::new());
-        }
-
-        // Normalize negative indices
-        let start_pos = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            start.min(len - 1).max(0) as usize
         };
-
-        let stop_pos = if stop < 0 {
-            (len + stop).max(0) as usize
-        } else {
-            stop.min(len - 1).max(0) as usize
-        };
-
-        if start_pos > stop_pos || start_pos >= len as usize {
-            return Ok(Vec::new());
-        }
 
         let result: Vec<Bytes> = list
             .iter()
@@ -536,9 +500,7 @@ impl StorageInner {
 
         // Remove up to 'count' elements from the front
         let to_remove = count.min(list.len());
-        for _ in 0..to_remove {
-            *list = list.skip(1);
-        }
+        *list = list.skip(to_remove);
 
         // Remove key if list is empty
         if list.is_empty() {

@@ -3,11 +3,11 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct Bytes(Arc<Vec<u8>>);
+pub struct Bytes(Arc<[u8]>);
 
 impl Bytes {
     pub fn new(data: &[u8]) -> Self {
-        Bytes(Arc::new(data.to_vec()))
+        Bytes(Arc::from(data))
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -32,7 +32,7 @@ impl Borrow<[u8]> for Bytes {
 
 impl PartialEq for Bytes {
     fn eq(&self, other: &Self) -> bool {
-        self.0.as_slice() == other.0.as_slice()
+        self.0 == other.0
     }
 }
 
@@ -46,12 +46,12 @@ impl PartialOrd for Bytes {
 
 impl Ord for Bytes {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.as_slice().cmp(other.0.as_slice())
+        self.0.cmp(&other.0)
     }
 }
 
 impl std::hash::Hash for Bytes {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.as_slice().hash(state);
+        self.0.hash(state);
     }
 }

@@ -103,6 +103,17 @@ defmodule Vdr.RedisStream.CommandParserTest do
       assert {:ok, {:del, ["key1", "key2"]}, ["key1", "key2"]} = result
     end
 
+    test "marks function, Pub/Sub and stream commands as ignored" do
+      for command <- [
+            ~w(FUNCTION FLUSH),
+            ~w(PUBLISH channel message),
+            ~w(SPUBLISH channel message),
+            ~w(XADD stream 1-0 field value)
+          ] do
+        assert {:ok, {:ignored, ^command}, []} = CommandParser.parse(command)
+      end
+    end
+
     test "unknown command returns Generic" do
       result = CommandParser.parse(["UNKNOWN", "arg1", "arg2"])
       assert {:ok, {:generic, ["UNKNOWN", "arg1", "arg2"]}, []} = result

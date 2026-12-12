@@ -573,7 +573,10 @@ fn handle_srandmember<'a>(
                 .collect();
             Ok((atoms::ok(), binaries).encode(env))
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
+        Err("WRONGTYPE Operation against a key holding the wrong kind of value") => {
+            Err("WRONGTYPE: Operation against a key holding the wrong kind of value")
+        }
+        Err(reason) => Err(reason),
     }
 }
 
@@ -1154,7 +1157,10 @@ fn handle_hrandfield<'a>(
                 .collect();
             Ok((atoms::ok(), elems).encode(env))
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
+        Err("WRONGTYPE Operation against a key holding the wrong kind of value") => {
+            Err("WRONGTYPE: Operation against a key holding the wrong kind of value")
+        }
+        Err(reason) => Err(reason),
     }
 }
 

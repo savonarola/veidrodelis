@@ -3,59 +3,48 @@ use crate::storage;
 use crate::storage::{Aggregate, Score, StorageInner, ZAddOption};
 use ordered_float::OrderedFloat;
 use rustler::types::tuple;
-use rustler::Encoder;
 use std::ops::Bound;
 
-fn encode_error<'a>(env: rustler::Env<'a>, error: &str) -> rustler::Term<'a> {
-    (atoms::error(), error).encode(env)
-}
-
 pub fn execute<'a>(
-    env: rustler::Env<'a>,
     inner: &mut StorageInner,
     cmd_term: rustler::Term<'a>,
-) -> rustler::Term<'a> {
+) -> Result<(), &'static str> {
     // Decode the command tuple: {db, {command_atom, arg1, arg2, ...}}
     // Get outer tuple elements
     let Ok(terms) = tuple::get_tuple(cmd_term) else {
-        return encode_error(env, "Command must be a tuple");
+        return Err("Command must be a tuple");
     };
 
     if terms.len() != 2 {
-        return encode_error(
-            env,
-            "Command tuple must have exactly 2 elements: {db, {command_atom, ...}}",
-        );
+        return Err("Command tuple must have exactly 2 elements: {db, {command_atom, ...}}");
     }
 
     // First element is db (u64)
     let Ok(db) = terms[0].decode::<u64>() else {
-        return encode_error(env, "Database index must be an unsigned integer");
+        return Err("Database index must be an unsigned integer");
     };
 
     // Second element is inner tuple {command_atom, arg1, arg2, ...}
     let inner_tuple: Result<Vec<rustler::Term>, _> = tuple::get_tuple(terms[1]);
 
     let Ok(cmd_terms) = inner_tuple else {
-        return encode_error(env, "Inner command must be a tuple");
+        return Err("Inner command must be a tuple");
     };
 
     if cmd_terms.is_empty() {
-        return encode_error(env, "Command tuple cannot be empty");
+        return Err("Command tuple cannot be empty");
     }
 
     // First element of inner tuple is command atom
     let Ok(cmd_atom) = cmd_terms[0].decode::<rustler::Atom>() else {
-        return encode_error(env, "Command name must be an atom");
+        return Err("Command name must be an atom");
     };
 
     // Rest are arguments from inner tuple
     let args = &cmd_terms[1..];
 
     // Use direct atom comparison and dispatch to handlers
-    let result = dispatch_write_command(inner, db, cmd_atom, args);
-
-    result.encode(env)
+    dispatch_write_command(inner, db, cmd_atom, args)
 }
 
 fn dispatch_write_command<'a>(
@@ -64,132 +53,180 @@ fn dispatch_write_command<'a>(
     cmd_atom: rustler::Atom,
     args: &[rustler::Term<'a>],
 ) -> Result<(), &'static str> {
+    let fixed = |count| {
+        if args.len() == count {
+            Ok(args)
+        } else {
+            Err("invalid write command argument count")
+        }
+    };
     if cmd_atom == atoms::set() {
-        handle_set(inner, db, args)
+        handle_set(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::del() {
-        handle_del(inner, db, args)
+        handle_del(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::mset() {
-        handle_mset(inner, db, args)
+        handle_mset(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::msetex() {
-        handle_msetex(inner, db, args)
+        handle_msetex(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::pexpireat() {
+        fixed(2)?;
         handle_pexpireat()
     } else if cmd_atom == atoms::persist() {
+        fixed(1)?;
         handle_persist()
     } else if cmd_atom == atoms::copy() {
         handle_copy(inner, db, args)
     } else if cmd_atom == atoms::rename() {
-        handle_rename(inner, db, args)
+        handle_rename(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::renamenx() {
-        handle_renamenx(inner, db, args)
+        handle_renamenx(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::move_key() {
-        handle_move_key(inner, db, args)
+        handle_move_key(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::append() {
-        handle_append(inner, db, args)
+        handle_append(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::setrange() {
-        handle_setrange(inner, db, args)
+        handle_setrange(inner, db, fixed(3)?)
+    } else if cmd_atom == atoms::bitop() {
+        let [op, dest, sources] = args else {
+            return Err("invalid BITOP argument count");
+        };
+        let op = op
+            .decode::<String>()
+            .map_err(|_| "invalid BITOP operation")?;
+        let dest = dest
+            .decode::<rustler::Binary>()
+            .map_err(|_| "invalid BITOP destination")?;
+        let sources = sources
+            .decode::<Vec<rustler::Binary>>()
+            .map_err(|_| "invalid BITOP sources")?;
+        let sources: Vec<_> = sources.iter().map(|key| key.as_slice()).collect();
+        inner.bitop(db, &op, dest.as_slice(), &sources)
+    } else if cmd_atom == atoms::bitfield() {
+        let [key, writes] = args else {
+            return Err("invalid BITFIELD argument count");
+        };
+        let key = key
+            .decode::<rustler::Binary>()
+            .map_err(|_| "invalid BITFIELD key")?;
+        let writes = writes.decode().map_err(|_| "invalid BITFIELD operations")?;
+        inner.bitfield(db, key.as_slice(), writes)
+    } else if cmd_atom == atoms::setbit() {
+        let [key, offset, bit] = args else {
+            return Err("SETBIT requires three arguments");
+        };
+        let key = key
+            .decode::<rustler::Binary>()
+            .map_err(|_| "invalid SETBIT key")?;
+        let offset = offset.decode::<u32>().map_err(|_| "invalid bit offset")?;
+        let bit = bit.decode::<u8>().map_err(|_| "invalid bit value")?;
+        inner.setbit(db, key.as_slice(), offset, bit)
     } else if cmd_atom == atoms::incr() {
-        handle_incr(inner, db, args)
+        handle_incr(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::incrby() {
-        handle_incrby(inner, db, args)
+        handle_incrby(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::decr() {
-        handle_decr(inner, db, args)
+        handle_decr(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::decrby() {
-        handle_decrby(inner, db, args)
+        handle_decrby(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::setnx() {
-        handle_setnx(inner, db, args)
+        handle_setnx(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::msetnx() {
-        handle_msetnx(inner, db, args)
+        handle_msetnx(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::getset() {
-        handle_getset(inner, db, args)
+        handle_getset(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::getdel() {
-        handle_getdel(inner, db, args)
+        handle_getdel(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::sadd() {
-        handle_sadd(inner, db, args)
+        handle_sadd(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::srem() {
-        handle_srem(inner, db, args)
+        handle_srem(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::smove() {
-        handle_smove(inner, db, args)
+        handle_smove(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::sunionstore() {
-        handle_sunionstore(inner, db, args)
+        handle_sunionstore(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::sinterstore() {
-        handle_sinterstore(inner, db, args)
+        handle_sinterstore(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::sdiffstore() {
-        handle_sdiffstore(inner, db, args)
+        handle_sdiffstore(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::lpush() {
-        handle_lpush(inner, db, args)
+        handle_lpush(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::rpush() {
-        handle_rpush(inner, db, args)
+        handle_rpush(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::lpop() {
-        handle_lpop(inner, db, args)
+        handle_lpop(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::rpop() {
-        handle_rpop(inner, db, args)
+        handle_rpop(inner, db, fixed(1)?)
     } else if cmd_atom == atoms::lset() {
-        handle_lset(inner, db, args)
+        handle_lset(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::rpoplpush() {
-        handle_rpoplpush(inner, db, args)
+        handle_rpoplpush(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::lpop_count() {
-        handle_lpop_count(inner, db, args)
+        handle_lpop_count(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::rpop_count() {
-        handle_rpop_count(inner, db, args)
+        handle_rpop_count(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::lmove() {
-        handle_lmove(inner, db, args)
+        handle_lmove(inner, db, fixed(4)?)
     } else if cmd_atom == atoms::lpushx() {
-        handle_lpushx(inner, db, args)
+        handle_lpushx(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::rpushx() {
-        handle_rpushx(inner, db, args)
+        handle_rpushx(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::lrem() {
-        handle_lrem(inner, db, args)
+        handle_lrem(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::ltrim() {
-        handle_ltrim(inner, db, args)
+        handle_ltrim(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::linsert() {
-        handle_linsert(inner, db, args)
+        handle_linsert(inner, db, fixed(4)?)
     } else if cmd_atom == atoms::hset() {
-        handle_hset(inner, db, args)
+        handle_hset(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::hmset() {
-        handle_hmset(inner, db, args)
+        handle_hmset(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::hdel() {
-        handle_hdel(inner, db, args)
+        handle_hdel(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::hgetdel() {
-        handle_hgetdel(inner, db, args)
+        handle_hgetdel(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::hsetnx() {
-        handle_hsetnx(inner, db, args)
+        handle_hsetnx(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::hincrby() {
-        handle_hincrby(inner, db, args)
+        handle_hincrby(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::hincrbyfloat() {
-        handle_hincrbyfloat(inner, db, args)
+        handle_hincrbyfloat(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::hsetex() {
-        handle_hsetex(inner, db, args)
+        handle_hsetex(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::zadd() {
+        if !(2..=3).contains(&args.len()) {
+            return Err("invalid ZADD argument count");
+        }
         handle_zadd(inner, db, args)
     } else if cmd_atom == atoms::zrem() {
-        handle_zrem(inner, db, args)
+        handle_zrem(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::zpopmax() {
-        handle_zpopmax(inner, db, args)
+        handle_zpopmax(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::zpopmin() {
-        handle_zpopmin(inner, db, args)
+        handle_zpopmin(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::zremrangebyrank() {
-        handle_zremrangebyrank(inner, db, args)
+        handle_zremrangebyrank(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::zremrangebyscore() {
-        handle_zremrangebyscore(inner, db, args)
+        handle_zremrangebyscore(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::zremrangebylex() {
-        handle_zremrangebylex(inner, db, args)
+        handle_zremrangebylex(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::zunionstore() {
-        handle_zunionstore(inner, db, args)
+        handle_zunionstore(inner, db, fixed(4)?)
     } else if cmd_atom == atoms::zinterstore() {
-        handle_zinterstore(inner, db, args)
+        handle_zinterstore(inner, db, fixed(4)?)
     } else if cmd_atom == atoms::zdiffstore() {
-        handle_zdiffstore(inner, db, args)
+        handle_zdiffstore(inner, db, fixed(2)?)
     } else if cmd_atom == atoms::zrangestore() {
-        handle_zrangestore(inner, db, args)
+        handle_zrangestore(inner, db, fixed(5)?)
     } else if cmd_atom == atoms::zincrby() {
-        handle_zincrby(inner, db, args)
+        handle_zincrby(inner, db, fixed(3)?)
     } else if cmd_atom == atoms::flushall() {
+        fixed(0)?;
         handle_flushall(inner)
     } else if cmd_atom == atoms::flushdb() {
+        fixed(0)?;
         handle_flushdb(inner, db)
     } else if cmd_atom == atoms::swapdb() {
-        handle_swapdb(inner, args)
+        handle_swapdb(inner, fixed(2)?)
     } else {
         Err("Unknown write command")
     }
@@ -263,6 +300,13 @@ fn handle_copy<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> Result<(), &'static str> {
+    let dest_db = match args {
+        [_, _, _] => db,
+        [_, _, _, target] => target
+            .decode::<u64>()
+            .map_err(|_| "invalid COPY target database")?,
+        _ => return Err("invalid COPY argument count"),
+    };
     let (Ok(source), Ok(destination), Ok(replace)) = (
         args[0].decode::<rustler::Binary>(),
         args[1].decode::<rustler::Binary>(),
@@ -270,7 +314,13 @@ fn handle_copy<'a>(
     ) else {
         return Err("COPY requires 3 arguments: source and destination must be binaries, replace must be a boolean");
     };
-    inner.copy_key(db, source.as_slice(), destination.as_slice(), replace)
+    inner.copy_key(
+        db,
+        dest_db,
+        source.as_slice(),
+        destination.as_slice(),
+        replace,
+    )
 }
 
 fn handle_rename<'a>(
@@ -1089,7 +1139,7 @@ fn handle_zunionstore<'a>(
     let (Ok(dest_key), Ok(source_keys), Ok(weights), Ok(aggregate_atom)) = (
         args[0].decode::<rustler::Binary>(),
         args[1].decode::<Vec<rustler::Binary>>(),
-        args[2].decode::<Vec<f64>>(),
+        decode_weights(args[2]),
         args[3].decode::<rustler::Atom>(),
     ) else {
         return Err("ZUNIONSTORE requires 4 arguments: dest_key must be a binary, source_keys must be a list of binaries, weights must be a list of floats, aggregate must be an atom");
@@ -1117,7 +1167,7 @@ fn handle_zinterstore<'a>(
     let (Ok(dest_key), Ok(source_keys), Ok(weights), Ok(aggregate_atom)) = (
         args[0].decode::<rustler::Binary>(),
         args[1].decode::<Vec<rustler::Binary>>(),
-        args[2].decode::<Vec<f64>>(),
+        decode_weights(args[2]),
         args[3].decode::<rustler::Atom>(),
     ) else {
         return Err("ZINTERSTORE requires 4 arguments: dest_key must be a binary, source_keys must be a list of binaries, weights must be a list of floats, aggregate must be an atom");
@@ -1211,7 +1261,7 @@ fn handle_zincrby<'a>(
 ) -> Result<(), &'static str> {
     let (Ok(key), Ok(delta), Ok(member)) = (
         args[0].decode::<rustler::Binary>(),
-        args[1].decode::<f64>(),
+        decode_score(args[1]),
         args[2].decode::<rustler::Binary>(),
     ) else {
         return Err(
@@ -1251,8 +1301,8 @@ fn decode_score_bound(term: rustler::Term) -> Result<Bound<Score>, rustler::Erro
     }
 
     // Try to decode as tuple {atom, score}
-    let tuple = term.decode::<(rustler::Atom, f64)>()?;
-    let (bound_atom, score) = tuple;
+    let (bound_atom, value) = term.decode::<(rustler::Atom, rustler::Term)>()?;
+    let score = decode_score(value)?;
 
     if bound_atom == atoms::included() {
         Ok(Bound::Included(OrderedFloat(score)))
@@ -1288,12 +1338,19 @@ fn decode_lex_bound(term: rustler::Term) -> Result<Bound<storage::Bytes>, rustle
 
 /// Helper function to decode a score value which can be either f64 or special atoms
 /// Elixir format: float | :pos_inf | :neg_inf | :nan
+fn decode_weights(term: rustler::Term) -> Result<Vec<f64>, rustler::Error> {
+    term.decode::<Vec<rustler::Term>>()?
+        .into_iter()
+        .map(decode_score)
+        .collect()
+}
+
 fn decode_score(term: rustler::Term) -> Result<f64, rustler::Error> {
     // IMPORTANT: Check for atoms FIRST! If we try f64 first, atoms decode as 0
     if let Ok(atom) = term.decode::<rustler::Atom>() {
-        if atom == atoms::pos_inf() {
+        if atom == atoms::pos_inf() || atom == atoms::infinity() {
             return Ok(f64::INFINITY);
-        } else if atom == atoms::neg_inf() {
+        } else if atom == atoms::neg_inf() || atom == atoms::neg_infinity() {
             return Ok(f64::NEG_INFINITY);
         } else if atom == atoms::nan() {
             return Ok(f64::NAN);
