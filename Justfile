@@ -9,6 +9,10 @@ test:
 test-all:
     mix test --trace --include slow
 
+fuzz:
+    docker compose -f test/assets/docker-compose.yml --profile fuzz up -d valkey-fuzz valkey-9 redis-7.2
+    mix test test/veidrodelis/fuzz_test.exs --include slow --include fuzz
+
 compile:
     mix deps.get
     mix compile

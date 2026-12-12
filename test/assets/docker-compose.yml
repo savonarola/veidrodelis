@@ -1,4 +1,12 @@
 services:
+  valkey-fuzz:
+    image: valkey/valkey:9.2.1-alpine
+    container_name: veidrodelis-valkey-fuzz
+    profiles: [fuzz]
+    ports:
+      - "127.0.0.1:16383:6379"
+    command: ["valkey-server", "--repl-diskless-sync-delay", "0"]
+
   valkey-9:
     image: valkey/valkey:9.2.1-alpine
     container_name: veidrodelis-valkey-9
