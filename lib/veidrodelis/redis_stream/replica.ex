@@ -101,6 +101,7 @@ defmodule Vdr.RedisStream.Replica do
           | :replconf_capa
           | :psync
           | :rdb_transfer
+          | :diverged
           | :streaming
 
   # Client API
@@ -373,7 +374,7 @@ defmodule Vdr.RedisStream.Replica do
       Logger.metadata(vdr: vdr)
     end
 
-    Logger.debug("Initializing replica with opts: #{inspect(opts)}")
+    Logger.debug("Initializing replica")
     Process.flag(:trap_exit, true)
 
     sentinel_opts = Keyword.get(opts, :sentinel)
@@ -423,6 +424,9 @@ defmodule Vdr.RedisStream.Replica do
           reconnect_delay_ms: Keyword.get(opts, :reconnect_delay_ms, 1000),
           max_reconnect_delay_ms: Keyword.get(opts, :max_reconnect_delay_ms, 30_000),
           current_reconnect_delay_ms: Keyword.get(opts, :reconnect_delay_ms, 1000),
+          forced_resync_delay_ms: Keyword.get(opts, :reconnect_delay_ms, 1000),
+          diverged: false,
+          streaming_since: nil,
           # ACK options
           ack_interval_ms: Keyword.get(opts, :ack_interval_ms, 1000),
           ack_timer_ref: nil,
@@ -485,7 +489,7 @@ defmodule Vdr.RedisStream.Replica do
   end
 
   def handle_call(:get_replication_state, _from, state) do
-    {:reply, replication_state(state), state}
+    {:reply, if(state.diverged, do: :diverged, else: replication_state(state)), state}
   end
 
   def handle_call(:connected_to, _from, state) do
@@ -633,6 +637,7 @@ defmodule Vdr.RedisStream.Replica do
     new_state = %{
       state
       | socket: nil,
+        streaming_since: nil,
         transport: nil,
         # Save replication state for potential partial resync
         replication_id:
@@ -712,9 +717,16 @@ defmodule Vdr.RedisStream.Replica do
     case transport_connect(transport, host, port, state.ssl_opts) do
       {:ok, socket} ->
         Logger.info("Connected successfully")
-        :ok = transport_setopts(transport, socket, active: :once)
         new_state = %{state | socket: socket, transport: transport}
-        proceed_after_connect(new_state)
+
+        with :ok <- transport_setopts(transport, socket, active: :once),
+             {:ok, _state} = result <- proceed_after_connect(new_state) do
+          result
+        else
+          {:error, _reason} = error ->
+            transport_close(transport, socket)
+            error
+        end
 
       {:error, reason} ->
         {:error, reason}
@@ -912,8 +924,10 @@ defmodule Vdr.RedisStream.Replica do
 
     case result do
       {:noreply, state} ->
-        :ok = transport_setopts(state.transport, state.socket, active: :once)
-        {:noreply, state}
+        case transport_setopts(state.transport, state.socket, active: :once) do
+          :ok -> {:noreply, state}
+          {:error, reason} -> handle_disconnect(state, reason)
+        end
 
       {:reconnect, reason, state} ->
         handle_disconnect(state, reason)
@@ -931,7 +945,7 @@ defmodule Vdr.RedisStream.Replica do
         # After PING, send REPLCONF
         case send_replconf_listening_port(new_state) do
           {:ok, new_state} -> {:noreply, new_state}
-          {:error, reason} -> {:stop, {:replconf_failed, reason}, new_state}
+          {:error, reason} -> {:reconnect, {:replconf_failed, reason}, new_state}
         end
 
       :incomplete ->
@@ -970,13 +984,13 @@ defmodule Vdr.RedisStream.Replica do
           :replconf_capa ->
             case send_replconf_capa(new_state) do
               {:ok, new_state} -> {:noreply, new_state}
-              {:error, reason} -> {:stop, {:replconf_failed, reason}, new_state}
+              {:error, reason} -> {:reconnect, {:replconf_failed, reason}, new_state}
             end
 
           :send_psync ->
             case send_psync(new_state) do
               {:ok, new_state} -> {:noreply, new_state}
-              {:error, reason} -> {:stop, {:psync_failed, reason}, new_state}
+              {:error, reason} -> {:reconnect, {:psync_failed, reason}, new_state}
             end
         end
 
@@ -1057,6 +1071,7 @@ defmodule Vdr.RedisStream.Replica do
     new_state = %{
       state
       | replication_id: replication_id,
+        streaming_since: System.monotonic_time(:millisecond),
         replica_parser: replica_parser,
         state: :replication
     }
@@ -1082,6 +1097,35 @@ defmodule Vdr.RedisStream.Replica do
             end
 
             {:noreply, updated}
+
+          {:resync, reason, updated} ->
+            stable =
+              updated.streaming_since != nil and
+                System.monotonic_time(:millisecond) - updated.streaming_since >=
+                  updated.max_reconnect_delay_ms
+
+            delay =
+              if stable, do: updated.reconnect_delay_ms, else: updated.forced_resync_delay_ms
+
+            if match?({:divergence, _}, reason) do
+              {:divergence, metadata} = reason
+
+              :telemetry.execute(
+                [:veidrodelis, :divergence],
+                %{count: 1},
+                Map.put(metadata, :resync_delay_ms, delay)
+              )
+            end
+
+            updated = %{
+              updated
+              | replication_id: nil,
+                diverged: true,
+                current_reconnect_delay_ms: delay,
+                forced_resync_delay_ms: min(delay * 2, updated.max_reconnect_delay_ms)
+            }
+
+            {:reconnect, {:full_resync, reason, delay_ms: delay}, updated}
 
           {:error, reason} ->
             {:stop, reason, state}
@@ -1110,6 +1154,7 @@ defmodule Vdr.RedisStream.Replica do
   defp apply_commands(commands, state) do
     case process_commands(commands, state) do
       {:ok, state} -> {:ok, state}
+      {:resync, _, _} = resync -> resync
       {:error, reason} -> {:error, {:callback_failed, reason}}
     end
   end
@@ -1119,7 +1164,14 @@ defmodule Vdr.RedisStream.Replica do
     case state.callback_module.handle_streaming_start(state.callback_state) do
       {:ok, callback_state} ->
         Logger.info("handle_streaming_start callback succeeded")
-        {:ok, %{state | callback_state: callback_state}}
+
+        {:ok,
+         %{
+           state
+           | callback_state: callback_state,
+             diverged: false,
+             streaming_since: System.monotonic_time(:millisecond)
+         }}
 
       {:error, reason} ->
         Logger.error("handle_streaming_start callback failed: #{inspect(reason)}")
@@ -1149,6 +1201,7 @@ defmodule Vdr.RedisStream.Replica do
     filter_result =
       case result do
         {:ok, _} -> :ok
+        {:resync, reason, _} -> {:error, reason}
         {:error, _} = error -> error
       end
 
@@ -1163,6 +1216,9 @@ defmodule Vdr.RedisStream.Replica do
 
   defp do_process_commands(replica_commands, state) do
     case state.callback_module.handle_commands(state.callback_state, replica_commands) do
+      {:resync, reason, callback_state} ->
+        {:resync, reason, %{state | callback_state: callback_state}}
+
       {:ok, new_callback_state} ->
         {:ok, %{state | callback_state: new_callback_state}}
 
@@ -1288,14 +1344,37 @@ defmodule Vdr.RedisStream.Replica do
   defp transport_connect(:ssl, host, port, ssl_opts) do
     host_charlist = String.to_charlist(host)
 
-    default_opts = [
-      :binary,
-      active: false,
-      verify: :verify_none
-    ]
+    {peer, defaults} =
+      case :inet.parse_address(host_charlist) do
+        {:ok, ip} -> {ip, []}
+        {:error, _} -> {host_charlist, [server_name_indication: host_charlist]}
+      end
 
-    opts = Keyword.merge(default_opts, ssl_opts)
-    :ssl.connect(host_charlist, port, opts, @default_timeout)
+    opts =
+      defaults
+      |> Keyword.merge(
+        active: false,
+        verify: :verify_peer,
+        customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+      )
+      |> Keyword.merge(ssl_opts)
+
+    with {:ok, opts} <- system_trust(opts) do
+      :ssl.connect(peer, port, [:binary | opts], @default_timeout)
+    end
+  end
+
+  defp system_trust(opts) do
+    if opts[:verify] == :verify_peer and not Keyword.has_key?(opts, :cacertfile) and
+         not Keyword.has_key?(opts, :cacerts) do
+      try do
+        {:ok, Keyword.put(opts, :cacerts, :public_key.cacerts_get())}
+      catch
+        :error, reason -> {:error, {:no_system_cacerts, reason}}
+      end
+    else
+      {:ok, opts}
+    end
   end
 
   defp transport_send(:tcp, socket, data), do: :gen_tcp.send(socket, data)

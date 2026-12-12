@@ -16,6 +16,42 @@ defmodule Veidrodelis.SSLIntegrationTest do
   @ssl_dir Path.expand("../assets/ssl", __DIR__)
 
   @tag :ssl
+  @tag capture_log: true
+  test "rejects a private CA by default" do
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      Veidrodelis.start_link(
+        id: :untrusted_tls,
+        host: "localhost",
+        port: @ssl_port,
+        ssl: true,
+        reconnect: false
+      )
+
+    assert_receive {:EXIT, ^pid, {:connection_failed, {:tls_alert, {:unknown_ca, _}}}}, 5000
+  end
+
+  @tag :ssl
+  @tag capture_log: true
+  test "a trusted DNS-only certificate cannot authenticate an IP address" do
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      Veidrodelis.start_link(
+        id: :ip_tls,
+        host: "127.0.0.1",
+        port: @ssl_port,
+        ssl: true,
+        reconnect: false,
+        ssl_opts: [cacertfile: Path.join(@ssl_dir, "ca-cert.pem")]
+      )
+
+    assert_receive {:EXIT, ^pid, {:connection_failed, {:tls_alert, {_, details}}}}, 5000
+    assert to_string(details) =~ "hostname_check_failed"
+  end
+
+  @tag :ssl
   @tag timeout: 30_000
   test "replicates data over SSL connection" do
     # SSL connection options
@@ -62,10 +98,13 @@ defmodule Veidrodelis.SSLIntegrationTest do
     # Start Veidrodelis with SSL
     id = "ssl_test_replica"
 
-    replica_opts =
-      [
-        id: id
-      ] ++ conn_opts
+    replica_opts = [
+      id: id,
+      host: "localhost",
+      port: @ssl_port,
+      ssl: true,
+      ssl_opts: Keyword.take(ssl_opts, [:cacertfile, :certfile, :keyfile])
+    ]
 
     {:ok, pid} = Veidrodelis.start_link(replica_opts)
 

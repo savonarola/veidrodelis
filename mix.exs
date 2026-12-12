@@ -61,7 +61,7 @@ defmodule Veidrodelis.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :ssl],
       mod: {Vdr.Application, []}
     ]
   end
@@ -69,6 +69,7 @@ defmodule Veidrodelis.MixProject do
   defp deps do
     [
       {:rustler, "~> 0.36", runtime: false},
+      {:telemetry, "~> 1.0"},
       {:redix, "~> 1.5", optional: true},
       {:castore, only: [:dev, :test]},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

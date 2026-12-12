@@ -49,6 +49,7 @@ defmodule Vdr.RedisStream.Callback do
   Called when the replica has received and handled a batch of commands from the Redis.
   RDB snapshot and online commands are both handled by this callback.
 
+  Return `{:resync, reason, state}` to reconnect and request a full snapshot.
   RDB snapshot data is converted to corresponding ReplicaCommand structs.
   For example, if the RDB snapshot contains a list of ["a", "b", "c"] under "l" in database 0,
   it will be passed as RPUSH command to the callback:
@@ -64,7 +65,7 @@ defmodule Vdr.RedisStream.Callback do
               state(),
               [ReplicaCommand.t()]
             ) ::
-              {:ok, state()} | {:error, term()}
+              {:ok, state()} | {:error, term()} | {:resync, term(), state()}
 
   @doc """
   Handles `&Vdr.RedisStream.Replica.call/2` calls.
