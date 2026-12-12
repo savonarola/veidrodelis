@@ -12,6 +12,7 @@ pub mod zsets;
 
 // Re-export public types
 pub use bytes::Bytes;
+pub(crate) use strings::BitfieldWrite;
 pub use types::{StorageValue, ZAddOption};
 pub use zset_index::Score;
 pub use zsets::Aggregate;

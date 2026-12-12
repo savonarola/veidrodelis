@@ -830,13 +830,15 @@ fn handle_linsert<'a>(
     } else {
         return Err("LINSERT direction must be :before or :after");
     };
-    inner.linsert(
-        db,
-        key.as_slice(),
-        before,
-        pivot.as_slice(),
-        value.as_slice(),
-    )
+    inner
+        .linsert(
+            db,
+            key.as_slice(),
+            before,
+            pivot.as_slice(),
+            value.as_slice(),
+        )
+        .map(drop)
 }
 
 // Hash commands
@@ -944,7 +946,9 @@ fn handle_hincrbyfloat<'a>(
     ) else {
         return Err("HINCRBYFLOAT requires 3 arguments: key and field must be binaries, delta must be a float");
     };
-    inner.hincrbyfloat(db, key.as_slice(), field.as_slice(), delta)
+    inner
+        .hincrbyfloat(db, key.as_slice(), field.as_slice(), delta)
+        .map(drop)
 }
 
 fn handle_hsetex<'a>(
@@ -1076,7 +1080,7 @@ fn handle_zpopmax<'a>(
     ) else {
         return Err("ZPOPMAX requires 2 arguments: key must be a binary, count must be an integer");
     };
-    inner.zpopmax(db, key.as_slice(), count)
+    inner.zpop(db, key.as_slice(), count, true, |_, _| {})
 }
 
 fn handle_zpopmin<'a>(
@@ -1090,7 +1094,7 @@ fn handle_zpopmin<'a>(
     ) else {
         return Err("ZPOPMIN requires 2 arguments: key must be a binary, count must be an integer");
     };
-    inner.zpopmin(db, key.as_slice(), count)
+    inner.zpop(db, key.as_slice(), count, false, |_, _| {})
 }
 
 fn handle_zremrangebyrank<'a>(

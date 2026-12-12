@@ -62,7 +62,7 @@ uses binary keys and values. It lasts until the VM collects the last reference.
 
 ```elixir
 alias Veidrodelis, as: V
-{:ok, store} = V.new()
+{:ok, store} = V.standalone_storage()
 {:ok, true} = V.setnx(store, 0, "counter", "0")
 {:ok, 1} = V.incr(store, 0, "counter")
 
@@ -78,11 +78,43 @@ if ts.get('counter') == '1' then return ts.incr('counter') end
 {:ok, "2"} = V.get(store, 0, "counter")
 ```
 
-Use `set`, `setnx`, `del`, `incr`, `incrby`, `hset`, `hincrby`, `hdel`,
-`sadd`, `srem`, `lpush`, `rpush`, `lpop`, `rpop`, `zadd` and `zrem` directly,
-in a command list or through Lua `ts` functions. Each batch or script holds one
-exclusive lock. A command error does not stop a batch. A script error stops the
-script. Earlier changes persist in both cases. Reads use the same API as replicas.
+Use any write below directly, in a command list or through Lua `ts` functions.
+Each batch or script holds one exclusive lock. A command error does not stop a
+batch. A script error stops the script. Earlier changes persist in both cases.
+Reads use the same API as replicas.
+
+| Group | Writes |
+|---|---|
+| Databases | `swapdb`, `flushdb`, `flushall` |
+| Keys | `copy`, `move`, `move_key`, `rename`, `renamenx`, `del`, `unlink` |
+| Strings | `set`, `setnx`, `mset`, `msetnx`, `msetex`, `getset`, `getdel`, `append`, `setrange`, `incr`, `incrby`, `decr`, `decrby` |
+| Bits | `setbit`, `bitop`, `bitfield` |
+| Hashes | `hset`, `hmset`, `hsetnx`, `hsetex`, `hdel`, `hgetdel`, `hincrby`, `hincrbyfloat` |
+| Lists | `lpush`, `rpush`, `lpushx`, `rpushx`, `lpop`, `rpop`, `lpop_count`, `rpop_count`, `lset`, `ltrim`, `lrem`, `linsert`, `lmove`, `rpoplpush` |
+| Sets | `sadd`, `srem`, `smove`, `sunionstore`, `sinterstore`, `sdiffstore` |
+| Sorted sets | `zadd`, `zrem`, `zincrby`, `zpopmin`, `zpopmax`, `zremrangebyrank`, `zremrangebyscore`, `zremrangebylex`, `zunionstore`, `zinterstore`, `zdiffstore`, `zrangestore` |
+
+Standalone stores do not expire keys or fields. `msetex` takes only key-value
+pairs. `hsetex` takes a key, a condition (`:nx`, `:xx` or `nil`) and field-value
+pairs. `unlink` uses the same local deletion as `del`. Pops return immediately.
+
+Pass the function arguments after the database in each command tuple. Lua
+uses arrays for tuples and lists, and strings for option atoms. For example,
+`{:lmove, "in", "out", :right, :left}` corresponds to
+`ts.lmove('in', 'out', 'right', 'left')`. In `hgetdel` and `bitfield` results,
+Lua uses `false` for missing entries to preserve array positions.
+
+To replace a dataset atomically, write to an inactive database first:
+
+```elixir
+{:ok, true} = V.mset(store, 1, [{"name", "Alice"}, {"rank", "3"}])
+{:ok, true} = V.swapdb(store, 0, 1)
+{:ok, true} = V.flushdb(store, 1)
+```
+
+To swap and clear under one lock, use
+`V.write_tx(store, 1, [{:swapdb, 0}, {:flushdb}])`. The selected database
+remains 1 after the swap. `flushall` clears every database.
 
 Run `mix do compile --force + run benchmark/writes.exs` to compare local writes
 with ETS using the release build. Set `BATCH` to change the number of updates

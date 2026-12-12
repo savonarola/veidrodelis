@@ -409,28 +409,8 @@ impl StorageInner {
         key: &[u8],
         field: &[u8],
         delta: f64,
-    ) -> Result<(), &'static str> {
-        let db_map = self.map.entry(db).or_default();
-
-        // Check if key exists and validate type
-        if let Some(val) = db_map.get(key) {
-            if !matches!(val, StorageValue::Hash(_)) {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-            }
-        }
-
-        // Get or create the hash
-        let hash = db_map
-            .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(Box::default()));
-
-        let hash = match hash {
-            StorageValue::Hash(h) => h,
-            _ => unreachable!(),
-        };
-
-        // Get current value (default to 0.0)
-        let current_value = if let Some(existing_bytes) = hash.get(field) {
+    ) -> Result<f64, &'static str> {
+        let current_value = if let Some(existing_bytes) = self.hget(db, key, field)? {
             // Parse as float
             let value_str = std::str::from_utf8(existing_bytes.as_slice())
                 .map_err(|_| "ERR hash value is not a float")?;
@@ -443,12 +423,11 @@ impl StorageInner {
 
         // Calculate new value
         let new_value = current_value + delta;
-
-        // Store result as string
-        let result_bytes = new_value.to_string().into_bytes();
-        hash.insert(Bytes::new(field), Bytes::new(&result_bytes));
-
-        Ok(())
+        if !new_value.is_finite() {
+            return Err("increment would produce NaN or infinity");
+        }
+        self.hset(db, key, field, new_value.to_string().as_bytes())?;
+        Ok(new_value)
     }
 
     /// HSETEX - Extended HSET with field existence options.

@@ -278,13 +278,13 @@ impl StorageInner {
         before: bool,
         pivot: &[u8],
         value: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<i64, &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let Some(storage_value) = db_map.get_mut(key) else {
-            return Ok(());
+            return Ok(0);
         };
 
         let list = match storage_value {
@@ -300,11 +300,11 @@ impl StorageInner {
             if list.get(i) == Some(&pivot_bytes) {
                 let insert_pos = if before { i } else { i + 1 };
                 list.insert(insert_pos, value_bytes);
-                break;
+                return Ok(list.len() as i64);
             }
         }
 
-        Ok(())
+        Ok(-1)
     }
 
     /// Get the length of a list.

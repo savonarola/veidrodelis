@@ -1,5 +1,4 @@
-use crate::{atoms, read_commands, write_commands, StorageInner, TStorage};
-use ordered_float::OrderedFloat;
+use crate::{atoms, mutations, read_commands, StorageInner, TStorage};
 use rustler::{types::list::ListIterator, Atom, Binary, Encoder, Env, Term};
 use smallvec::SmallVec;
 
@@ -171,60 +170,5 @@ fn execute<'a>(
     if let Some(command) = scalar(None, db, cmd) {
         return command.apply(env, inner, db);
     }
-    if let Ok((op, key, arg)) = cmd.decode::<(Atom, Binary, Term)>() {
-        arg.list_length().map_err(|_| INVALID)?;
-        if op == atoms::zadd() {
-            let items = arg.decode::<Vec<(Term, Binary)>>().map_err(|_| INVALID)?;
-            if items.is_empty() {
-                return Err(INVALID);
-            }
-            let mut pairs = Vec::with_capacity(items.len());
-            for (score, member) in &items {
-                let score = score
-                    .decode::<i64>()
-                    .map(|n| n as f64)
-                    .or_else(|_| write_commands::decode_score(*score))
-                    .map_err(|_| INVALID)?;
-                if score.is_nan() {
-                    return Err(INVALID);
-                }
-                pairs.push((OrderedFloat(score), member.as_slice()));
-            }
-            return Ok(inner.zadd(db, &key, &pairs, &[])?.encode(env));
-        }
-        let values = arg.decode::<Vec<Binary>>().map_err(|_| INVALID)?;
-        if values.is_empty() {
-            return Err(INVALID);
-        }
-        let values: SmallVec<[&[u8]; 8]> = values.iter().map(|b| b.as_slice()).collect();
-        let count = if op == atoms::sadd() {
-            inner.sadd(db, &key, &values)
-        } else if op == atoms::srem() {
-            inner.srem(db, &key, &values)
-        } else if op == atoms::lpush() {
-            inner.lpush(db, &key, &values)
-        } else if op == atoms::rpush() {
-            inner.rpush(db, &key, &values)
-        } else if op == atoms::hdel() {
-            inner.hdel(db, &key, &values)
-        } else if op == atoms::zrem() {
-            inner.zrem(db, &key, &values)
-        } else {
-            return Err(INVALID);
-        };
-        return Ok(count?.encode(env));
-    }
-    if let Ok((op, key)) = cmd.decode::<(Atom, Binary)>() {
-        let item = if op == atoms::lpop() {
-            inner.lpop(db, &key)
-        } else if op == atoms::rpop() {
-            inner.rpop(db, &key)
-        } else {
-            return Err(INVALID);
-        };
-        return Ok(item?
-            .map(|v| read_commands::field_binary(env, &v))
-            .encode(env));
-    }
-    Err(INVALID)
+    mutations::execute(env, inner, db, cmd)
 }

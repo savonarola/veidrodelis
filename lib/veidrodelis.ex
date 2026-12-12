@@ -5,6 +5,10 @@ defmodule Veidrodelis do
   This module provides a simple interface for starting/stopping/inspecting replica instances,
   as well as commands for accessing the replicated data.
 
+  Use `standalone_storage/1` for a writable local store. Pass its handle to the
+  read functions, individual write functions or `write_tx/3`. Replicas accept
+  reads only through this API.
+
   Veidrodelis instance is a single GenServer process that connects to Redis/Valkey, fetches
   the data via replication protocol and builds an in-memory projection of the data.
 
@@ -88,12 +92,12 @@ defmodule Veidrodelis do
   share it. The VM releases the store when the last reference is collected.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
 
-      {:ok, store} = Veidrodelis.new()
+      {:ok, store} = Veidrodelis.standalone_storage()
       {:ok, true} = Veidrodelis.set(store, 0, "name", "Alice")
       {:ok, "Alice"} = Veidrodelis.get(store, 0, "name")
   """
-  @spec new(keyword()) :: {:ok, store()}
-  def new(opts \\ []) do
+  @spec standalone_storage(keyword()) :: {:ok, store()}
+  def standalone_storage(opts \\ []) do
     Keyword.validate!(opts, [:lua_instruction_limit, :lua_memory_limit])
     {:ok, {Vdr.Store, Vdr.TS.create(opts)}}
   end
@@ -106,13 +110,22 @@ defmodule Veidrodelis do
   still run. A Lua error stops the script. Neither form rolls back earlier writes.
 
   Scripts can call all reads and writes through `ts`. Use Lua arrays for lists
-  and score-member pairs. Compile repeated scripts with `lua_load/2`.
+  and tuples. Pass option atoms as strings. `hgetdel` and `bitfield` use false
+  for missing array elements in Lua and nil in Elixir. Compile repeated scripts with `lua_load/2`.
   `read_tx/3` rejects writes, even for a compiled script.
 
-      {:ok, store} = Veidrodelis.new()
+      {:ok, store} = Veidrodelis.standalone_storage()
       {:ok, [{:ok, 1}, {:ok, 4}]} =
         Veidrodelis.write_tx(store, 0, [{:incr, "n"}, {:incrby, "n", 3}])
       {:ok, 5} = Veidrodelis.write_tx(store, 0, "return ts.incr('n')")
+
+  To replace a dataset, prepare a second database. Swap it with the current
+  database and clear the previous contents while holding the same lock.
+
+      {:ok, true} = Veidrodelis.mset(store, 1, [{"n", "42"}])
+      {:ok, [{:ok, true}, {:ok, true}]} =
+        Veidrodelis.write_tx(store, 1, [{:swapdb, 0}, {:flushdb}])
+      {:ok, "42"} = Veidrodelis.get(store, 0, "n")
   """
   @spec write_tx(store(), db(), [command()] | lua_script() | lua_compiled_script()) ::
           {:ok, term()} | {:error, term()}
@@ -123,16 +136,80 @@ defmodule Veidrodelis do
   def write_tx({Vdr.Store, _}, _, _), do: {:error, :invalid_write_input}
   def write_tx(_, _, _), do: {:error, :read_only}
 
+  @doc "Clears every database in the standalone store. In a batch use `{:flushall}`."
+  @spec flushall(store()) :: {:ok, true} | {:error, term()}
+  def flushall({Vdr.Store, store}), do: Vdr.TS.write(store, 0, {:flushall})
+  def flushall(_), do: {:error, :read_only}
+
+  @doc "Clears the selected database. In a batch use `{:flushdb}`."
+  @spec flushdb(store(), db()) :: {:ok, true} | {:error, term()}
+  def flushdb({Vdr.Store, store}, db), do: Vdr.TS.write(store, db, {:flushdb})
+  def flushdb(_, _), do: {:error, :read_only}
+
+  @type write_pairs :: nonempty_list({binary(), binary()})
+  @type write_bound(t) :: :unbounded | {:included, t} | {:excluded, t} | t
+  @type bitfield_write ::
+          {boolean(), boolean(), pos_integer(), non_neg_integer(), integer(),
+           binary() | :wrap | :sat | :fail}
+
+  # Optional trailing arguments follow :optional. Each arity sends the same
+  # tuple accepted by write_tx so the native dispatcher supplies defaults.
   for {name, args, result, description} <- [
+        {:swapdb, [], quote(do: true),
+         "Exchanges two databases atomically. Use `{:swapdb, other_db}` in a batch."},
+        {:copy, [:destination, :optional, :replace, :target_db], quote(do: boolean()),
+         "Copies a key. Defaults to the current database without replacing existing keys."},
+        {:move, [:target_db, :optional, :replace], quote(do: boolean()),
+         "Moves a key to another database. Returns false if missing or the destination exists without replacement."},
+        {:move_key, [:target_db, :optional, :replace], quote(do: boolean()),
+         "Alias for `move/4` and `move/5`."},
+        {:rename, [:destination], quote(do: true),
+         "Renames an existing key and replaces the destination."},
+        {:renamenx, [:destination], quote(do: boolean()),
+         "Renames an existing key only if the destination is missing."},
+        {:unlink, [], quote(do: non_neg_integer()),
+         "Deletes one key or a list of keys. Uses the same local deletion as `del/3`."},
+        {:mset, [], quote(do: true), "Sets all key-value pairs."},
+        {:msetex, [], quote(do: true), "Sets all key-value pairs without expiration."},
+        {:msetnx, [], quote(do: boolean()), "Sets all pairs only if every key is missing."},
+        {:getset, [:value], quote(do: binary() | nil),
+         "Replaces a string and returns the previous value."},
+        {:getdel, [], quote(do: binary() | nil),
+         "Deletes a string and returns the previous value."},
+        {:append, [:value], quote(do: non_neg_integer()),
+         "Appends bytes and returns the new byte length."},
+        {:setrange, [:offset, :value], quote(do: non_neg_integer()),
+         "Writes bytes at an offset and returns the new byte length."},
+        {:setbit, [:offset, :bit], quote(do: 0 | 1),
+         "Sets a bit and returns its previous value."},
+        {:bitop, [:destination, :keys], quote(do: non_neg_integer()),
+         "Stores AND, OR, XOR or NOT of source strings and returns the byte length."},
+        {:bitfield, [:writes], quote(do: [integer() | nil]),
+         "Runs `{increment?, signed?, width, bit_offset, operand, overflow}` operations. Returns old values for SET and new values for increments. Failed overflows return nil."},
+        {:decr, [], quote(do: integer()), "Subtracts one and returns the new counter value."},
+        {:decrby, [:delta], quote(do: integer()),
+         "Subtracts a signed integer and returns the new counter value."},
         {:set, [:value], quote(do: true), "Sets a binary value and returns true."},
         {:setnx, [:value], quote(do: boolean()),
          "Sets a missing key and returns whether it was inserted."},
-        {:del, [], quote(do: 0 | 1), "Deletes one key and returns the number removed."},
+        {:del, [], quote(do: non_neg_integer()),
+         "Deletes one key or a list of keys and returns the number removed."},
         {:incr, [], quote(do: integer()), "Increments a counter and returns its new value."},
         {:incrby, [:delta], quote(do: integer()),
          "Adds a signed integer and returns the new counter value."},
         {:hset, [:field, :value], quote(do: 0 | 1),
          "Sets a hash field and returns 1 for a new field or 0 for an update."},
+        {:hset, [:entries], quote(do: non_neg_integer()),
+         "Sets field-value pairs and returns the number of new fields."},
+        {:hmset, [:entries], quote(do: non_neg_integer()),
+         "Sets field-value pairs and returns the number of new fields."},
+        {:hsetnx, [:field, :value], quote(do: boolean()), "Inserts a field only if missing."},
+        {:hsetex, [:mode, :entries], quote(do: boolean()),
+         "Sets fields without expiration. Use `:nx` for all missing, `:xx` for all present or nil for unconditional writes."},
+        {:hgetdel, [:fields], quote(do: [binary() | nil]),
+         "Returns and deletes fields in order. Missing fields return nil."},
+        {:hincrbyfloat, [:field, :amount], quote(do: float()),
+         "Adds a finite number to a hash field and returns the new value."},
         {:hincrby, [:field, :delta], quote(do: integer()),
          "Adds a signed integer to a hash field and returns its new value."},
         {:hdel, [:fields], quote(do: non_neg_integer()),
@@ -141,31 +218,115 @@ defmodule Veidrodelis do
          "Adds set members and returns the number inserted."},
         {:srem, [:members], quote(do: non_neg_integer()),
          "Removes set members and returns the number removed."},
+        {:smove, [:destination, :member], quote(do: boolean()),
+         "Moves a member between sets and returns whether it existed."},
+        {:sunionstore, [:keys], quote(do: non_neg_integer()),
+         "Stores the union of sets and returns its size."},
+        {:sinterstore, [:keys], quote(do: non_neg_integer()),
+         "Stores the intersection of sets and returns its size."},
+        {:sdiffstore, [:keys], quote(do: non_neg_integer()),
+         "Stores the difference of sets and returns its size."},
         {:lpush, [:values], quote(do: non_neg_integer()),
          "Prepends values in order and returns the new list length."},
         {:rpush, [:values], quote(do: non_neg_integer()),
          "Appends values and returns the new list length."},
         {:lpop, [], quote(do: binary() | nil), "Removes and returns the first value or nil."},
         {:rpop, [], quote(do: binary() | nil), "Removes and returns the last value or nil."},
+        {:lpop, [:count], quote(do: [binary()]),
+         "Pops up to count values from the left in removal order."},
+        {:rpop, [:count], quote(do: [binary()]),
+         "Pops up to count values from the right in removal order."},
+        {:lpop_count, [:count], quote(do: [binary()]), "Alias for `lpop/4`."},
+        {:rpop_count, [:count], quote(do: [binary()]), "Alias for `rpop/4`."},
+        {:lpushx, [:values], quote(do: non_neg_integer()),
+         "Prepends to an existing list and returns its length."},
+        {:rpushx, [:values], quote(do: non_neg_integer()),
+         "Appends to an existing list and returns its length."},
+        {:lset, [:index, :value], quote(do: true),
+         "Replaces the value at an existing list index."},
+        {:ltrim, [:start, :stop], quote(do: true),
+         "Keeps only the inclusive range of list indexes."},
+        {:lrem, [:delta, :value], quote(do: non_neg_integer()),
+         "Removes matches from the head for positive counts, tail for negative counts or all for zero. Returns the number removed."},
+        {:linsert, [:position, :pivot, :value], quote(do: integer()),
+         "Inserts at a pivot. Returns the new length, 0 for a missing list or -1 for a missing pivot."},
+        {:lmove, [:destination, :from, :to], quote(do: binary() | nil),
+         "Moves one value between list ends and returns it or nil."},
+        {:rpoplpush, [:destination], quote(do: binary() | nil),
+         "Moves the last value to the destination head and returns it or nil."},
         {:zadd, [:pairs], quote(do: non_neg_integer()),
          "Adds or updates score-member pairs and returns the number inserted."},
+        {:zadd, [:pairs, :options], quote(do: non_neg_integer() | score() | nil),
+         "Adds scored members with options. `:ch` counts changes. `:incr` returns the new score or nil if skipped."},
+        {:zincrby, [:increment, :member], quote(do: score()),
+         "Increments a member score and returns the new score."},
+        {:zpopmin, [:optional, :count], quote(do: [{binary(), score()}]),
+         "Pops the lowest scored members as member-score pairs. Defaults to one."},
+        {:zpopmax, [:optional, :count], quote(do: [{binary(), score()}]),
+         "Pops the highest scored members as member-score pairs. Defaults to one."},
+        {:zremrangebyrank, [:start, :stop], quote(do: non_neg_integer()),
+         "Removes a range of ranks and returns the number removed."},
+        {:zremrangebyscore, [:min_score, :max_score], quote(do: non_neg_integer()),
+         "Removes a score range and returns the number removed."},
+        {:zremrangebylex, [:min_lex, :max_lex], quote(do: non_neg_integer()),
+         "Removes a member range and returns the number removed."},
+        {:zunionstore, [:keys, :optional, :weights, :aggregate], quote(do: non_neg_integer()),
+         "Stores a weighted union and returns its size. Defaults to unit weights and `:sum`."},
+        {:zinterstore, [:keys, :optional, :weights, :aggregate], quote(do: non_neg_integer()),
+         "Stores a weighted intersection and returns its size. Defaults to unit weights and `:sum`."},
+        {:zdiffstore, [:keys], quote(do: non_neg_integer()),
+         "Stores a sorted set difference and returns its size."},
+        {:zrangestore, [:source, :lower, :upper, :optional, :range_options],
+         quote(do: non_neg_integer()),
+         "Stores a sorted set range and returns its size. Supports BYSCORE, BYLEX, REV and LIMIT."},
         {:zrem, [:members], quote(do: non_neg_integer()),
          "Removes sorted set members and returns the number removed."}
-      ] do
+      ],
+      {required, optional} = Enum.split_while(args, &(&1 != :optional)),
+      extra <- 0..max(0, length(optional) - 1),
+      args = required ++ Enum.take(Enum.drop(optional, 1), extra) do
+    {key_arg, key_type} =
+      case name do
+        :swapdb -> {:other_db, quote(do: db())}
+        :bitop -> {:operation, quote(do: binary() | :and | :or | :xor | :not)}
+        op when op in [:mset, :msetnx, :msetex] -> {:pairs, quote(do: write_pairs())}
+        op when op in [:del, :unlink] -> {:keys, quote(do: key() | nonempty_list(key()))}
+        _ -> {:key, quote(do: key())}
+      end
+
+    key = Macro.var(key_arg, nil)
+
     types =
       Enum.map(args, fn
-        :delta -> quote(do: integer())
+        arg when arg in [:delta, :index, :start, :stop] -> quote(do: integer())
+        arg when arg in [:offset, :count, :target_db] -> quote(do: non_neg_integer())
+        :replace -> quote(do: boolean())
+        :bit -> quote(do: 0 | 1)
+        :writes -> quote(do: nonempty_list(bitfield_write()))
+        :entries -> quote(do: write_pairs())
+        :mode -> quote(do: :nx | :xx | nil)
+        :amount -> quote(do: number())
+        :position -> quote(do: :before | :after)
+        arg when arg in [:from, :to] -> quote(do: :left | :right)
+        :increment -> quote(do: integer() | score())
+        :options -> quote(do: [:nx | :xx | :gt | :lt | :ch | :incr])
+        :weights -> quote(do: [integer() | score()])
+        :aggregate -> quote(do: :sum | :min | :max)
+        arg when arg in [:min_score, :max_score] -> quote(do: write_bound(integer() | score()))
+        arg when arg in [:min_lex, :max_lex] -> quote(do: write_bound(binary()))
+        arg when arg in [:lower, :upper] -> quote(do: binary() | integer() | score())
+        :range_options -> quote(do: [binary() | atom() | integer()])
         :pairs -> quote(do: nonempty_list({score() | integer(), binary()}))
-        arg when arg in [:members, :fields, :values] -> quote(do: nonempty_list(binary()))
+        arg when arg in [:members, :fields, :values, :keys] -> quote(do: nonempty_list(binary()))
         _ -> quote(do: binary())
       end)
 
     vars = Enum.map(args, &Macro.var(&1, nil))
     @doc description
-    @spec unquote(name)(store(), db(), key(), unquote_splicing(types)) ::
+    @spec unquote(name)(store(), db(), unquote(key_type), unquote_splicing(types)) ::
             {:ok, unquote(result)} | {:error, term()}
-    def unquote(name)({Vdr.Store, store}, db, key, unquote_splicing(vars)),
-      do: Vdr.TS.write(store, db, {unquote(name), key, unquote_splicing(vars)})
+    def unquote(name)({Vdr.Store, store}, db, unquote(key), unquote_splicing(vars)),
+      do: Vdr.TS.write(store, db, {unquote(name), unquote(key), unquote_splicing(vars)})
 
     def unquote(name)(_, _, _, unquote_splicing(List.duplicate(quote(do: _), length(args)))),
       do: {:error, :read_only}

@@ -39,6 +39,15 @@ fn normalize_score(score: Score) -> Score {
     }
 }
 
+fn empty_range<T: Ord>(min: &Bound<T>, max: &Bound<T>) -> bool {
+    use Bound::*;
+    match (min, max) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Included(a), Included(b)) => a > b,
+        (Included(a) | Excluded(a), Included(b) | Excluded(b)) => a >= b,
+    }
+}
+
 impl StorageInner {
     /// Add members with scores to sorted set.
     /// Supports NX, XX, GT, LT, CH, and INCR options.
@@ -55,6 +64,7 @@ impl StorageInner {
         let mut gt = false;
         let mut lt = false;
         let mut incr = false;
+        let mut changed = false;
 
         for opt in options {
             match opt {
@@ -62,7 +72,7 @@ impl StorageInner {
                 ZAddOption::XX => xx = true,
                 ZAddOption::GT => gt = true,
                 ZAddOption::LT => lt = true,
-                ZAddOption::CH => {} // CH only affects return value, ignore in replication
+                ZAddOption::CH => changed = true,
                 ZAddOption::INCR => incr = true,
             }
         }
@@ -101,7 +111,7 @@ impl StorageInner {
         };
 
         let zset = Arc::make_mut(zset);
-        let before = zset.entries.len();
+        let mut count = 0;
         for (score, member) in members {
             // Fetch old score once and reuse it
             let old_score = zset.entries.get(*member).copied();
@@ -135,10 +145,15 @@ impl StorageInner {
                 if lt && final_score >= old_score {
                     continue;
                 }
+                if incr || (changed && old_score != final_score) {
+                    count += 1;
+                }
 
                 // Remove old index entry
                 let lookup_key = ZSetIndexKey::create_ref(old_score, member);
                 zset.index.remove(&lookup_key);
+            } else {
+                count += 1;
             }
 
             // Add new entries
@@ -150,7 +165,7 @@ impl StorageInner {
             zset.insert(member, final_score);
         }
 
-        Ok(zset.entries.len() - before)
+        Ok(count)
     }
 
     /// Remove members from sorted set.
@@ -607,9 +622,15 @@ impl StorageInner {
             .collect())
     }
 
-    /// Pop member(s) with highest score from sorted set.
-    /// Pops up to `count` members. If count is 0 or greater than set size, pops all available.
-    pub fn zpopmax(&mut self, db: u64, key: &[u8], count: usize) -> Result<(), &'static str> {
+    /// Emit members in removal order. Replication discards them without allocating a result list.
+    pub fn zpop(
+        &mut self,
+        db: u64,
+        key: &[u8],
+        count: usize,
+        max: bool,
+        mut emit: impl FnMut(&Bytes, Score),
+    ) -> Result<(), &'static str> {
         let Some(db_map) = self.map.get_mut(&db) else {
             return Ok(());
         };
@@ -623,54 +644,16 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
-        // Pop up to count elements from the end (highest scores)
         for _ in 0..count {
-            // Use pop_last to remove the highest score element
-            if let Some(index_key) = zset.index.pop_last() {
-                let (_, entry) = index_key.unwrap_key();
-                // Remove from entries map
-                zset.entries.remove(entry.as_slice());
+            let next = if max {
+                zset.index.pop_last()
             } else {
-                // No more elements
-                break;
-            }
-        }
-
-        // Remove key if zset is empty
-        if zset.is_empty() {
-            db_map.remove(key);
-        }
-
-        Ok(())
-    }
-
-    /// Pop member(s) with lowest score from sorted set.
-    /// Pops up to `count` members. If count is 0 or greater than set size, pops all available.
-    pub fn zpopmin(&mut self, db: u64, key: &[u8], count: usize) -> Result<(), &'static str> {
-        let Some(db_map) = self.map.get_mut(&db) else {
-            return Ok(());
-        };
-
-        let Some(value) = db_map.get_mut(key) else {
-            return Ok(());
-        };
-
-        let zset = match value {
-            StorageValue::ZSet(zset) => Arc::make_mut(zset),
-            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
-        };
-
-        // Pop up to count elements from the beginning (lowest scores)
-        for _ in 0..count {
-            // Use pop_first to remove the lowest score element
-            if let Some(index_key) = zset.index.pop_first() {
-                let (_, entry) = index_key.unwrap_key();
-                // Remove from entries map
-                zset.entries.remove(entry.as_slice());
-            } else {
-                // No more elements
-                break;
-            }
+                zset.index.pop_first()
+            };
+            let Some(index_key) = next else { break };
+            let (score, entry) = index_key.unwrap_key();
+            zset.entries.remove(entry.as_slice());
+            emit(entry, *score);
         }
 
         // Remove key if zset is empty
@@ -755,6 +738,9 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
+        if empty_range(&min_bound, &max_bound) {
+            return Ok(());
+        }
         // Create boundary keys for efficient range query (similar to zrangebyscore)
         let min_key = match &min_bound {
             Bound::Unbounded => None,
@@ -846,6 +832,9 @@ impl StorageInner {
             _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
 
+        if empty_range(&min_bound, &max_bound) {
+            return Ok(());
+        }
         // Convert Bytes bounds to &[u8] bounds for BTreeMap range query
         let start_bound = match &min_bound {
             Bound::Unbounded => Bound::Unbounded,
@@ -1113,6 +1102,10 @@ impl StorageInner {
             // BYLEX: lexicographic range using entries.range() for efficiency
             let min_bound = self.parse_lex_bound(min_str)?;
             let max_bound = self.parse_lex_bound(max_str)?;
+            if empty_range(&min_bound, &max_bound) {
+                self.del(db, dest_key);
+                return Ok(());
+            }
 
             // Convert Bytes bounds to &[u8] bounds for range query
             let start_bound = match &min_bound {
@@ -1147,6 +1140,10 @@ impl StorageInner {
             // BYSCORE: score range using index.range() for efficiency
             let min_bound = self.parse_score_bound(min_str)?;
             let max_bound = self.parse_score_bound(max_str)?;
+            if empty_range(&min_bound, &max_bound) {
+                self.del(db, dest_key);
+                return Ok(());
+            }
 
             // Create boundary keys for efficient range query
             let min_key = match &min_bound {

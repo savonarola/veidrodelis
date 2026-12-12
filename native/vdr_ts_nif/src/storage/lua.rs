@@ -58,10 +58,6 @@ fn register_writes(lua: &Lua, ts: &mlua::Table) -> mlua::Result<()> {
         })?,
     )?;
     ts.set(
-        "del",
-        lua.create_function(|_, key: Str| write(|s, db| Ok(s.del(db, &key.as_bytes()))))?,
-    )?;
-    ts.set(
         "incr",
         lua.create_function(|_, key: Str| write(|s, db| s.incr(db, &key.as_bytes())))?,
     )?;
@@ -72,78 +68,22 @@ fn register_writes(lua: &Lua, ts: &mlua::Table) -> mlua::Result<()> {
         })?,
     )?;
     ts.set(
-        "hset",
-        lua.create_function(|_, (key, field, value): (Str, Str, Str)| {
-            write(|s, db| s.hset(db, &key.as_bytes(), &field.as_bytes(), &value.as_bytes()))
-        })?,
-    )?;
-    ts.set(
         "hincrby",
         lua.create_function(|_, (key, field, n): (Str, Str, i64)| {
             write(|s, db| s.hincrby(db, &key.as_bytes(), &field.as_bytes(), n))
         })?,
     )?;
-    for (name, pop) in [
-        (
-            "lpop",
-            StorageInner::lpop as fn(&mut StorageInner, u64, &[u8]) -> _,
-        ),
-        ("rpop", StorageInner::rpop),
-    ] {
+    for &name in crate::mutations::COMMANDS {
         ts.set(
             name,
-            lua.create_function(move |lua, key: Str| {
-                let item = write(|s, db| pop(s, db, &key.as_bytes()))?;
-                item.map(|v| lua.create_string(v.as_slice())).transpose()
+            lua.create_function(move |lua, args: mlua::MultiValue| {
+                let args = crate::mutations::lua_args(args)?;
+                let result = write(|s, db| crate::mutations::apply(s, db, name, &args))?;
+                result.into_lua(lua)
             })?,
         )?;
     }
-    type Multi = fn(&mut StorageInner, u64, &[u8], &[&[u8]]) -> Result<usize, &'static str>;
-    for (name, op) in [
-        ("sadd", StorageInner::sadd as Multi),
-        ("srem", StorageInner::srem),
-        ("hdel", StorageInner::hdel),
-        ("zrem", StorageInner::zrem),
-        ("lpush", StorageInner::lpush),
-        ("rpush", StorageInner::rpush),
-    ] {
-        ts.set(
-            name,
-            lua.create_function(move |_, (key, items): (Str, Vec<Str>)| {
-                if items.is_empty() {
-                    return Err(mlua::Error::runtime("expected a nonempty array"));
-                }
-                let bytes: Vec<_> = items.iter().map(Str::as_bytes).collect();
-                let slices: Vec<&[u8]> = bytes.iter().map(|b| b.as_ref()).collect();
-                write(|s, db| op(s, db, &key.as_bytes(), &slices))
-            })?,
-        )?;
-    }
-    ts.set(
-        "zadd",
-        lua.create_function(|_, (key, items): (Str, Vec<mlua::Table>)| {
-            if items.is_empty() {
-                return Err(mlua::Error::runtime("expected a nonempty array"));
-            }
-            let mut pairs = Vec::with_capacity(items.len());
-            for pair in items {
-                let score: f64 = pair.raw_get(1)?;
-                if score.is_nan() {
-                    return Err(mlua::Error::runtime("invalid score"));
-                }
-                pairs.push((OrderedFloat(score), pair.raw_get::<Str>(2)?));
-            }
-            let bytes: Vec<_> = pairs
-                .iter()
-                .map(|(score, v)| (*score, v.as_bytes()))
-                .collect();
-            let members: Vec<_> = bytes
-                .iter()
-                .map(|(score, v)| (*score, v.as_ref()))
-                .collect();
-            write(|s, db| s.zadd(db, &key.as_bytes(), &members, &[]))
-        })?,
-    )
+    Ok(())
 }
 
 /// Create and initialize a new Lua VM with all ts.* functions

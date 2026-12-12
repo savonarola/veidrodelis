@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 #[derive(rustler::NifTuple)]
 pub(crate) struct BitfieldWrite {
-    increment: bool,
-    signed: bool,
-    width: u8,
-    offset: usize,
-    operand: i64,
-    overflow: String,
+    pub increment: bool,
+    pub signed: bool,
+    pub width: u8,
+    pub offset: usize,
+    pub operand: i64,
+    pub overflow: String,
 }
 
 impl StorageInner {
@@ -68,6 +68,16 @@ impl StorageInner {
         key: &[u8],
         writes: Vec<BitfieldWrite>,
     ) -> Result<(), &'static str> {
+        self.bitfield_results(db, key, writes, |_| {})
+    }
+
+    pub(crate) fn bitfield_results(
+        &mut self,
+        db: u64,
+        key: &[u8],
+        writes: Vec<BitfieldWrite>,
+        mut emit: impl FnMut(Option<i64>),
+    ) -> Result<(), &'static str> {
         if writes.is_empty() {
             return Ok(());
         }
@@ -122,20 +132,27 @@ impl StorageInner {
             } else {
                 i128::from(operand)
             };
+            let mut old = 0_i128;
+            for bit in start..start + width as usize {
+                old = old * 2 + i128::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
+            }
+            if old > max {
+                old -= modulus;
+            }
             if increment {
-                let mut old = 0_i128;
-                for bit in start..start + width as usize {
-                    old = old * 2 + i128::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
-                }
-                value += if old > max { old - modulus } else { old };
+                value += old;
             }
             if !(min..=max).contains(&value) {
                 match overflow.as_str() {
-                    "FAIL" => continue,
+                    "FAIL" => {
+                        emit(None);
+                        continue;
+                    }
                     "SAT" => value = value.clamp(min, max),
-                    _ => {}
+                    _ => value = (value - min).rem_euclid(modulus) + min,
                 }
             }
+            emit(Some(if increment { value } else { old } as i64));
             for bit in (start..start + width as usize).rev() {
                 let mask = 1 << (7 - bit % 8);
                 let byte = &mut bytes[bit / 8];

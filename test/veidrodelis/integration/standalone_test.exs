@@ -3,7 +3,7 @@ defmodule Veidrodelis.StandaloneTest do
   alias Veidrodelis, as: V
 
   setup do
-    {:ok, store} = V.new()
+    {:ok, store} = V.standalone_storage()
     %{s: store}
   end
 
