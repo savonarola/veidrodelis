@@ -3,31 +3,32 @@ use crate::storage;
 use crate::storage::{Aggregate, Score, StorageInner, ZAddOption};
 use ordered_float::OrderedFloat;
 use rustler::types::tuple;
+use rustler::{Atom, Term};
 use std::ops::Bound;
 
 pub fn execute<'a>(
     inner: &mut StorageInner,
     cmd_term: rustler::Term<'a>,
 ) -> Result<(), &'static str> {
-    // Decode the command tuple: {db, {command_atom, arg1, arg2, ...}}
-    // Get outer tuple elements
-    let Ok(terms) = tuple::get_tuple(cmd_term) else {
-        return Err("Command must be a tuple");
+    let Ok((db, command)) = cmd_term.decode::<(Term, Term)>() else {
+        return Err(if cmd_term.is_tuple() {
+            "Command tuple must have exactly 2 elements: {db, {command_atom, ...}}"
+        } else {
+            "Command must be a tuple"
+        });
     };
 
-    if terms.len() != 2 {
-        return Err("Command tuple must have exactly 2 elements: {db, {command_atom, ...}}");
-    }
-
-    // First element is db (u64)
-    let Ok(db) = terms[0].decode::<u64>() else {
+    let Ok(db) = db.decode::<u64>() else {
         return Err("Database index must be an unsigned integer");
     };
 
-    // Second element is inner tuple {command_atom, arg1, arg2, ...}
-    let inner_tuple: Result<Vec<rustler::Term>, _> = tuple::get_tuple(terms[1]);
-
-    let Ok(cmd_terms) = inner_tuple else {
+    if let Ok((op, key, value)) = command.decode::<(Atom, Term, Term)>() {
+        return dispatch_write_command(inner, db, op, &[key, value]);
+    }
+    if let Ok((op, key, field, value)) = command.decode::<(Atom, Term, Term, Term)>() {
+        return dispatch_write_command(inner, db, op, &[key, field, value]);
+    }
+    let Ok(cmd_terms) = tuple::get_tuple(command) else {
         return Err("Inner command must be a tuple");
     };
 

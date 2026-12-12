@@ -954,30 +954,16 @@ pub fn new_lua(memory: usize) -> Lua {
 }
 
 impl StorageInner {
-    /// Compile a Lua script to bytecode for later execution
-    ///
-    /// The script has access to all ts.* functions for read-only operations.
-    /// Returns a function for the compiled script resource.
-    pub fn lua_load(&self, script: &[u8]) -> Result<mlua::Function, String> {
-        // Compile the script to bytecode
-        let func = self
-            .lua
-            .load(script)
-            .set_mode(mlua::ChunkMode::Text)
-            .into_function()
-            .map_err(|e| e.to_string())?;
-        Ok(func)
-    }
-
     /// Execute a script while the storage lock is held.
     pub fn tx(
         &self,
         db: u64,
+        lua: &Lua,
         run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
     ) -> Result<LuaValue, String> {
         INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
         let _active = ActiveRead;
         ACTIVE_READ.set(Some((self, db)));
-        run(&self.lua).map_err(|e| e.to_string())
+        run(lua).map_err(|e| e.to_string())
     }
 }

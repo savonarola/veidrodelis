@@ -1,5 +1,6 @@
 // Submodule definitions
 pub mod bytes;
+mod database;
 mod hashes;
 mod lists;
 pub mod lua;
@@ -15,11 +16,32 @@ pub use types::{StorageValue, ZAddOption};
 pub use zset_index::Score;
 pub use zsets::Aggregate;
 
-use mlua::Lua;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 
-type Databases = BTreeMap<u64, BTreeMap<Bytes, StorageValue>>;
+use database::Database;
+type Databases = BTreeMap<u64, Database>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadDb<'a>(Option<&'a Database>);
+
+impl<'a> ReadDb<'a> {
+    pub fn get(self, key: &[u8]) -> Result<Option<&'a std::sync::Arc<Vec<u8>>>, &'static str> {
+        match self.0.and_then(|db| db.get(key)) {
+            Some(StorageValue::String(value)) => Ok(Some(value)),
+            None => Ok(None),
+            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        }
+    }
+
+    pub fn hash(self, key: &[u8]) -> Result<Option<&'a database::Fields>, &'static str> {
+        match self.0.and_then(|db| db.get(key)) {
+            Some(StorageValue::Hash(hash)) => Ok(Some(hash)),
+            None => Ok(None),
+            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        }
+    }
+}
 
 fn repeated_sample_size(count: i64) -> Result<usize, &'static str> {
     let size = count.unsigned_abs();
@@ -40,7 +62,6 @@ fn rank_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
 /// Inner storage structure
 pub struct StorageInner {
     pub(crate) diverged: bool,
-    pub(crate) lua: Lua,
     pub(crate) instruction_blocks: u64,
     pub(crate) map: Databases,
     drop_queue: Option<mpsc::Sender<Databases>>,
@@ -56,6 +77,10 @@ impl Drop for StorageInner {
 }
 
 impl StorageInner {
+    pub(crate) fn read_db(&self, db: u64) -> ReadDb<'_> {
+        ReadDb(self.map.get(&db))
+    }
+
     fn retire_databases(&mut self, databases: Databases) {
         if databases.is_empty() {
             return;
@@ -74,13 +99,11 @@ impl StorageInner {
         let _ = queue.send(databases);
     }
 
-    /// Create a new empty storage with Lua VM initialized
-    pub fn new(instructions: u64, memory: usize) -> Self {
+    pub fn new(instructions: u64) -> Self {
         StorageInner {
             diverged: false,
             map: BTreeMap::new(),
             drop_queue: None,
-            lua: lua::new_lua(memory),
             instruction_blocks: instructions.div_ceil(10_000),
         }
     }
@@ -96,11 +119,7 @@ impl StorageInner {
             return Vec::new();
         };
 
-        db_map
-            .iter()
-            .take(count)
-            .map(|(key, _)| key.clone())
-            .collect()
+        db_map.keys().iter().take(count).cloned().collect()
     }
 
     /// Get the last (maximum) keys in the database in reverse order.
@@ -114,12 +133,7 @@ impl StorageInner {
             return Vec::new();
         };
 
-        db_map
-            .iter()
-            .rev()
-            .take(count)
-            .map(|(key, _)| key.clone())
-            .collect()
+        db_map.keys().iter().rev().take(count).cloned().collect()
     }
 
     /// Get the next keys after the given key in the database.
@@ -136,9 +150,10 @@ impl StorageInner {
         };
 
         db_map
+            .keys()
             .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
             .take(count)
-            .map(|(key, _)| key.clone())
+            .cloned()
             .collect()
     }
 
@@ -156,10 +171,11 @@ impl StorageInner {
         };
 
         db_map
+            .keys()
             .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
             .rev()
             .take(count)
-            .map(|(key, _)| key.clone())
+            .cloned()
             .collect()
     }
 }

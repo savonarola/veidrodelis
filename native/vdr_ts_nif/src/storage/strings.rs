@@ -1,7 +1,7 @@
 use super::bytes::Bytes;
+use super::database::Entry;
 use super::types::StorageValue;
 use crate::storage::StorageInner;
-use std::collections::btree_map::Entry as BTreeEntry;
 use std::sync::Arc;
 
 #[derive(rustler::NifTuple)]
@@ -44,7 +44,7 @@ impl StorageInner {
         }
         let mut result = vec![if op == "AND" { 255 } else { 0 }; len];
         for source in sources {
-            let bytes = source.as_deref().map(Vec::as_slice).unwrap_or_default();
+            let bytes = source.map(Vec::as_slice).unwrap_or_default();
             for (index, byte) in result.iter_mut().enumerate() {
                 let src = bytes.get(index).copied().unwrap_or(0);
                 *byte = match op {
@@ -90,13 +90,13 @@ impl StorageInner {
         let entry = self.map.entry(db).or_default().entry(Bytes::new(key));
         let mut new_value = Vec::new();
         let (bytes, vacant) = match entry {
-            BTreeEntry::Occupied(entry) => match entry.into_mut() {
+            Entry::Occupied(entry) => match entry.into_mut() {
                 StorageValue::String(value) => (Arc::make_mut(value), None),
                 _ => {
                     return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
                 }
             },
-            BTreeEntry::Vacant(entry) => (&mut new_value, Some(entry)),
+            Entry::Vacant(entry) => (&mut new_value, Some(entry)),
         };
         if bytes.len() < len {
             bytes
@@ -173,17 +173,8 @@ impl StorageInner {
     }
 
     /// Get a value by key from a specific database
-    pub fn get(&self, db: u64, key: &[u8]) -> Result<Option<Arc<Vec<u8>>>, &'static str> {
-        match self.map.get(&db).and_then(|db_map| db_map.get(key)) {
-            Some(StorageValue::String(value)) => Ok(Some(value.clone())),
-            Some(StorageValue::Set(_))
-            | Some(StorageValue::List(_))
-            | Some(StorageValue::Hash(_))
-            | Some(StorageValue::ZSet(_)) => {
-                Err("WRONGTYPE Operation against a key holding the wrong kind of value")
-            }
-            None => Ok(None),
-        }
+    pub fn get(&self, db: u64, key: &[u8]) -> Result<Option<&Vec<u8>>, &'static str> {
+        Ok(self.read_db(db).get(key)?.map(Arc::as_ref))
     }
 
     /// Delete a key from a specific database
@@ -313,14 +304,14 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => match e.get_mut() {
+            Entry::Occupied(mut e) => match e.get_mut() {
                 StorageValue::String(existing) => {
                     Arc::make_mut(existing).extend_from_slice(value);
                     Ok(())
                 }
                 _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
             },
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, create it
                 e.insert(StorageValue::String(Arc::new(value.to_vec())));
                 Ok(())
@@ -341,7 +332,7 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 match e.get_mut() {
                     StorageValue::String(existing) => {
                         let end_pos = offset
@@ -361,7 +352,7 @@ impl StorageInner {
                     _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
                 }
             }
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, create with zero-byte padding
                 let end_pos = offset
                     .checked_add(value.len())
@@ -400,7 +391,7 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 match e.get_mut() {
                     StorageValue::String(existing) => {
                         // Parse current value as integer
@@ -417,7 +408,7 @@ impl StorageInner {
                     _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
                 }
             }
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, start from 0 and increment to 1
                 e.insert(StorageValue::String(Arc::new(b"1".to_vec())));
                 Ok(())
@@ -430,7 +421,7 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 match e.get_mut() {
                     StorageValue::String(existing) => {
                         // Parse current value as integer
@@ -449,7 +440,7 @@ impl StorageInner {
                     _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
                 }
             }
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, start from 0 and add increment
                 e.insert(StorageValue::String(Arc::new(
                     increment.to_string().into_bytes(),
@@ -464,7 +455,7 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 match e.get_mut() {
                     StorageValue::String(existing) => {
                         // Parse current value as integer
@@ -481,7 +472,7 @@ impl StorageInner {
                     _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
                 }
             }
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, start from 0 and decrement to -1
                 e.insert(StorageValue::String(Arc::new(b"-1".to_vec())));
                 Ok(())
@@ -494,7 +485,7 @@ impl StorageInner {
         let db_map = self.map.entry(db).or_default();
 
         match db_map.entry(Bytes::new(key)) {
-            BTreeEntry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 match e.get_mut() {
                     StorageValue::String(existing) => {
                         // Parse current value as integer
@@ -513,7 +504,7 @@ impl StorageInner {
                     _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
                 }
             }
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 // Key doesn't exist, start from 0 and subtract decrement
                 let neg_decrement = decrement.checked_neg().ok_or("decrement would overflow")?;
                 e.insert(StorageValue::String(Arc::new(

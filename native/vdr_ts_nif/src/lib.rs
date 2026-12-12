@@ -1,17 +1,21 @@
 mod atoms;
+mod handle;
 mod read_commands;
 mod storage;
 mod write_commands;
 
 // for Encoder trait (.encode())
+use parking_lot::RwLock;
 use rustler::Encoder;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use storage::StorageInner;
 
-/// The term storage resource (wrapper around Mutex to satisfy orphan rule)
-pub struct TStorage(Mutex<StorageInner>);
+pub struct TStorage {
+    data: RwLock<StorageInner>,
+    lua: Mutex<mlua::Lua>,
+}
 
 #[rustler::resource_impl(register = false)]
 impl rustler::Resource for TStorage {}
@@ -87,11 +91,12 @@ pub struct PrefixWatchTree {
 impl rustler::Resource for PrefixWatchTree {}
 
 #[rustler::nif]
-fn create_storage(instructions: u64, memory: usize) -> rustler::ResourceArc<TStorage> {
-    rustler::ResourceArc::new(TStorage(Mutex::new(StorageInner::new(
-        instructions,
-        memory,
-    ))))
+fn create_storage(env: rustler::Env, instructions: u64, memory: usize) -> rustler::Term {
+    rustler::ResourceArc::new(TStorage {
+        data: RwLock::new(StorageInner::new(instructions)),
+        lua: Mutex::new(storage::lua::new_lua(memory)),
+    })
+    .encode(env)
 }
 
 #[rustler::nif(name = "watch_prefix_tree_create")]
@@ -154,10 +159,7 @@ fn destroy_storage<'a>(
     storage: rustler::ResourceArc<TStorage>,
 ) -> rustler::Term<'a> {
     // Lock the storage
-    let mut inner = match storage.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut inner = storage.data.write();
 
     // Clear all entries using encapsulated method
     inner.clear();
@@ -167,7 +169,7 @@ fn destroy_storage<'a>(
 }
 
 // Batch write command execution NIF
-// Executes multiple write commands under a single mutex lock
+// Executes multiple write commands under a single write lock
 #[rustler::nif(name = "tx", schedule = "DirtyCpu")]
 fn execute_write_commands<'a>(
     env: rustler::Env<'a>,
@@ -176,12 +178,9 @@ fn execute_write_commands<'a>(
     fail_closed: bool,
 ) -> rustler::Term<'a> {
     // Lock the storage once for all commands
-    let mut inner = match storage.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut inner = storage.data.write();
 
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(commands.len());
 
     // Execute each command
     for cmd_term in commands {
@@ -192,62 +191,75 @@ fn execute_write_commands<'a>(
         results.push(result);
     }
 
+    drop(inner);
     results.encode(env)
 }
 
 // Batch read command execution NIF
-// Executes multiple read-only commands under a single mutex lock
+// Executes multiple read-only commands under a single read lock
 #[rustler::nif(name = "read_tx_commands")]
 fn execute_read_commands<'a>(
     env: rustler::Env<'a>,
-    storage: rustler::ResourceArc<TStorage>,
+    source: handle::Source,
     db: u64,
-    commands: Vec<rustler::Term<'a>>,
+    commands: rustler::types::list::ListIterator<'a>,
 ) -> rustler::Term<'a> {
-    // Lock the storage once for all commands
-    let inner = match storage.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    read_commands(env, source, db, commands, false)
+}
 
-    if inner.diverged {
-        return (atoms::error(), atoms::diverged()).encode(env);
-    }
-    let mut results = Vec::new();
+#[rustler::nif(schedule = "DirtyCpu")]
+fn read_tx_wait<'a>(
+    env: rustler::Env<'a>,
+    source: handle::Source,
+    db: u64,
+    commands: rustler::types::list::ListIterator<'a>,
+) -> rustler::Term<'a> {
+    read_commands(env, source, db, commands, true)
+}
 
-    // Execute each command
-    for cmd_term in commands {
-        let result = read_commands::execute(env, &inner, db, cmd_term);
-        results.push(result);
-    }
-
-    (atoms::ok(), results).encode(env)
+fn read_commands<'a>(
+    env: rustler::Env<'a>,
+    source: handle::Source,
+    db: u64,
+    commands: rustler::types::list::ListIterator<'a>,
+    wait: bool,
+) -> rustler::Term<'a> {
+    source.read(env, wait, |inner| {
+        let database = inner.read_db(db);
+        let mut results = read_commands::Results::new();
+        for cmd in commands {
+            results.push(read_commands::execute(env, inner, db, database, cmd));
+        }
+        (atoms::ok(), read_commands::list(env, &results)).encode(env)
+    })
 }
 
 #[rustler::nif(name = "lua_load", schedule = "DirtyCpu")]
 fn lua_load<'a>(
     env: rustler::Env<'a>,
-    storage: rustler::ResourceArc<TStorage>,
+    source: handle::Source,
     script: rustler::Binary,
 ) -> rustler::Term<'a> {
-    // Lock the storage
-    let inner = match storage.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    source.with_storage(env, |storage| {
+        let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Compile the script to bytecode
-    match inner.lua_load(script.as_slice()) {
-        Ok(function) => (
-            atoms::ok(),
-            rustler::ResourceArc::new(CompiledScript {
-                bytecode: function.dump(false),
-                cached: Mutex::new((inner.lua.weak(), function)),
-            }),
-        )
-            .encode(env),
-        Err(e) => (atoms::error(), e).encode(env),
-    }
+        // Compile the script to bytecode
+        match lua
+            .load(script.as_slice())
+            .set_mode(mlua::ChunkMode::Text)
+            .into_function()
+        {
+            Ok(function) => (
+                atoms::ok(),
+                rustler::ResourceArc::new(CompiledScript {
+                    bytecode: function.dump(false),
+                    cached: Mutex::new((lua.weak(), function)),
+                }),
+            )
+                .encode(env),
+            Err(e) => (atoms::error(), e.to_string()).encode(env),
+        }
+    })
 }
 
 // Helper to convert Lua tables to Elixir terms
@@ -328,55 +340,57 @@ fn lua_value_to_term<'a>(
 #[rustler::nif(name = "read_tx_lua", schedule = "DirtyCpu")]
 fn execute_tx_lua<'a>(
     env: rustler::Env<'a>,
-    storage: rustler::ResourceArc<TStorage>,
+    source: handle::Source,
     db: u64,
     script: rustler::Term<'a>,
 ) -> rustler::Term<'a> {
-    // Lock the storage
-    let inner = match storage.0.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    source.with_storage(env, |storage| {
+        let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = storage.data.read();
 
-    // Execute the Lua script or bytecode
-    if inner.diverged {
-        return (atoms::error(), atoms::diverged()).encode(env);
-    }
-    let result = if script.is_binary() {
-        let source = script.decode::<rustler::Binary>().unwrap();
-        inner.tx(db, |lua| {
-            lua.load(source.as_slice())
-                .set_mode(mlua::ChunkMode::Text)
-                .eval()
-        })
-    } else if let Ok(compiled) = script.decode::<rustler::ResourceArc<CompiledScript>>() {
-        inner.tx(db, |lua| {
-            let mut cached = compiled.cached.lock().unwrap_or_else(|e| e.into_inner());
-            if cached.0 != lua.weak() {
-                let function = lua
-                    .load(&compiled.bytecode)
-                    .set_mode(mlua::ChunkMode::Binary)
-                    .into_function()?;
-                *cached = (lua.weak(), function);
-            }
-            cached.1.call(())
-        })
-    } else {
-        return (atoms::error(), "invalid compiled script").encode(env);
-    };
-    match result {
-        Ok(lua_value) => match lua_value_to_term(env, lua_value, 0, &mut 1_000_000) {
-            Ok(term) => (atoms::ok(), term).encode(env),
+        // Execute the Lua script or bytecode
+        if inner.diverged {
+            return (atoms::error(), atoms::diverged()).encode(env);
+        }
+        let result = if script.is_binary() {
+            let source = script.decode::<rustler::Binary>().unwrap();
+            inner.tx(db, &lua, |lua| {
+                lua.load(source.as_slice())
+                    .set_mode(mlua::ChunkMode::Text)
+                    .eval()
+            })
+        } else if let Ok(compiled) = script.decode::<rustler::ResourceArc<CompiledScript>>() {
+            inner.tx(db, &lua, |lua| {
+                let mut cached = compiled.cached.lock().unwrap_or_else(|e| e.into_inner());
+                if cached.0 != lua.weak() {
+                    let function = lua
+                        .load(&compiled.bytecode)
+                        .set_mode(mlua::ChunkMode::Binary)
+                        .into_function()?;
+                    *cached = (lua.weak(), function);
+                }
+                cached.1.call(())
+            })
+        } else {
+            return (atoms::error(), "invalid compiled script").encode(env);
+        };
+        drop(inner);
+        match result {
+            Ok(lua_value) => match lua_value_to_term(env, lua_value, 0, &mut 1_000_000) {
+                Ok(term) => (atoms::ok(), term).encode(env),
+                Err(e) => (atoms::error(), e).encode(env),
+            },
             Err(e) => (atoms::error(), e).encode(env),
-        },
-        Err(e) => (atoms::error(), e).encode(env),
-    }
+        }
+    })
 }
 
 rustler::init!("Elixir.Vdr.TS", load = load_nif);
 
 fn load_nif(env: rustler::Env, _: rustler::Term) -> bool {
     env.register::<TStorage>().is_ok()
+        && handle::register(env)
+        && env.register::<read_commands::LargeBinary>().is_ok()
         && env.register::<PrefixWatchTree>().is_ok()
         && env.register::<CompiledScript>().is_ok()
 }

@@ -71,7 +71,7 @@ pub enum HSetEXMode {
 pub enum StorageValue {
     String(std::sync::Arc<Vec<u8>>),
     Set(StdBTreeSet<Bytes>),
-    List(Vector<Bytes>),
-    Hash(BTreeMap<Bytes, Bytes>),
+    List(Box<Vector<Bytes>>),
+    Hash(Box<super::database::Fields>),
     ZSet(std::sync::Arc<ZSet>),
 }

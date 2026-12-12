@@ -74,9 +74,9 @@ defmodule Vdr.Benchmark.ScenarioRunner do
       max_lag = Enum.max(lags)
       min_lag = Enum.min(lags)
 
-      IO.puts("Average lag: #{Float.round(avg_lag, 2)}ms")
-      IO.puts("Min lag: #{min_lag}ms")
-      IO.puts("Max lag: #{max_lag}ms")
+      IO.puts("Average lag: #{Float.round(avg_lag, 2)}us")
+      IO.puts("Min lag: #{min_lag}us")
+      IO.puts("Max lag: #{max_lag}us")
     end
 
     if reader_metrics do

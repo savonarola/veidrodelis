@@ -29,9 +29,9 @@ defmodule Vdr.TSProj do
   @type value :: binary()
 
   @type t :: %__MODULE__{
-          ts_storage: reference(),
+          ts_storage: Vdr.TS.storage(),
           id: term(),
-          new_ts_storage: reference() | nil,
+          new_ts_storage: Vdr.TS.storage() | nil,
           ready: boolean(),
           tx_buffer: list(),
           in_transaction: boolean(),
@@ -316,7 +316,7 @@ defmodule Vdr.TSProj do
   end
 
   @spec read_tx(
-          %{ts_storage: reference(), ready: boolean()},
+          %{ts_storage: Vdr.TS.storage(), ready: boolean()},
           non_neg_integer(),
           [tuple()] | binary() | Veidrodelis.lua_compiled_script()
         ) ::
@@ -333,7 +333,7 @@ defmodule Vdr.TSProj do
     end
   end
 
-  @spec lua_load(%{ts_storage: reference()}, binary()) ::
+  @spec lua_load(%{ts_storage: Vdr.TS.storage()}, binary()) ::
           {:ok, Veidrodelis.lua_compiled_script()} | {:error, term()}
   def lua_load(%{ts_storage: ts_storage}, script) when is_binary(script) do
     Vdr.TS.lua_load(ts_storage, script)

@@ -910,7 +910,7 @@ impl StorageInner {
         for (i, source_key) in source_keys.iter().enumerate() {
             let weight = OrderedFloat(*weights.get(i).unwrap_or(&1.0));
 
-            for (member, score) in scored_members(db_map.get(*source_key))?.iter() {
+            for (member, score) in scored_members(db_map.get(source_key))?.iter() {
                 union_map
                     .entry(member.clone())
                     .or_default()
@@ -980,7 +980,7 @@ impl StorageInner {
         for (i, source_key) in source_keys[1..].iter().enumerate() {
             let weight = OrderedFloat(*weights.get(i + 1).unwrap_or(&1.0));
 
-            let source = scored_members(db_map.get(*source_key))?;
+            let source = scored_members(db_map.get(source_key))?;
             intersection_map.retain(|member, scores| {
                 if let Some(score) = source.get(member) {
                     scores.push(normalize_score(*score * weight));
@@ -1041,7 +1041,7 @@ impl StorageInner {
 
         // Remove members that exist in any of the other sets
         for source_key in source_keys.iter().skip(1) {
-            for member in scored_members(db_map.get(*source_key))?.keys() {
+            for member in scored_members(db_map.get(source_key))?.keys() {
                 diff_map.remove(member);
             }
         }

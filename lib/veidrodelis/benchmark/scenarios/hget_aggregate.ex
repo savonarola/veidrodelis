@@ -42,8 +42,7 @@ defmodule Vdr.Benchmark.Scenarios.HgetAggregate do
         {:ok, values} ->
           values
           |> Enum.map(fn
-            nil -> 0
-            value when is_binary(value) -> String.to_integer(value)
+            {:ok, value} when is_binary(value) -> String.to_integer(value)
             _ -> 0
           end)
           |> Enum.sum()

@@ -1,10 +1,124 @@
 use crate::atoms;
-use crate::storage::StorageInner;
+use crate::storage::{Bytes, ReadDb, StorageInner};
 use ordered_float::OrderedFloat;
 use rustler::types::tuple;
-use rustler::Encoder;
+use rustler::{Atom, Binary, Encoder, Env, NewBinary, ResourceArc, Term};
+use smallvec::SmallVec;
+use std::sync::Arc;
 
 type ReadResult<'a> = Result<rustler::Term<'a>, &'static str>;
+const WRONG_TYPE: &str = "WRONGTYPE: Operation against a key holding the wrong kind of value";
+
+pub(crate) enum LargeBinary {
+    String(Arc<Vec<u8>>),
+    Field(Bytes),
+}
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for LargeBinary {}
+
+fn binary<'a>(env: Env<'a>, bytes: &[u8], retain: impl FnOnce() -> LargeBinary) -> Term<'a> {
+    // Pin only this value. String writes use Arc::make_mut and hash fields are immutable.
+    if bytes.len() >= 8192 {
+        return ResourceArc::new(retain())
+            .make_binary(env, |value| match value {
+                LargeBinary::String(v) => v.as_slice(),
+                LargeBinary::Field(v) => v.as_slice(),
+            })
+            .encode(env);
+    }
+    let mut value = NewBinary::new(env, bytes.len());
+    value.as_mut_slice().copy_from_slice(bytes);
+    value.into()
+}
+
+fn field_binary<'a>(env: Env<'a>, v: &Bytes) -> Term<'a> {
+    binary(env, v.as_slice(), || LargeBinary::Field(v.clone()))
+}
+
+pub(crate) type Results<'a> = SmallVec<[Term<'a>; 16]>;
+
+pub(crate) fn list<'a>(env: Env<'a>, values: &Results<'a>) -> Term<'a> {
+    values
+        .iter()
+        .rev()
+        .fold(Term::list_new_empty(env), |tail, item| {
+            tail.list_prepend(*item)
+        })
+}
+
+macro_rules! direct_read {
+    (database, $name:ident, $handler:ident, $($arg:ident),+) => {
+        direct_read!(@nif $name, $handler, |inner, db| (inner.read_db(db)), $($arg),+);
+    };
+    ($name:ident, $handler:ident, $($arg:ident),+) => {
+        direct_read!(@nif $name, $handler, |inner, db| (inner, db), $($arg),+);
+    };
+    (@nif $name:ident, $handler:ident, |$inner:ident, $db:ident| ($($ctx:expr),+), $($arg:ident),+) => {
+        #[rustler::nif]
+        fn $name<'a>(env: Env<'a>, source: crate::handle::Source, $db: u64, $($arg: Term<'a>),+) -> Term<'a> {
+            source.read(env, false, |$inner| {
+                $handler(env, $($ctx),+, &[$($arg),+])
+                    .unwrap_or_else(|reason| encode_error(env, reason))
+            })
+        }
+    };
+}
+
+direct_read!(database, try_get, handle_get, key);
+direct_read!(try_first, handle_first, count);
+direct_read!(try_last, handle_last, count);
+direct_read!(try_next, handle_next, key, count);
+direct_read!(try_prev, handle_prev, key, count);
+
+direct_read!(try_llen, handle_llen, key);
+direct_read!(try_lrange, handle_lrange, key, start, stop);
+
+direct_read!(try_smembers, handle_smembers, key);
+direct_read!(try_scard, handle_scard, key);
+direct_read!(try_sismember, handle_sismember, key, member);
+direct_read!(try_smismember, handle_smismember, key, members);
+direct_read!(try_srandmember, handle_srandmember, key, count);
+direct_read!(try_sunion, handle_sunion, keys);
+direct_read!(try_sinter, handle_sinter, keys);
+direct_read!(try_sdiff, handle_sdiff, keys);
+direct_read!(try_sintercard, handle_sintercard, keys);
+direct_read!(try_sfirst, handle_sfirst, key, count);
+direct_read!(try_slast, handle_slast, key, count);
+direct_read!(try_snext, handle_snext, key, member, count);
+direct_read!(try_sprev, handle_sprev, key, member, count);
+
+direct_read!(database, try_hget, handle_hget, key, field);
+direct_read!(database, try_hmget, handle_hmget, key, fields);
+direct_read!(database, try_hgetall, handle_hgetall, key);
+direct_read!(database, try_hkeys, handle_hkeys, key);
+direct_read!(database, try_hvals, handle_hvals, key);
+direct_read!(database, try_hlen, handle_hlen, key);
+direct_read!(database, try_hexists, handle_hexists, key, field);
+direct_read!(try_hstrlen, handle_hstrlen, key, field);
+direct_read!(try_hrandfield, handle_hrandfield, key, count, with_values);
+direct_read!(try_hfirst, handle_hfirst, key, count);
+direct_read!(try_hlast, handle_hlast, key, count);
+direct_read!(try_hnext, handle_hnext, key, field, count);
+direct_read!(try_hprev, handle_hprev, key, field, count);
+
+direct_read!(try_zrange, handle_zrange, key, start, stop, with_scores);
+direct_read!(try_zcard, handle_zcard, key);
+direct_read!(try_zscore, handle_zscore, key, member);
+direct_read!(
+    try_zrangebyscore,
+    handle_zrangebyscore,
+    key,
+    min,
+    max,
+    with_scores
+);
+direct_read!(try_zrank, handle_zrank, key, member);
+direct_read!(try_zrevrank, handle_zrevrank, key, member);
+direct_read!(try_zfirst, handle_zfirst, key, count);
+direct_read!(try_zlast, handle_zlast, key, count);
+direct_read!(try_znext, handle_znext, key, member, count);
+direct_read!(try_zprev, handle_zprev, key, member, count);
 
 /// Encodes a float for Elixir. BEAM floats cannot be infinite or NaN, so those
 /// use the atoms that write commands accept: `:pos_inf`, `:neg_inf`, `:nan`.
@@ -37,8 +151,18 @@ pub fn execute<'a>(
     env: rustler::Env<'a>,
     inner: &StorageInner,
     db: u64,
+    database: ReadDb<'_>,
     cmd_term: rustler::Term<'a>,
 ) -> rustler::Term<'a> {
+    // Rustler decodes fixed-size tuples without allocating a Vec.
+    if let Ok((op, key)) = cmd_term.decode::<(Atom, Term)>() {
+        return dispatch_read_command(env, inner, db, database, op, &[key])
+            .unwrap_or_else(|reason| encode_error(env, reason));
+    }
+    if let Ok((op, key, arg)) = cmd_term.decode::<(Atom, Term, Term)>() {
+        return dispatch_read_command(env, inner, db, database, op, &[key, arg])
+            .unwrap_or_else(|reason| encode_error(env, reason));
+    }
     // Decode the command tuple: {command_atom, arg1, arg2, ...}
     let cmd_terms: Result<Vec<rustler::Term>, _> = tuple::get_tuple(cmd_term);
 
@@ -59,7 +183,7 @@ pub fn execute<'a>(
     let args = &cmd_terms[1..];
 
     // Dispatch to handler
-    let result = dispatch_read_command(env, inner, db, cmd_atom, args);
+    let result = dispatch_read_command(env, inner, db, database, cmd_atom, args);
 
     match result {
         Ok(term) => term,
@@ -75,12 +199,17 @@ fn dispatch_read_command<'a>(
     env: rustler::Env<'a>,
     inner: &StorageInner,
     db: u64,
+    database: ReadDb<'_>,
     cmd_atom: rustler::Atom,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     // String commands
     if cmd_atom == atoms::get() {
-        handle_get(env, inner, db, args)
+        handle_get(env, database, args)
+    } else if cmd_atom == atoms::hget() {
+        handle_hget(env, database, args)
+    } else if cmd_atom == atoms::hmget() {
+        handle_hmget(env, database, args)
     // Key commands
     } else if cmd_atom == atoms::first() {
         handle_first(env, inner, db, args)
@@ -123,20 +252,16 @@ fn dispatch_read_command<'a>(
     } else if cmd_atom == atoms::lrange() {
         handle_lrange(env, inner, db, args)
     // Hash commands
-    } else if cmd_atom == atoms::hget() {
-        handle_hget(env, inner, db, args)
-    } else if cmd_atom == atoms::hmget() {
-        handle_hmget(env, inner, db, args)
     } else if cmd_atom == atoms::hgetall() {
-        handle_hgetall(env, inner, db, args)
+        handle_hgetall(env, database, args)
     } else if cmd_atom == atoms::hkeys() {
-        handle_hkeys(env, inner, db, args)
+        handle_hkeys(env, database, args)
     } else if cmd_atom == atoms::hvals() {
-        handle_hvals(env, inner, db, args)
+        handle_hvals(env, database, args)
     } else if cmd_atom == atoms::hlen() {
-        handle_hlen(env, inner, db, args)
+        handle_hlen(env, database, args)
     } else if cmd_atom == atoms::hexists() {
-        handle_hexists(env, inner, db, args)
+        handle_hexists(env, database, args)
     } else if cmd_atom == atoms::hfirst() {
         handle_hfirst(env, inner, db, args)
     } else if cmd_atom == atoms::hlast() {
@@ -180,8 +305,7 @@ fn dispatch_read_command<'a>(
 // String commands
 fn handle_get<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 1 {
@@ -192,15 +316,12 @@ fn handle_get<'a>(
         return Err("GET key must be a binary");
     };
 
-    match inner.get(db, key.as_slice()) {
-        Ok(Some(value)) => {
-            let mut binary = rustler::types::OwnedBinary::new(value.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(value.as_slice());
-            Ok((atoms::ok(), binary.release(env)).encode(env))
-        }
-        Ok(None) => Ok((atoms::ok(), atoms::nil()).encode(env)),
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let value = database.get(key.as_slice()).map_err(|_| WRONG_TYPE)?;
+    Ok((
+        atoms::ok(),
+        value.map(|v| binary(env, v, || LargeBinary::String(v.clone()))),
+    )
+        .encode(env))
 }
 
 // Key commands
@@ -752,8 +873,7 @@ fn handle_lrange<'a>(
 // Hash commands
 fn handle_hget<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 2 {
@@ -767,58 +887,41 @@ fn handle_hget<'a>(
         return Err("HGET key and field must be binaries");
     };
 
-    match inner.hget(db, key.as_slice(), field.as_slice()) {
-        Ok(Some(value)) => {
-            let mut binary = rustler::types::OwnedBinary::new(value.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(value.as_slice());
-            Ok((atoms::ok(), binary.release(env)).encode(env))
-        }
-        Ok(None) => Ok((atoms::ok(), atoms::nil()).encode(env)),
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let hash = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)?;
+    let value = hash.and_then(|h| h.get(field.as_slice()));
+    Ok((atoms::ok(), value.map(|v| field_binary(env, v))).encode(env))
 }
 
 fn handle_hmget<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 2 {
         return Err("HMGET requires exactly 2 arguments: key, fields");
     }
 
-    let (Ok(key), Ok(fields)) = (
-        args[0].decode::<rustler::Binary>(),
-        args[1].decode::<Vec<rustler::Binary>>(),
-    ) else {
-        return Err("HMGET key must be a binary and fields must be a list of binaries");
-    };
-
-    let fields_slices: Vec<&[u8]> = fields.iter().map(|f| f.as_slice()).collect();
-    match inner.hmget(db, key.as_slice(), &fields_slices) {
-        Ok(values) => {
-            let results: Vec<rustler::Term> = values
-                .iter()
-                .map(|opt_v| match opt_v {
-                    Some(v) => {
-                        let mut binary = rustler::types::OwnedBinary::new(v.len()).unwrap();
-                        binary.as_mut_slice().copy_from_slice(v.as_slice());
-                        binary.release(env).encode(env)
-                    }
-                    None => atoms::nil().encode(env),
-                })
-                .collect();
-            Ok((atoms::ok(), results).encode(env))
+    const INVALID: &str = "HMGET key must be a binary and fields must be a list of binaries";
+    let key = args[0].decode::<Binary>().map_err(|_| INVALID)?;
+    let hash = database.hash(key.as_slice());
+    let mut fields = args[1];
+    let mut results = Results::new();
+    while !fields.is_empty_list() {
+        let (field, rest) = fields.list_get_cell().map_err(|_| INVALID)?;
+        fields = rest;
+        let field = field.decode::<Binary>().map_err(|_| INVALID)?;
+        if let Ok(hash) = hash {
+            let value = hash.and_then(|h| h.get(field.as_slice()));
+            results.push(value.map(|v| field_binary(env, v)).encode(env));
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
+    hash.map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), list(env, &results)).encode(env))
 }
 
 fn handle_hgetall<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 1 {
@@ -829,28 +932,18 @@ fn handle_hgetall<'a>(
         return Err("HGETALL key must be a binary");
     };
 
-    match inner.hgetall(db, key.as_slice()) {
-        Ok(pairs) => {
-            let tuples: Vec<(rustler::Binary, rustler::Binary)> = pairs
-                .iter()
-                .map(|(f, v)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(f.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(f.as_slice());
-                    let mut value_bin = rustler::types::OwnedBinary::new(v.len()).unwrap();
-                    value_bin.as_mut_slice().copy_from_slice(v.as_slice());
-                    (field_bin.release(env), value_bin.release(env))
-                })
-                .collect();
-            Ok((atoms::ok(), tuples).encode(env))
+    let mut result = Term::list_new_empty(env);
+    if let Some(hash) = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)? {
+        for (field, value) in hash.iter().rev() {
+            result = result.list_prepend((field_binary(env, field), field_binary(env, value)));
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
+    Ok((atoms::ok(), result).encode(env))
 }
 
 fn handle_hkeys<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 1 {
@@ -861,26 +954,18 @@ fn handle_hkeys<'a>(
         return Err("HKEYS key must be a binary");
     };
 
-    match inner.hkeys(db, key.as_slice()) {
-        Ok(keys) => {
-            let binaries: Vec<rustler::Binary> = keys
-                .iter()
-                .map(|k| {
-                    let mut binary = rustler::types::OwnedBinary::new(k.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(k.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
+    let mut result = Term::list_new_empty(env);
+    if let Some(hash) = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)? {
+        for field in hash.keys().iter().rev() {
+            result = result.list_prepend(field_binary(env, field));
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
+    Ok((atoms::ok(), result).encode(env))
 }
 
 fn handle_hvals<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 1 {
@@ -891,26 +976,18 @@ fn handle_hvals<'a>(
         return Err("HVALS key must be a binary");
     };
 
-    match inner.hvals(db, key.as_slice()) {
-        Ok(vals) => {
-            let binaries: Vec<rustler::Binary> = vals
-                .iter()
-                .map(|v| {
-                    let mut binary = rustler::types::OwnedBinary::new(v.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(v.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
+    let mut result = Term::list_new_empty(env);
+    if let Some(hash) = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)? {
+        for (_, value) in hash.iter().rev() {
+            result = result.list_prepend(field_binary(env, value));
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
+    Ok((atoms::ok(), result).encode(env))
 }
 
 fn handle_hlen<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 1 {
@@ -921,16 +998,13 @@ fn handle_hlen<'a>(
         return Err("HLEN key must be a binary");
     };
 
-    match inner.hlen(db, key.as_slice()) {
-        Ok(len) => Ok((atoms::ok(), len).encode(env)),
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let hash = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), hash.map_or(0, |h| h.len())).encode(env))
 }
 
 fn handle_hexists<'a>(
     env: rustler::Env<'a>,
-    inner: &StorageInner,
-    db: u64,
+    database: ReadDb<'_>,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
     if args.len() != 2 {
@@ -944,10 +1018,12 @@ fn handle_hexists<'a>(
         return Err("HEXISTS key and field must be binaries");
     };
 
-    match inner.hexists(db, key.as_slice(), field.as_slice()) {
-        Ok(exists) => Ok((atoms::ok(), exists).encode(env)),
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let hash = database.hash(key.as_slice()).map_err(|_| WRONG_TYPE)?;
+    Ok((
+        atoms::ok(),
+        hash.is_some_and(|h| h.contains_key(field.as_slice())),
+    )
+        .encode(env))
 }
 
 fn handle_hfirst<'a>(

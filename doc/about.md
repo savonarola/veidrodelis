@@ -48,6 +48,16 @@ Results on one Linux host with Valkey 9.2.1 in Docker:
 
 The TCP numbers do not include a network hop between hosts.
 
+Run `mix do compile --force + run benchmark/point_reads.exs` in the development
+environment to compare local reads by ID and handle with ETS. Set `READERS=1,4,8`,
+`KEYS=100000`, `FIELDS=32`, `BYTES=16`, `BATCH=8` and `COMMAND=get` to change the
+workload. Use `COMMAND=hget` or `COMMAND=mixed` for other command lists.
+Set `HIT_PERCENT=50` to include misses. Set `SAMPLES=10000` to measure
+single-reader p50 and p99 separately. These samples include clock overhead.
+The benchmark reports elapsed nanoseconds divided by the total number of calls
+across all readers. A list counts as one call. The ETS loop does not provide
+an atomic snapshot across keys.
+
 ### Consistency and deployment limits
 
 Replication preserves the write order on a node. Different nodes can observe different offsets at the same moment. A full snapshot from a lagging upstream replica can move the visible state backwards. Allow memory for both the old and new datasets during a full resync.
@@ -108,6 +118,23 @@ Redix.pipeline!(rdx, [
 If a replicated write fails or the transaction buffer exceeds its limit, the default policy requests a new snapshot. Reads return `{:error, :diverged}` until the snapshot is ready. Set `on_write_error: :log` to continue serving data after write failures.
 
 ### 4. Transactional read (lists)
+
+For frequent reads, acquire a local handle once. Pass it to read functions
+instead of the instance ID to skip the ETS registry lookup.
+
+```elixir
+{:ok, handle} = Veidrodelis.handle(:myid)
+{:ok, status} = Veidrodelis.get(handle, 0, "status")
+{:ok, name} = Veidrodelis.hget(handle, 0, "user", "name")
+{:ok, results} = Veidrodelis.read_tx(handle, 0, [{:get, "status"}, {:hlen, "user"}])
+```
+
+Processes on the same node can share a handle. It follows snapshot swaps and
+new projections registered under the same ID. Reads return `{:error, :not_connected}`
+while the ID has no owner and `{:error, :not_ready}` before the first snapshot.
+During a normal full resync, reads continue to use the previous snapshot.
+After divergence, reads return `{:error, :diverged}` until recovery.
+Acquire a new handle if the registry itself restarts.
 
 Use `Veidrodelis.read_tx/3` with a list of operations to observe multiple keys atomically.
 

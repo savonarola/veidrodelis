@@ -18,7 +18,7 @@ impl StorageInner {
         // Get or create the list
         let list = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::List(Vector::new()));
+            .or_insert_with(|| StorageValue::List(Box::default()));
 
         // Extract the list from the StorageValue
         let list = match list {
@@ -48,7 +48,7 @@ impl StorageInner {
         // Get or create the list
         let list = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::List(Vector::new()));
+            .or_insert_with(|| StorageValue::List(Box::default()));
 
         // Extract the list from the StorageValue
         let list = match list {
@@ -80,7 +80,7 @@ impl StorageInner {
         };
 
         if !list.is_empty() {
-            *list = list.skip(1); // Remove first element
+            **list = list.skip(1); // Remove first element
         }
 
         // Remove key if list is empty
@@ -195,7 +195,7 @@ impl StorageInner {
         }
         if count == 0 {
             // Remove all occurrences
-            *list = list
+            **list = list
                 .iter()
                 .filter(|v| *v != &value_bytes)
                 .cloned()
@@ -212,7 +212,7 @@ impl StorageInner {
                     new_list.push_back(item.clone());
                 }
             }
-            *list = new_list;
+            **list = new_list;
         } else {
             // Remove from tail to head (count < 0)
             let max_remove = count.unsigned_abs();
@@ -225,7 +225,7 @@ impl StorageInner {
                     new_list.push_front(item.clone());
                 }
             }
-            *list = new_list;
+            **list = new_list;
         }
 
         // Remove key if list is empty
@@ -264,7 +264,7 @@ impl StorageInner {
 
         // Trim from front using skip, then trim from back to desired length
         let desired_len = stop_pos - start_pos + 1;
-        *list = list.skip(start_pos).take(desired_len);
+        **list = list.skip(start_pos).take(desired_len);
 
         // Remove key if list is empty
         if list.is_empty() {
@@ -390,7 +390,7 @@ impl StorageInner {
         let pos = if index < 0 { len + index } else { index };
 
         if pos >= 0 && pos < len {
-            *list = list.update(pos as usize, Bytes::new(value));
+            **list = list.update(pos as usize, Bytes::new(value));
         }
 
         Ok(())
@@ -471,7 +471,7 @@ impl StorageInner {
 
         let dest_list = db_map
             .entry(Bytes::new(dest_key))
-            .or_insert_with(|| StorageValue::List(Vector::new()));
+            .or_insert_with(|| StorageValue::List(Box::default()));
 
         let dest_list = match dest_list {
             StorageValue::List(l) => l,
@@ -500,7 +500,7 @@ impl StorageInner {
 
         // Remove up to 'count' elements from the front
         let to_remove = count.min(list.len());
-        *list = list.skip(to_remove);
+        **list = list.skip(to_remove);
 
         // Remove key if list is empty
         if list.is_empty() {
@@ -570,7 +570,7 @@ impl StorageInner {
             if !list.is_empty() {
                 if from_left {
                     let popped = list.head().cloned().unwrap();
-                    *list = list.skip(1);
+                    **list = list.skip(1);
                     if to_left {
                         list.push_front(popped);
                     } else {
@@ -611,7 +611,7 @@ impl StorageInner {
 
             let popped = if from_left {
                 let popped = list.head().cloned().unwrap();
-                *list = list.skip(1);
+                **list = list.skip(1);
                 popped
             } else {
                 list.pop_back().unwrap()
@@ -638,7 +638,7 @@ impl StorageInner {
 
         let dest_list = db_map
             .entry(Bytes::new(dest_key))
-            .or_insert_with(|| StorageValue::List(Vector::new()));
+            .or_insert_with(|| StorageValue::List(Box::default()));
 
         let dest_list = match dest_list {
             StorageValue::List(l) => l,

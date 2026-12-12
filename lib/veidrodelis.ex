@@ -64,6 +64,7 @@ defmodule Veidrodelis do
   alias Vdr.RedisStream.Replica
 
   @type instance_id :: term()
+  @opaque read_handle :: {Vdr.ReadHandle, Vdr.TS.reader()}
   @type key :: binary()
   @type hash_key :: binary()
   @typedoc """
@@ -78,6 +79,23 @@ defmodule Veidrodelis do
   @opaque lua_compiled_script :: reference()
 
   # Public API
+
+  @doc """
+  Returns a local read handle for a registered instance.
+
+  Pass the handle instead of the instance ID to read functions to skip the
+  registry lookup. It follows snapshot replacements and projection restarts
+  under the same ID. Reads return `{:error, :not_connected}` between owners.
+  Acquire a new handle if the registry itself restarts.
+
+  ## Examples
+
+      {:ok, handle} = Veidrodelis.handle(:my_instance)
+      Veidrodelis.get(handle, 0, "key")
+      Veidrodelis.read_tx(handle, 0, [{:get, "key"}, {:hget, "user", "name"}])
+  """
+  @spec handle(instance_id()) :: {:ok, read_handle()} | {:error, :not_connected}
+  def handle(id), do: Vdr.Registry.read_handle(id)
 
   @doc """
   Starts a Veidrodelis instance that connects to Redis and processes replication stream.
@@ -418,282 +436,218 @@ defmodule Veidrodelis do
 
   # Data access methods
 
+  import Vdr.TS, only: [defread: 1]
+
   @doc """
   Gets the value of a string key.
   """
   @spec get(instance_id(), db(), key()) :: {:ok, binary() | nil} | {:error, term()}
-  def get(id, db, key) do
-    with_single_command_read_tx(id, db, {:get, key})
-  end
+  defread(get(id, db, key))
 
   @doc """
   Returns up to `count` lexicographically first keys in the database.
   """
   @spec first(instance_id(), db(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  def first(id, db, count) do
-    with_single_command_read_tx(id, db, {:first, count})
-  end
+  defread(first(id, db, count))
 
   @doc """
   Returns up to `count` lexicographically last keys in the database in reverse order.
   """
   @spec last(instance_id(), db(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  def last(id, db, count) do
-    with_single_command_read_tx(id, db, {:last, count})
-  end
+  defread(last(id, db, count))
 
   @doc """
   Returns up to `count` keys after `key` in the database.
   """
   @spec next(instance_id(), db(), key(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  def next(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:next, key, count})
-  end
+  defread(next(id, db, key, count))
 
   @doc """
   Returns up to `count` keys before `key` in the database in reverse order.
   """
   @spec prev(instance_id(), db(), key(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  def prev(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:prev, key, count})
-  end
+  defread(prev(id, db, key, count))
 
   @doc """
   Returns the length of the list stored at key.
   """
   @spec llen(instance_id(), db(), key()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def llen(id, db, key) do
-    with_single_command_read_tx(id, db, {:llen, key})
-  end
+  defread(llen(id, db, key))
 
   @doc """
   Returns the specified elements of the list stored at key.
   """
   @spec lrange(instance_id(), db(), key(), integer(), integer()) ::
           {:ok, [binary()]} | {:error, term()}
-  def lrange(id, db, key, start_idx, stop_idx) do
-    with_single_command_read_tx(id, db, {:lrange, key, start_idx, stop_idx})
-  end
+  defread(lrange(id, db, key, start_idx, stop_idx))
 
   @doc """
   Returns all members of the set stored at key.
   """
   @spec smembers(instance_id(), db(), key()) :: {:ok, [binary()]} | {:error, term()}
-  def smembers(id, db, key) do
-    with_single_command_read_tx(id, db, {:smembers, key})
-  end
+  defread(smembers(id, db, key))
 
   @doc """
   Returns the cardinality (number of elements) of the set stored at key.
   """
   @spec scard(instance_id(), db(), key()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def scard(id, db, key) do
-    with_single_command_read_tx(id, db, {:scard, key})
-  end
+  defread(scard(id, db, key))
 
   @doc """
   Returns whether member is a member of the set stored at key.
   """
   @spec sismember(instance_id(), db(), key(), binary()) :: {:ok, boolean()} | {:error, term()}
-  def sismember(id, db, key, member) do
-    with_single_command_read_tx(id, db, {:sismember, key, member})
-  end
+  defread(sismember(id, db, key, member))
 
   @doc """
   Returns membership status for each member in the provided list.
   """
   @spec smismember(instance_id(), db(), key(), [binary()]) ::
           {:ok, [boolean()]} | {:error, term()}
-  def smismember(id, db, key, members) do
-    with_single_command_read_tx(id, db, {:smismember, key, members})
-  end
+  defread(smismember(id, db, key, members))
 
   @doc """
   Returns up to `count` random members from the set stored at key.
   """
   @spec srandmember(instance_id(), db(), key(), integer()) :: {:ok, [binary()]} | {:error, term()}
-  def srandmember(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:srandmember, key, count})
-  end
+  defread(srandmember(id, db, key, count))
 
   @doc """
   Returns the union of the provided sets.
   """
   @spec sunion(instance_id(), db(), [key()]) :: {:ok, [binary()]} | {:error, term()}
-  def sunion(id, db, keys) do
-    with_single_command_read_tx(id, db, {:sunion, keys})
-  end
+  defread(sunion(id, db, keys))
 
   @doc """
   Returns the intersection of the provided sets.
   """
   @spec sinter(instance_id(), db(), [key()]) :: {:ok, [binary()]} | {:error, term()}
-  def sinter(id, db, keys) do
-    with_single_command_read_tx(id, db, {:sinter, keys})
-  end
+  defread(sinter(id, db, keys))
 
   @doc """
   Returns the difference of the provided sets (first key minus remaining keys).
   """
   @spec sdiff(instance_id(), db(), [key()]) :: {:ok, [binary()]} | {:error, term()}
-  def sdiff(id, db, keys) do
-    with_single_command_read_tx(id, db, {:sdiff, keys})
-  end
+  defread(sdiff(id, db, keys))
 
   @doc """
   Returns the cardinality of the intersection of the provided sets.
   """
   @spec sintercard(instance_id(), db(), [key()]) :: {:ok, non_neg_integer()} | {:error, term()}
-  def sintercard(id, db, keys) do
-    with_single_command_read_tx(id, db, {:sintercard, keys})
-  end
+  defread(sintercard(id, db, keys))
 
   @doc """
   Gets up to `count` members from the beginning of a set.
   """
   @spec sfirst(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [binary()]} | {:error, term()}
-  def sfirst(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:sfirst, key, count})
-  end
+  defread(sfirst(id, db, key, count))
 
   @doc """
   Gets up to `count` members from the end of a set in reverse order.
   """
   @spec slast(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [binary()]} | {:error, term()}
-  def slast(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:slast, key, count})
-  end
+  defread(slast(id, db, key, count))
 
   @doc """
   Gets up to `count` members after the given member in a set.
   """
   @spec snext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [binary()]} | {:error, term()}
-  def snext(id, db, key, member, count) do
-    with_single_command_read_tx(id, db, {:snext, key, member, count})
-  end
+  defread(snext(id, db, key, member, count))
 
   @doc """
   Gets up to `count` members before the given member in a set.
   """
   @spec sprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [binary()]} | {:error, term()}
-  def sprev(id, db, key, member, count) do
-    with_single_command_read_tx(id, db, {:sprev, key, member, count})
-  end
+  defread(sprev(id, db, key, member, count))
 
   @doc """
   Returns the value associated with field in the hash stored at key.
   """
   @spec hget(instance_id(), db(), key(), hash_key()) :: {:ok, binary() | nil} | {:error, term()}
-  def hget(id, db, key, field) do
-    with_single_command_read_tx(id, db, {:hget, key, field})
-  end
+  defread(hget(id, db, key, field))
 
   @doc """
   Returns the values associated with the specified fields in the hash stored at key.
   """
   @spec hmget(instance_id(), db(), key(), [hash_key()]) ::
           {:ok, [binary() | nil]} | {:error, term()}
-  def hmget(id, db, key, fields) do
-    with_single_command_read_tx(id, db, {:hmget, key, fields})
-  end
+  defread(hmget(id, db, key, fields))
 
   @doc """
   Returns all fields and values of the hash stored at key.
   """
   @spec hgetall(instance_id(), db(), key()) :: {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  def hgetall(id, db, key) do
-    with_single_command_read_tx(id, db, {:hgetall, key})
-  end
+  defread(hgetall(id, db, key))
 
   @doc """
   Returns all field names in the hash stored at key.
   """
   @spec hkeys(instance_id(), db(), key()) :: {:ok, [hash_key()]} | {:error, term()}
-  def hkeys(id, db, key) do
-    with_single_command_read_tx(id, db, {:hkeys, key})
-  end
+  defread(hkeys(id, db, key))
 
   @doc """
   Returns all values in the hash stored at key.
   """
   @spec hvals(instance_id(), db(), key()) :: {:ok, [binary()]} | {:error, term()}
-  def hvals(id, db, key) do
-    with_single_command_read_tx(id, db, {:hvals, key})
-  end
+  defread(hvals(id, db, key))
 
   @doc """
   Returns the number of fields in the hash stored at key.
   """
   @spec hlen(instance_id(), db(), key()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def hlen(id, db, key) do
-    with_single_command_read_tx(id, db, {:hlen, key})
-  end
+  defread(hlen(id, db, key))
 
   @doc """
   Returns `true` if `field` exists in the hash stored at key.
   """
   @spec hexists(instance_id(), db(), key(), hash_key()) :: {:ok, boolean()} | {:error, term()}
-  def hexists(id, db, key, field) do
-    with_single_command_read_tx(id, db, {:hexists, key, field})
-  end
+  defread(hexists(id, db, key, field))
 
   @doc """
   Returns the length of the value stored at `field` (string length).
   """
   @spec hstrlen(instance_id(), db(), key(), hash_key()) ::
           {:ok, non_neg_integer()} | {:error, term()}
-  def hstrlen(id, db, key, field) do
-    with_single_command_read_tx(id, db, {:hstrlen, key, field})
-  end
+  defread(hstrlen(id, db, key, field))
 
   @doc """
   Returns up to `count` random fields (and optional values) from the hash stored at key.
   """
   @spec hrandfield(instance_id(), db(), key(), integer(), boolean()) ::
           {:ok, [{hash_key(), binary()} | binary()]} | {:error, term()}
-  def hrandfield(id, db, key, count, with_values \\ true) do
-    with_single_command_read_tx(id, db, {:hrandfield, key, count, with_values})
-  end
+  defread(hrandfield(id, db, key, count, with_values \\ true))
 
   @doc """
   Returns up to `count` lexicographically first field/value pairs in the hash stored at key.
   """
   @spec hfirst(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  def hfirst(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:hfirst, key, count})
-  end
+  defread(hfirst(id, db, key, count))
 
   @doc """
   Returns up to `count` lexicographically last field/value pairs in reverse order.
   """
   @spec hlast(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  def hlast(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:hlast, key, count})
-  end
+  defread(hlast(id, db, key, count))
 
   @doc """
   Returns up to `count` field/value pairs after `field` in the hash stored at key.
   """
   @spec hnext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  def hnext(id, db, key, field, count) do
-    with_single_command_read_tx(id, db, {:hnext, key, field, count})
-  end
+  defread(hnext(id, db, key, field, count))
 
   @doc """
   Returns up to `count` field/value pairs before `field` in the hash stored at key.
   """
   @spec hprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  def hprev(id, db, key, field, count) do
-    with_single_command_read_tx(id, db, {:hprev, key, field, count})
-  end
+  defread(hprev(id, db, key, field, count))
 
   @doc """
   Returns the specified range of elements in the sorted set stored at key.
@@ -703,25 +657,19 @@ defmodule Veidrodelis do
   """
   @spec zrange(instance_id(), db(), key(), integer(), integer(), boolean()) ::
           {:ok, [{binary(), score()}] | [binary()]} | {:error, term()}
-  def zrange(id, db, key, start_idx, stop_idx, with_scores \\ true) do
-    with_single_command_read_tx(id, db, {:zrange, key, start_idx, stop_idx, with_scores})
-  end
+  defread(zrange(id, db, key, start_idx, stop_idx, with_scores \\ true))
 
   @doc """
   Returns the cardinality (number of elements) of the sorted set stored at key.
   """
   @spec zcard(instance_id(), db(), key()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def zcard(id, db, key) do
-    with_single_command_read_tx(id, db, {:zcard, key})
-  end
+  defread(zcard(id, db, key))
 
   @doc """
   Returns the score of member in the sorted set stored at key.
   """
   @spec zscore(instance_id(), db(), key(), any()) :: {:ok, score() | nil} | {:error, term()}
-  def zscore(id, db, key, member) do
-    with_single_command_read_tx(id, db, {:zscore, key, member})
-  end
+  defread(zscore(id, db, key, member))
 
   @doc """
   Returns all members in the sorted set stored at key with scores between min and max (inclusive).
@@ -743,9 +691,7 @@ defmodule Veidrodelis do
   """
   @spec zrangebyscore(instance_id(), db(), key(), score(), score(), boolean()) ::
           {:ok, [{binary(), score()}] | [binary()]} | {:error, term()}
-  def zrangebyscore(id, db, key, min, max, with_scores \\ true) do
-    with_single_command_read_tx(id, db, {:zrangebyscore, key, min, max, with_scores})
-  end
+  defread(zrangebyscore(id, db, key, min, max, with_scores \\ true))
 
   @doc """
   Returns the rank (0-based index) where the member would be in the sorted set,
@@ -753,9 +699,7 @@ defmodule Veidrodelis do
   """
   @spec zrank(instance_id(), db(), key(), binary()) ::
           {:ok, non_neg_integer() | nil} | {:error, term()}
-  def zrank(id, db, key, member) do
-    with_single_command_read_tx(id, db, {:zrank, key, member})
-  end
+  defread(zrank(id, db, key, member))
 
   @doc """
   Returns the rank (0-based index) where the member would be in the sorted set,
@@ -763,45 +707,35 @@ defmodule Veidrodelis do
   """
   @spec zrevrank(instance_id(), db(), key(), binary()) ::
           {:ok, non_neg_integer() | nil} | {:error, term()}
-  def zrevrank(id, db, key, member) do
-    with_single_command_read_tx(id, db, {:zrevrank, key, member})
-  end
+  defread(zrevrank(id, db, key, member))
 
   @doc """
   Returns up to `count` member/score pairs from the start of the sorted set.
   """
   @spec zfirst(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [{score(), binary()}]} | {:error, term()}
-  def zfirst(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:zfirst, key, count})
-  end
+  defread(zfirst(id, db, key, count))
 
   @doc """
   Returns up to `count` member/score pairs from the end of the sorted set in reverse order.
   """
   @spec zlast(instance_id(), db(), key(), non_neg_integer()) ::
           {:ok, [{score(), binary()}]} | {:error, term()}
-  def zlast(id, db, key, count) do
-    with_single_command_read_tx(id, db, {:zlast, key, count})
-  end
+  defread(zlast(id, db, key, count))
 
   @doc """
   Returns up to `count` member/score pairs after `member` in the sorted set.
   """
   @spec znext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [{score(), binary()}]} | {:error, term()}
-  def znext(id, db, key, member, count) do
-    with_single_command_read_tx(id, db, {:znext, key, member, count})
-  end
+  defread(znext(id, db, key, member, count))
 
   @doc """
   Returns up to `count` member/score pairs before `member` in the sorted set.
   """
   @spec zprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
           {:ok, [{score(), binary()}]} | {:error, term()}
-  def zprev(id, db, key, member, count) do
-    with_single_command_read_tx(id, db, {:zprev, key, member, count})
-  end
+  defread(zprev(id, db, key, member, count))
 
   @doc """
   Executes multiple read-only commands or a Lua script atomically.
@@ -927,8 +861,15 @@ defmodule Veidrodelis do
   """
   @spec read_tx(instance_id(), db(), [command()] | lua_script() | lua_compiled_script()) ::
           {:ok, term() | [{:ok, term()} | {:error, term()}]} | {:error, term()}
+  def read_tx({Vdr.ReadHandle, reader}, db, commands) do
+    Vdr.TS.read_tx(reader, db, commands)
+  end
+
   def read_tx(id, db, commands) when is_list(commands) do
-    with_handle(id, :read_tx, [db, commands])
+    case read_source(id) do
+      source when is_reference(source) -> Vdr.TS.read_tx(source, db, commands)
+      reason -> {:error, reason}
+    end
   end
 
   def read_tx(id, db, script) when is_binary(script) or is_reference(script) do
@@ -952,6 +893,10 @@ defmodule Veidrodelis do
       {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, compiled)
   """
   @spec lua_load(instance_id(), lua_script()) :: {:ok, lua_compiled_script()} | {:error, term()}
+  def lua_load({Vdr.ReadHandle, reader}, script) when is_binary(script) do
+    Vdr.TS.lua_load(reader, script)
+  end
+
   def lua_load(id, script) when is_binary(script) do
     with_handle(id, :lua_load, [script])
   end
@@ -970,25 +915,8 @@ defmodule Veidrodelis do
     end
   end
 
-  # Helper for single read command - checks ready flag and calls Vdr.TS.read_tx directly
-  defp with_single_command_read_tx(id, db, command) do
-    case Vdr.Registry.lookup(id) do
-      {:ok, %Vdr.Handle{handle_state: %{diverged: true}}} ->
-        {:error, :diverged}
-
-      {:ok, %Vdr.Handle{handle_state: %{ready: ready, ts_storage: ts_storage}}} ->
-        if ready do
-          case Vdr.TS.read_tx(ts_storage, db, [command]) do
-            {:ok, [{:ok, _} = result]} -> result
-            {:ok, [{:error, _} = error]} -> error
-            {:error, _} = error -> error
-          end
-        else
-          {:error, :not_ready}
-        end
-
-      :not_found ->
-        {:error, :not_connected}
-    end
-  end
+  @spec read_source(instance_id() | read_handle()) ::
+          Vdr.TS.source() | :not_connected | :diverged | :not_ready
+  defp read_source({Vdr.ReadHandle, reader}), do: reader
+  defp read_source(id), do: Vdr.Registry.read_source(id)
 end

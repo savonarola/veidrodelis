@@ -18,6 +18,8 @@ rustler::atoms! {
     bitop,
     bitfield,
     diverged,
+    not_connected,
+    busy,
     incrby,
     decr,
     decrby,

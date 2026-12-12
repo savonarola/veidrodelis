@@ -6,7 +6,12 @@ defmodule Vdr.TS do
     crate: :vdr_ts_nif,
     mode: if(Mix.env() == :test, do: :debug, else: :release)
 
-  @spec create(keyword()) :: reference()
+  @opaque storage :: reference()
+  @opaque reader :: reference()
+  @opaque publisher :: reference()
+  @type source :: storage() | reader()
+
+  @spec create(keyword()) :: storage()
   def create(opts \\ []) do
     {instructions, memory} = lua_limits(opts)
     create_storage(instructions, memory)
@@ -29,18 +34,85 @@ defmodule Vdr.TS do
 
   defp create_storage(_instructions, _memory), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec destroy(reference()) :: :ok
+  @spec new_publisher() :: publisher()
+  def new_publisher, do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec publish(publisher(), pid(), storage() | atom()) :: :ok
+  def publish(_publisher, _owner, _state), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec read_handle(publisher()) :: reader()
+  def read_handle(_publisher), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec disconnect(publisher()) :: boolean()
+  def disconnect(_publisher), do: :erlang.nif_error(:nif_not_loaded)
+
+  defmacro defread({name, _, [id, db | args]} = head) do
+    values =
+      Enum.map(args, fn
+        {:\\, _, [arg, _default]} -> arg
+        arg -> arg
+      end)
+
+    quote do
+      def unquote(head) do
+        case read_source(unquote(id)) do
+          source when is_reference(source) ->
+            Vdr.TS.unquote(name)(source, unquote(db), unquote_splicing(values))
+
+          reason ->
+            {:error, reason}
+        end
+      end
+    end
+  end
+
+  # Only build a command tuple when the read must wait on a dirty scheduler.
+  for {arity, names} <- [
+        {1, ~w(get first last llen smembers scard sunion sinter sdiff sintercard
+               hgetall hkeys hvals hlen zcard)a},
+        {2, ~w(next prev sismember smismember srandmember sfirst slast hget hmget
+               hexists hstrlen hfirst hlast zscore zrank zrevrank zfirst zlast)a},
+        {3, ~w(lrange snext sprev hrandfield hnext hprev znext zprev)a},
+        {4, ~w(zrange zrangebyscore)a}
+      ],
+      name <- names do
+    nif = :"try_#{name}"
+    args = Macro.generate_arguments(arity, __MODULE__)
+    arg_types = List.duplicate(quote(do: term()), arity)
+    ignored = List.duplicate(quote(do: _), arity)
+
+    defp unquote(nif)(_source, _db, unquote_splicing(ignored)),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+    @spec unquote(name)(source(), non_neg_integer(), unquote_splicing(arg_types)) ::
+            {:ok, term()} | {:error, term()}
+    def unquote(name)(source, db, unquote_splicing(args)) do
+      case unquote(nif)(source, db, unquote_splicing(args)) do
+        :busy -> wait_for_read(source, db, {unquote(name), unquote_splicing(args)})
+        result -> result
+      end
+    end
+  end
+
+  defp wait_for_read(source, db, command) do
+    case read_tx_wait(source, db, [command]) do
+      {:ok, [result]} -> result
+      {:error, _} = error -> error
+    end
+  end
+
+  @spec destroy(storage()) :: :ok
   def destroy(_storage), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec tx(reference(), [tuple()]) :: [term()]
+  @spec tx(storage(), [tuple()]) :: [term()]
   def tx(storage, commands), do: tx(storage, commands, false)
 
-  @spec tx(reference(), [tuple()], boolean()) :: [term()]
+  @spec tx(storage(), [tuple()], boolean()) :: [term()]
   def tx(_storage, _commands, _fail_closed), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec lua_load(reference(), binary()) ::
+  @spec lua_load(source(), binary()) ::
           {:ok, Veidrodelis.lua_compiled_script()} | {:error, term()}
-  def lua_load(_storage, _script), do: :erlang.nif_error(:nif_not_loaded)
+  def lua_load(_source, _script), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec watch_prefix_tree_create() :: reference()
   def watch_prefix_tree_create(), do: :erlang.nif_error(:nif_not_loaded)
@@ -54,24 +126,30 @@ defmodule Vdr.TS do
   @spec watch_prefix_tree_lookup(reference(), non_neg_integer(), binary()) :: [integer()]
   def watch_prefix_tree_lookup(_tree, _db, _key), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec read_tx(reference(), non_neg_integer(), [tuple()]) :: {:ok, [term()]} | {:error, term()}
-  def read_tx(storage, db, commands) when is_list(commands) do
-    read_tx_commands(storage, db, commands)
+  @spec read_tx(source(), non_neg_integer(), [tuple()]) :: {:ok, [term()]} | {:error, term()}
+  def read_tx(source, db, commands) when is_list(commands) do
+    case read_tx_commands(source, db, commands) do
+      :busy -> read_tx_wait(source, db, commands)
+      result -> result
+    end
   end
 
-  @spec read_tx(reference(), non_neg_integer(), binary() | Veidrodelis.lua_compiled_script()) ::
+  @spec read_tx(source(), non_neg_integer(), binary() | Veidrodelis.lua_compiled_script()) ::
           {:ok, term()} | {:error, term()}
-  def read_tx(storage, db, script) when is_binary(script) or is_reference(script) do
-    read_tx_lua(storage, db, script)
+  def read_tx(source, db, script) when is_binary(script) or is_reference(script) do
+    read_tx_lua(source, db, script)
   end
 
-  @spec read_tx_lua(reference(), non_neg_integer(), binary() | Veidrodelis.lua_compiled_script()) ::
+  @spec read_tx_lua(source(), non_neg_integer(), binary() | Veidrodelis.lua_compiled_script()) ::
           {:ok, term()} | {:error, term()}
-  defp read_tx_lua(_storage, _db, _script_or_bytecode),
+  defp read_tx_lua(_source, _db, _script_or_bytecode),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec read_tx_commands(reference(), non_neg_integer(), [tuple()]) ::
-          {:ok, [term()]} | {:error, term()}
-  defp read_tx_commands(_storage, _db, _commands),
+  @spec read_tx_commands(source(), non_neg_integer(), [tuple()]) ::
+          {:ok, [term()]} | {:error, term()} | :busy
+  defp read_tx_commands(_source, _db, _commands),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec read_tx_wait(source(), non_neg_integer(), [tuple()]) :: {:ok, [term()]} | {:error, term()}
+  defp read_tx_wait(_source, _db, _commands), do: :erlang.nif_error(:nif_not_loaded)
 end

@@ -1,7 +1,6 @@
 use super::bytes::Bytes;
 use super::types::StorageValue;
 use crate::storage::StorageInner;
-use std::collections::BTreeMap;
 
 impl StorageInner {
     /// Set field in hash to value. Creates hash if it doesn't exist.
@@ -14,25 +13,18 @@ impl StorageInner {
     ) -> Result<(), &'static str> {
         let db_map = self.map.entry(db).or_default();
 
-        // Check if key exists and validate type
-        if let Some(val) = db_map.get(key) {
-            if !matches!(val, StorageValue::Hash(_)) {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
+        match db_map.get_mut(key) {
+            Some(StorageValue::Hash(hash)) => {
+                if let Some(existing) = hash.get_mut(field) {
+                    *existing = Bytes::new(value);
+                } else {
+                    hash.insert(Bytes::new(field), Bytes::new(value));
+                }
+                Ok(())
             }
+            None => self.hmset(db, key, &[(field, value)]),
+            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         }
-
-        // Get or create the hash
-        let hash = db_map
-            .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
-
-        let hash = match hash {
-            StorageValue::Hash(h) => h,
-            _ => unreachable!(),
-        };
-
-        hash.insert(Bytes::new(field), Bytes::new(value));
-        Ok(())
     }
 
     /// Set multiple fields in hash.
@@ -44,21 +36,11 @@ impl StorageInner {
     ) -> Result<(), &'static str> {
         let db_map = self.map.entry(db).or_default();
 
-        // Check if key exists and validate type
-        if let Some(val) = db_map.get(key) {
-            if !matches!(val, StorageValue::Hash(_)) {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-            }
-        }
-
-        // Get or create the hash
-        let hash = db_map
+        let StorageValue::Hash(hash) = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
-
-        let hash = match hash {
-            StorageValue::Hash(h) => h,
-            _ => unreachable!(),
+            .or_insert_with(|| StorageValue::Hash(Box::default()))
+        else {
+            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
         for (field, value) in fields {
@@ -70,19 +52,7 @@ impl StorageInner {
 
     /// Get field value from hash. Returns None if key or field doesn't exist.
     pub fn hget(&self, db: u64, key: &[u8], field: &[u8]) -> Result<Option<&Bytes>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(None);
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(None);
-        };
-
-        let StorageValue::Hash(hash) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(hash.get(field))
+        Ok(self.read_db(db).hash(key)?.and_then(|hash| hash.get(field)))
     }
 
     /// Get multiple field values from hash.
@@ -91,24 +61,12 @@ impl StorageInner {
         db: u64,
         key: &[u8],
         fields: &[&[u8]],
-    ) -> Result<Vec<Option<Bytes>>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(vec![None; fields.len()]);
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(vec![None; fields.len()]);
-        };
-
-        let StorageValue::Hash(hash) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let values = fields
+    ) -> Result<Vec<Option<&Bytes>>, &'static str> {
+        let hash = self.read_db(db).hash(key)?;
+        Ok(fields
             .iter()
-            .map(|field| hash.get(*field).cloned())
-            .collect();
-        Ok(values)
+            .map(|field| hash.and_then(|h| h.get(field)))
+            .collect())
     }
 
     /// Get all field-value pairs from hash.
@@ -143,7 +101,7 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        Ok(hash.keys().cloned().collect())
+        Ok(hash.keys().iter().cloned().collect())
     }
 
     /// Get all values from hash.
@@ -160,7 +118,7 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        Ok(hash.values().cloned().collect())
+        Ok(hash.iter().map(|(_, v)| v.clone()).collect())
     }
 
     /// Get number of fields in hash.
@@ -213,7 +171,7 @@ impl StorageInner {
         };
 
         for field in fields {
-            hash.remove(*field);
+            hash.remove(field);
         }
 
         // Remove key if hash is empty
@@ -314,7 +272,7 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        let range = hash.range::<[u8], _>((Bound::Excluded(field), Bound::Unbounded));
+        let range = hash.range((Bound::Excluded(field), Bound::Unbounded));
         Ok(range
             .take(count)
             .map(|(f, v)| (f.clone(), v.clone()))
@@ -348,7 +306,7 @@ impl StorageInner {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
 
-        let range = hash.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(field)));
+        let range = hash.range((Bound::Unbounded, Bound::Excluded(field)));
         Ok(range
             .rev()
             .take(count)
@@ -376,7 +334,7 @@ impl StorageInner {
         // Get or create the hash
         let hash = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
+            .or_insert_with(|| StorageValue::Hash(Box::default()));
 
         let hash = match hash {
             StorageValue::Hash(h) => h,
@@ -411,7 +369,7 @@ impl StorageInner {
         // Get or create the hash
         let hash = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
+            .or_insert_with(|| StorageValue::Hash(Box::default()));
 
         let hash = match hash {
             StorageValue::Hash(h) => h,
@@ -462,7 +420,7 @@ impl StorageInner {
         // Get or create the hash
         let hash = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
+            .or_insert_with(|| StorageValue::Hash(Box::default()));
 
         let hash = match hash {
             StorageValue::Hash(h) => h,
@@ -517,7 +475,7 @@ impl StorageInner {
         // Get or create the hash
         let hash = db_map
             .entry(Bytes::new(key))
-            .or_insert_with(|| StorageValue::Hash(BTreeMap::new()));
+            .or_insert_with(|| StorageValue::Hash(Box::default()));
 
         let hash = match hash {
             StorageValue::Hash(h) => h,
@@ -534,7 +492,7 @@ impl StorageInner {
             }
             Some(crate::storage::types::HSetEXMode::NX) => {
                 // FNX: only set if NONE of the fields exist
-                let all_fields_missing = fields.iter().all(|(field, _)| !hash.contains_key(*field));
+                let all_fields_missing = fields.iter().all(|(field, _)| !hash.contains_key(field));
                 if all_fields_missing {
                     for (field, value) in fields {
                         hash.insert(Bytes::new(field), Bytes::new(value));
@@ -543,7 +501,7 @@ impl StorageInner {
             }
             Some(crate::storage::types::HSetEXMode::XX) => {
                 // FXX: only set if ALL fields exist
-                let all_exist = fields.iter().all(|(field, _)| hash.contains_key(*field));
+                let all_exist = fields.iter().all(|(field, _)| hash.contains_key(field));
                 if all_exist {
                     for (field, value) in fields {
                         hash.insert(Bytes::new(field), Bytes::new(value));

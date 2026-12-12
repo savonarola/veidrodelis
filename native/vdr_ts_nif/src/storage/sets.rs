@@ -1,7 +1,7 @@
 use super::bytes::Bytes;
+use super::database::Entry;
 use super::types::StorageValue;
 use crate::storage::StorageInner;
-use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::BTreeSet as StdBTreeSet;
 
 impl StorageInner {
@@ -119,7 +119,7 @@ impl StorageInner {
 
         // Add member to destination set
         match db_map.entry(Bytes::new(dest_key)) {
-            BTreeEntry::Occupied(mut e) => match e.get_mut() {
+            Entry::Occupied(mut e) => match e.get_mut() {
                 StorageValue::Set(set) => {
                     set.insert(member_arc);
                 }
@@ -130,7 +130,7 @@ impl StorageInner {
                     return Err("WRONGTYPE Operation against a key holding the wrong kind of value")
                 }
             },
-            BTreeEntry::Vacant(e) => {
+            Entry::Vacant(e) => {
                 let mut new_set = StdBTreeSet::new();
                 new_set.insert(member_arc);
                 e.insert(StorageValue::Set(new_set));
@@ -152,7 +152,7 @@ impl StorageInner {
 
         if let Some(db_map) = self.map.get(&db) {
             for source_key in source_keys {
-                if let Some(value) = db_map.get(*source_key) {
+                if let Some(value) = db_map.get(source_key) {
                     match value {
                         StorageValue::Set(set) => {
                             union_set.extend(set.iter().cloned());
@@ -211,7 +211,7 @@ impl StorageInner {
 
         // Intersect with remaining sets
         for source_key in &source_keys[1..] {
-            match db_map.get(*source_key) {
+            match db_map.get(source_key) {
                 Some(StorageValue::Set(set)) => {
                     intersection_set = intersection_set.intersection(set).cloned().collect();
                 }
@@ -270,7 +270,7 @@ impl StorageInner {
 
         // Subtract remaining sets
         for source_key in &source_keys[1..] {
-            match db_map.get(*source_key) {
+            match db_map.get(source_key) {
                 Some(StorageValue::Set(set)) => {
                     diff_set = diff_set.difference(set).cloned().collect();
                 }
@@ -526,7 +526,7 @@ impl StorageInner {
 
         if let Some(db_map) = self.map.get(&db) {
             for source_key in source_keys {
-                if let Some(value) = db_map.get(*source_key) {
+                if let Some(value) = db_map.get(source_key) {
                     match value {
                         StorageValue::Set(set) => {
                             union_set.extend(set.iter().cloned());
@@ -571,7 +571,7 @@ impl StorageInner {
 
         // Intersect with remaining sets
         for source_key in &source_keys[1..] {
-            match db_map.get(*source_key) {
+            match db_map.get(source_key) {
                 Some(StorageValue::Set(set)) => {
                     intersection_set = intersection_set.intersection(set).cloned().collect();
                 }
@@ -615,7 +615,7 @@ impl StorageInner {
 
         // Subtract remaining sets
         for source_key in &source_keys[1..] {
-            match db_map.get(*source_key) {
+            match db_map.get(source_key) {
                 Some(StorageValue::Set(set)) => {
                     diff_set = diff_set.difference(set).cloned().collect();
                 }
@@ -659,7 +659,7 @@ impl StorageInner {
 
         // Intersect with remaining sets
         for source_key in &source_keys[1..] {
-            match db_map.get(*source_key) {
+            match db_map.get(source_key) {
                 Some(StorageValue::Set(set)) => {
                     intersection_set = intersection_set.intersection(set).cloned().collect();
                 }
