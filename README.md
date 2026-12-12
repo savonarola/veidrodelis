@@ -94,7 +94,9 @@ Reads use the same API as replicas.
 | Sets | `sadd`, `srem`, `smove`, `sunionstore`, `sinterstore`, `sdiffstore` |
 | Sorted sets | `zadd`, `zrem`, `zincrby`, `zpopmin`, `zpopmax`, `zremrangebyrank`, `zremrangebyscore`, `zremrangebylex`, `zunionstore`, `zinterstore`, `zdiffstore`, `zrangestore` |
 
-Standalone stores do not expire keys or fields. `msetex` takes only key-value
+Standalone stores do not expire keys or hash fields. Use `del` or `hdel` to
+remove them explicitly. [Expiration commands](#handling-expirations) are
+unavailable in standalone stores. `msetex` takes only key-value
 pairs. `hsetex` takes a key, a condition (`:nx`, `:xx` or `nil`) and field-value
 pairs. `unlink` uses the same local deletion as `del`. Pops return immediately.
 
@@ -427,9 +429,15 @@ Possible states are: `:init`, `:ping`, `:auth`, `:replconf_listening_port`, `:re
 
 ### Handling Expirations
 
-Veidrodelis ignores all expirations of keys/hash keys, because they are only needed if a replica becomes a primary, which is obviously not the case for Veidrodelis. By Valkey/Redis design, the primary server explicitly issues del/hdel commands for expired keys to replicas, and Veidrodelis relies on them also.
+**Replicas** ignore expiration metadata such as `PEXPIREAT`, `PERSIST`,
+`HPEXPIREAT` and `HPERSIST`. Redis or Valkey decides when a key or hash field
+expires. The replica removes it when the primary sends `DEL` or `HDEL`.
+While disconnected, the local projection can retain expired data until it
+resynchronizes.
 
-On disconnect, Veidrodelis stops receiving these explicit del/hdel commands, so while being disconnected it looks like the time "froze" for the cached projection.
+**Standalone stores** have no expiration timer. The Elixir and Lua APIs omit
+expiration commands. If a `write_tx/3` command list includes one, that entry
+returns `{:error, reason}` and the remaining commands still run.
 
 ### Sentinel Support
 

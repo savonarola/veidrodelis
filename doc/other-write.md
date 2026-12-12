@@ -1,3 +1,8 @@
+This table describes replication. An **ignored** command carries metadata
+that the replica does not apply. The primary sends explicit deletions when
+data expires. [Standalone storage](../README.md#standalone-storage) rejects
+expiration commands.
+
 | Command | Since | Group | Flags | ACL Categories | Implemented | Replica Conversion |
 |---------|-------|-------|-------|----------------|-------------|-------------------|
 | COPY | 6.2.0 | generic | WRITE, DENYOOM | KEYSPACE, SLOW, WRITE | ✅ | `Copy` |

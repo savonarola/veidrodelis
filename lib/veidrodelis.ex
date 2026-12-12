@@ -92,6 +92,9 @@ defmodule Veidrodelis do
   share it. The VM releases the store when the last reference is collected.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
 
+  Keys and hash fields do not expire. Use `del/3` or `hdel/4` to remove them.
+  `msetex/3` and `hsetex/5` accept no expiration options.
+
       {:ok, store} = Veidrodelis.standalone_storage()
       {:ok, true} = Veidrodelis.set(store, 0, "name", "Alice")
       {:ok, "Alice"} = Veidrodelis.get(store, 0, "name")
@@ -108,6 +111,10 @@ defmodule Veidrodelis do
   Each tuple contains a write function name and its arguments after the database.
   Commands run in order. An error appears in the result list and later commands
   still run. A Lua error stops the script. Neither form rolls back earlier writes.
+
+  Expiration commands such as `:pexpireat`, `:persist`, `:hpexpireat` and
+  `:hpersist` return `{:error, reason}` in a command list. Lua does not expose
+  these functions.
 
   Scripts can call all reads and writes through `ts`. Use Lua arrays for lists
   and tuples. Pass option atoms as strings. `hgetdel` and `bitfield` use false
