@@ -35,6 +35,42 @@ defmodule Veidrodelis.Integration.ListCommandsTest do
       end
     end
 
+    test "minimum signed count removes all matching list entries", %{redis: redis} do
+      Redix.command!(redis, ~w(RPUSH lrem:min a b a))
+      Redix.command!(redis, ~w(LREM lrem:min -9223372036854775807 a))
+
+      assert_within 1000 do
+        assert {:ok, ["b"]} == Veidrodelis.lrange(vdr_id(), 0, "lrem:min", 0, -1)
+      end
+
+      storage = Vdr.TS.create()
+
+      assert [{:ok, _}, {:ok, _}] =
+               Vdr.TS.tx(storage, [
+                 {0, {:rpush, "list", ["a", "b", "a"]}},
+                 {0, {:lrem, "list", -9_223_372_036_854_775_808, "a"}}
+               ])
+
+      assert {:ok, [{:ok, ["b"]}]} = Vdr.TS.read_tx(storage, 0, [{:lrange, "list", 0, -1}])
+    end
+
+    test "ranges entirely before or after a list are empty", %{redis: redis} do
+      for {start, stop} <- [{3, 5}, {-5, -4}] do
+        Redix.command!(redis, ~w(RPUSH range a b c))
+
+        assert_within 1000 do
+          assert {:ok, 3} = Veidrodelis.llen(vdr_id(), 0, "range")
+        end
+
+        assert {:ok, []} = Veidrodelis.lrange(vdr_id(), 0, "range", start, stop)
+        Redix.command!(redis, ["LTRIM", "range", start, stop])
+
+        assert_within 1000 do
+          assert {:ok, 0} = Veidrodelis.llen(vdr_id(), 0, "range")
+        end
+      end
+    end
+
     test "RPUSHX replicates correctly", %{redis: redis} do
       Redix.command!(redis, ["RPUSH", "test_list", "a"])
       Redix.command!(redis, ["RPUSHX", "test_list", "b"])

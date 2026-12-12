@@ -486,8 +486,16 @@ defmodule Veidrodelis.Integration.WatchTest do
 
       Redix.command!(redis, ["SWAPDB", "0", "1"])
 
-      assert_receive {^ref_db0, %Vdr.WatchEvent.Update{command: {:swapdb, 0, 1}}}, 2000
-      assert_receive {^ref_db1, %Vdr.WatchEvent.Update{command: {:swapdb, 0, 1}}}, 2000
+      assert_receive {^ref_db0, %Vdr.WatchEvent.Update{command: {:swapdb, 0, 1}, db: 0}}, 2000
+      assert_receive {^ref_db1, %Vdr.WatchEvent.Update{command: {:swapdb, 0, 1}, db: 1}}, 2000
+    end
+
+    test "one command matching multiple keys sends one event per ref", %{redis: redis} do
+      ref = make_ref()
+      :ok = Veidrodelis.watch_prefix(vdr_id(), 0, "group:", ref)
+      Redix.command!(redis, ~w(MSET group:a a group:b b))
+      assert_receive {^ref, %Vdr.WatchEvent.Update{command: {:mset, _}}}, 1000
+      refute_receive {^ref, %Vdr.WatchEvent.Update{}}, 100
     end
   end
 
@@ -506,12 +514,10 @@ defmodule Veidrodelis.Integration.WatchTest do
       :ok = Veidrodelis.watch(vdr_id(), 0, "tx:key1", ref1)
       :ok = Veidrodelis.watch(vdr_id(), 0, "tx:key2", ref2)
 
-      # Execute transaction via __vdr_tx protocol
-      # Note: In real usage, this would be done by the application writing to Redis
-      Redix.command!(redis, ["SET", "__vdr_tx", "start"])
+      Redix.command!(redis, ["MULTI"])
       Redix.command!(redis, ["SET", "tx:key1", "value1"])
       Redix.command!(redis, ["SET", "tx:key2", "value2"])
-      Redix.command!(redis, ["DEL", "__vdr_tx"])
+      Redix.command!(redis, ["EXEC"])
 
       # Both notifications should arrive (order matters)
       assert_receive {^ref1, %Vdr.WatchEvent.Update{command: {:set, "tx:key1", _}}}, 2000
@@ -525,11 +531,11 @@ defmodule Veidrodelis.Integration.WatchTest do
       :ok = Veidrodelis.watch(vdr_id(), 0, "tx:ordered", ref)
 
       # Execute transaction with multiple updates to same key
-      Redix.command!(redis, ["SET", "__vdr_tx", "start"])
+      Redix.command!(redis, ["MULTI"])
       Redix.command!(redis, ["SET", "tx:ordered", "first"])
       Redix.command!(redis, ["SET", "tx:ordered", "second"])
       Redix.command!(redis, ["SET", "tx:ordered", "third"])
-      Redix.command!(redis, ["DEL", "__vdr_tx"])
+      Redix.command!(redis, ["EXEC"])
 
       # Receive notifications in order
       assert_receive {^ref, %Vdr.WatchEvent.Update{command: {:set, _, "first"}}}, 2000

@@ -10,8 +10,6 @@ defmodule Vdr.TSProj do
 
   @behaviour Vdr.RedisStream.Callback
 
-  @tx_key "__vdr_tx"
-
   defstruct [
     :ts_storage,
     :id,
@@ -19,6 +17,10 @@ defmodule Vdr.TSProj do
     :ready,
     :tx_buffer,
     :in_transaction,
+    :transaction_limit,
+    :transaction_size,
+    :on_write_error,
+    :lua_opts,
     :watch,
     :monitors
   ]
@@ -39,6 +41,15 @@ defmodule Vdr.TSProj do
 
   def start_link(opts) do
     id = Keyword.fetch!(opts, :id)
+    policy = Keyword.get(opts, :on_write_error, :resync)
+    limit = Keyword.get(opts, :transaction_limit, 100_000)
+    unless policy in [:log, :resync], do: raise(ArgumentError, "invalid on_write_error")
+
+    unless is_integer(limit) and limit > 0,
+      do: raise(ArgumentError, "transaction_limit must be positive")
+
+    lua_opts = Keyword.take(opts, [:lua_instruction_limit, :lua_memory_limit])
+    Vdr.TS.lua_limits(lua_opts)
 
     redis_opts =
       Keyword.take(opts, [
@@ -56,7 +67,7 @@ defmodule Vdr.TSProj do
         :ack_interval_ms
       ])
 
-    callback_opts = [id: id]
+    callback_opts = [id: id, on_write_error: policy, transaction_limit: limit, lua_opts: lua_opts]
     callback_module = __MODULE__
 
     replica_opts =
@@ -73,7 +84,15 @@ defmodule Vdr.TSProj do
   def init(opts) do
     id = Keyword.fetch!(opts, :id)
     Logger.metadata(vdr: id)
-    state = initialize_state(id)
+    policy = Keyword.get(opts, :on_write_error, :resync)
+    limit = Keyword.get(opts, :transaction_limit, 100_000)
+
+    state = %{
+      initialize_state(id, Keyword.get(opts, :lua_opts, []))
+      | on_write_error: policy,
+        transaction_limit: limit,
+        transaction_size: 0
+    }
 
     # Register instance immediately so it can accept watch requests
     # before streaming starts (ts_storage will be empty until first sync)
@@ -99,13 +118,6 @@ defmodule Vdr.TSProj do
     # Clear new_ts_storage
     new_state = %{state | ts_storage: state.new_ts_storage, new_ts_storage: nil, ready: true}
 
-    # Send Init messages to all watchers
-    new_state.watch
-    |> Vdr.TS.Watch.all_watchers()
-    |> Enum.each(fn {pid, ref} ->
-      send(pid, {ref, %Vdr.WatchEvent.Init{}})
-    end)
-
     # Update registry with new ts_storage and set ready flag
     :ok =
       Vdr.Registry.register(self(), state.id, %Vdr.Handle{
@@ -114,53 +126,59 @@ defmodule Vdr.TSProj do
         pid: self()
       })
 
+    Enum.each(Vdr.TS.Watch.all_watchers(new_state.watch), fn {pid, ref} ->
+      send(pid, {ref, %Vdr.WatchEvent.Init{}})
+    end)
+
     {:ok, new_state}
   end
 
   @impl Vdr.RedisStream.Callback
   def handle_commands(%__MODULE__{} = state, commands) when is_list(commands) do
-    new_state = Enum.reduce(commands, state, &process_single_command/2)
-    # Flush any remaining buffered commands at the end (only if not in transaction)
-    flushed_state =
-      if new_state.in_transaction, do: new_state, else: flush_tx_buffer(new_state)
-
-    {:ok, flushed_state}
+    process_commands(commands, state)
   end
 
-  # Transaction start: SET __vdr_tx
-  defp process_single_command(
-         %Vdr.RedisStream.ReplicaCommand{db: db, command: {:set, @tx_key, _value} = cmd},
-         %__MODULE__{} = state
-       ) do
-    # Flush any buffered commands before starting the transaction
-    flushed_state = flush_tx_buffer(state)
-    # Start transaction and buffer this SET command
-    %{flushed_state | in_transaction: true, tx_buffer: [{db, cmd}]}
-  end
+  defp process_commands([], %{in_transaction: true} = state), do: {:ok, state}
+  defp process_commands([], state), do: flush_tx_buffer(state)
 
-  # Transaction end: DEL __vdr_tx
-  defp process_single_command(
-         %Vdr.RedisStream.ReplicaCommand{db: db, command: {:del, keys} = cmd},
-         %__MODULE__{} = state
-       ) do
-    if @tx_key in keys do
-      # Buffer the DEL command, then flush all buffered commands
-      state_with_del = %{state | tx_buffer: [{db, cmd} | state.tx_buffer]}
-      flushed_state = flush_tx_buffer(state_with_del)
-      %{flushed_state | in_transaction: false}
-    else
-      # Normal DEL command, buffer it
-      %{state | tx_buffer: [{db, cmd} | state.tx_buffer]}
+  defp process_commands([%{command: {:multi}} | rest], state) do
+    with {:ok, state} <- flush_tx_buffer(state) do
+      process_commands(rest, %{state | in_transaction: true, transaction_size: 0})
     end
   end
 
-  # Buffer the command (prepend for O(1) performance)
-  # Commands are flushed at end of handle_commands or when transaction ends
-  defp process_single_command(
-         %Vdr.RedisStream.ReplicaCommand{db: db, command: command},
-         %__MODULE__{} = state
-       ) do
-    %{state | tx_buffer: [{db, command} | state.tx_buffer]}
+  defp process_commands([%{command: {:exec}} | rest], state) do
+    with {:ok, state} <- flush_tx_buffer(state) do
+      process_commands(rest, %{state | in_transaction: false, transaction_size: 0})
+    end
+  end
+
+  defp process_commands([%{db: db, command: cmd} | rest], state) do
+    if state.in_transaction and state.transaction_size >= state.transaction_limit do
+      request_resync(state, {:divergence, failure_metadata(db, cmd, :transaction_limit)})
+    else
+      size = if state.in_transaction, do: state.transaction_size + 1, else: 0
+
+      process_commands(rest, %{
+        state
+        | tx_buffer: [{db, cmd} | state.tx_buffer],
+          transaction_size: size
+      })
+    end
+  end
+
+  defp request_resync(state, reason) do
+    handle_state = %{pid: self(), ts_storage: state.ts_storage, ready: false, diverged: true}
+
+    :ok =
+      Vdr.Registry.register(self(), state.id, %Vdr.Handle{
+        callback_module: __MODULE__,
+        pid: self(),
+        handle_state: handle_state
+      })
+
+    {:resync, reason,
+     %{state | ready: false, tx_buffer: [], in_transaction: false, transaction_size: 0}}
   end
 
   @impl Vdr.RedisStream.Callback
@@ -267,10 +285,11 @@ defmodule Vdr.TSProj do
     %{state | watch: new_watch, monitors: new_monitors}
   end
 
-  defp initialize_state(id) do
+  defp initialize_state(id, lua_opts) do
     %__MODULE__{
       id: id,
-      ts_storage: Vdr.TS.create(),
+      lua_opts: lua_opts,
+      ts_storage: Vdr.TS.create(lua_opts),
       new_ts_storage: nil,
       ready: false,
       tx_buffer: [],
@@ -285,7 +304,12 @@ defmodule Vdr.TSProj do
     # Keep current ts_storage for serving reads during RDB transfer
     # Keep ready flag as-is (true after first sync, false initially)
     # Clear any ongoing transaction on reconnection
-    new_state = %{state | new_ts_storage: Vdr.TS.create(), tx_buffer: [], in_transaction: false}
+    new_state = %{
+      state
+      | new_ts_storage: Vdr.TS.create(state.lua_opts),
+        tx_buffer: [],
+        in_transaction: false
+    }
 
     # Registry is already registered in init, no need to re-register
     {:ok, new_state}
@@ -294,11 +318,14 @@ defmodule Vdr.TSProj do
   @spec read_tx(
           %{ts_storage: reference(), ready: boolean()},
           non_neg_integer(),
-          [tuple()] | binary()
+          [tuple()] | binary() | Veidrodelis.lua_compiled_script()
         ) ::
           {:ok, [term()]} | {:error, term()}
+  def read_tx(%{diverged: true}, _, _), do: {:error, :diverged}
+
   def read_tx(%{ready: ready, ts_storage: ts_storage}, db, commands_or_script)
-      when is_list(commands_or_script) or is_binary(commands_or_script) do
+      when is_list(commands_or_script) or is_binary(commands_or_script) or
+             is_reference(commands_or_script) do
     if ready do
       Vdr.TS.read_tx(ts_storage, db, commands_or_script)
     else
@@ -306,7 +333,8 @@ defmodule Vdr.TSProj do
     end
   end
 
-  @spec lua_load(%{ts_storage: reference()}, binary()) :: {:ok, binary()} | {:error, term()}
+  @spec lua_load(%{ts_storage: reference()}, binary()) ::
+          {:ok, Veidrodelis.lua_compiled_script()} | {:error, term()}
   def lua_load(%{ts_storage: ts_storage}, script) when is_binary(script) do
     Vdr.TS.lua_load(ts_storage, script)
   end
@@ -315,14 +343,18 @@ defmodule Vdr.TSProj do
   # Commands are already in tuple format from CommandParser, just wrap with db
   defp convert_command(_db, {:flushall}), do: {0, {:flushall}}
   defp convert_command(_db, {:swapdb, db1, db2}), do: {0, {:swapdb, db1, db2}}
-  defp convert_command(_db, {:generic, _args}), do: nil
+  # The primary propagates HDEL when a hash field expires.
+  defp convert_command(_db, {:hpexpireat, _, _, _, _}), do: nil
+  defp convert_command(_db, {:hpersist, _, _}), do: nil
+
+  defp convert_command(_db, {:ignored, _}), do: nil
   defp convert_command(db, command) when is_tuple(command), do: {db, command}
   defp convert_command(_db, _command), do: nil
 
   # Transaction helper functions
 
   # Flush buffered commands: execute all in single tx, notify watchers, clear buffer
-  defp flush_tx_buffer(%__MODULE__{tx_buffer: []} = state), do: state
+  defp flush_tx_buffer(%__MODULE__{tx_buffer: []} = state), do: {:ok, state}
 
   defp flush_tx_buffer(%__MODULE__{tx_buffer: buffer} = state) do
     # Reverse the buffer since we prepended commands
@@ -343,59 +375,136 @@ defmodule Vdr.TSProj do
       |> Enum.reject(&is_nil/1)
 
     # Execute all commands in a single tx call
-    if cmd_tuples != [] do
-      Vdr.TS.tx(ts_storage, cmd_tuples)
-    end
+    results =
+      if cmd_tuples == [],
+        do: [],
+        else: Vdr.TS.tx(ts_storage, cmd_tuples, state.on_write_error == :resync)
 
-    # Notify watchers for each command (in order)
-    # Note: commands here are {db, command} tuples from tx_buffer
-    # We need to get affected_keys for notification
-    Enum.each(commands, fn {db, cmd} ->
-      # Extract affected keys for notification (commands in buffer don't have affected_keys)
-      affected_keys = extract_affected_keys_for_notification(cmd)
-      notify_watchers(state, db, cmd, affected_keys)
-    end)
-
-    %{state | tx_buffer: []}
+    process_tx_results(cmd_tuples, results, %{state | tx_buffer: []})
   end
+
+  defp process_tx_results([], [], state), do: {:ok, state}
+
+  defp process_tx_results([{db, cmd} | commands], [{:ok, _} | results], state) do
+    notify_watchers(state, db, cmd, extract_affected_keys_for_notification(cmd))
+    process_tx_results(commands, results, state)
+  end
+
+  defp process_tx_results([{db, cmd} | commands], [{:error, reason} | results], state) do
+    metadata = failure_metadata(db, cmd, reason)
+
+    if state.on_write_error == :resync do
+      request_resync(state, {:divergence, metadata})
+    else
+      Logger.error("Replicated write failed: #{inspect(metadata)}")
+
+      :telemetry.execute(
+        [:veidrodelis, :divergence],
+        %{count: 1},
+        Map.put(metadata, :resync_delay_ms, nil)
+      )
+
+      process_tx_results(commands, results, state)
+    end
+  end
+
+  defp failure_metadata(db, {:generic, [name | args]}, reason) do
+    name = String.upcase(name, :ascii)
+
+    keys =
+      case {name, args} do
+        {cmd, [key | _]} when cmd in ~w(RESTORE PFADD) -> [key]
+        {cmd, keys} when cmd in ~w(PFMERGE PFCOUNT) -> keys
+        {"GEOSEARCHSTORE", [dest, src | _]} -> [dest, src]
+        {cmd, [key | _]} when cmd in ~w(SORT GEORADIUS) -> [key]
+        _ -> []
+      end
+
+    %{db: db, command: name, keys: keys, reason: reason}
+  end
+
+  defp failure_metadata(db, command, reason)
+       when is_tuple(command) and is_atom(elem(command, 0)) do
+    %{
+      db: db,
+      command: command |> elem(0) |> Atom.to_string() |> String.upcase(),
+      keys: Enum.filter(extract_affected_keys_for_notification(command), &is_binary/1),
+      reason: reason
+    }
+  end
+
+  defp failure_metadata(db, _, reason),
+    do: %{db: db, command: "INVALID", keys: [], reason: reason}
 
   # Extract affected keys for watch notifications (for commands from tx_buffer)
   defp extract_affected_keys_for_notification(command) do
     case command do
       # Multiple keys
-      {:del, keys} -> keys
-      {:mset, pairs} -> Enum.map(pairs, fn {k, _v} -> k end)
-      {:msetex, pairs} -> Enum.map(pairs, fn {k, _v} -> k end)
-      {:msetnx, pairs} -> Enum.map(pairs, fn {k, _v} -> k end)
+      {:del, keys} when is_list(keys) ->
+        keys
+
+      {:bitop, _, dest, sources} when is_list(sources) ->
+        [dest | sources]
+
+      {cmd, pairs} when cmd in [:mset, :msetex, :msetnx] and is_list(pairs) ->
+        for {key, _} <- pairs, do: key
+
       # Source/destination commands
-      {:rpoplpush, src, dest} -> [src, dest]
-      {:lmove, src, dest, _wherefrom, _whereto} -> [src, dest]
-      {:rename, old_key, new_key} -> [old_key, new_key]
-      {:renamenx, old_key, new_key} -> [old_key, new_key]
-      {:smove, src, dest, _member} -> [src, dest]
-      {:copy, src, dest, _replace} -> [src, dest]
+      {:rpoplpush, src, dest} ->
+        [src, dest]
+
+      {:lmove, src, dest, _wherefrom, _whereto} ->
+        [src, dest]
+
+      {:rename, old_key, new_key} ->
+        [old_key, new_key]
+
+      {:renamenx, old_key, new_key} ->
+        [old_key, new_key]
+
+      {:smove, src, dest, _member} ->
+        [src, dest]
+
+      {:copy, src, dest, _replace} ->
+        [src, dest]
+
+      {:copy, src, dest, _replace, _db} ->
+        [src, dest]
+
       # Store commands (affect destination + sources)
-      {:sunionstore, dest, keys} -> [dest | keys]
-      {:sinterstore, dest, keys} -> [dest | keys]
-      {:sdiffstore, dest, keys} -> [dest | keys]
-      {:zunionstore, dest, keys, _weights, _aggregate} -> [dest | keys]
-      {:zinterstore, dest, keys, _weights, _aggregate} -> [dest | keys]
-      {:zdiffstore, dest, keys} -> [dest | keys]
-      {:zrangestore, dest, src, _min, _max, _opts} -> [dest, src]
+      {cmd, dest, keys}
+      when cmd in [:sunionstore, :sinterstore, :sdiffstore, :zdiffstore] and is_list(keys) ->
+        [dest | keys]
+
+      {cmd, dest, keys, _, _} when cmd in [:zunionstore, :zinterstore] and is_list(keys) ->
+        [dest | keys]
+
+      {:zrangestore, dest, src, _min, _max, _opts} ->
+        [dest, src]
+
       # Single key commands - extract first element as key
-      {_cmd, key} when is_binary(key) -> [key]
-      {_cmd, key, _} when is_binary(key) -> [key]
-      {_cmd, key, _, _} when is_binary(key) -> [key]
-      {_cmd, key, _, _, _} when is_binary(key) -> [key]
+      {_cmd, key} when is_binary(key) ->
+        [key]
+
+      {_cmd, key, _} when is_binary(key) ->
+        [key]
+
+      {_cmd, key, _, _} when is_binary(key) ->
+        [key]
+
+      {_cmd, key, _, _, _} when is_binary(key) ->
+        [key]
+
       # Catch-all for commands we don't track
-      _ -> []
+      _ ->
+        []
     end
   end
 
   # Notify all watchers of a command
   defp notify_watchers(state, db, command, affected_keys) do
     # Only notify in streaming mode (not during RDB transfer)
-    if state.ready do
+    if state.ready and is_nil(state.new_ts_storage) do
       case command do
         # FLUSHALL affects all databases - notify all watchers
         {:flushall} ->
@@ -415,26 +524,32 @@ defmodule Vdr.TSProj do
 
         # SWAPDB affects two databases - notify watchers in both
         {:swapdb, db1, db2} ->
-          db1_watchers = Vdr.TS.Watch.lookup_by_db(state.watch, db1)
-          db2_watchers = Vdr.TS.Watch.lookup_by_db(state.watch, db2)
-
-          # Combine and deduplicate watchers
-          all_watchers = Enum.uniq(db1_watchers ++ db2_watchers)
-
-          Enum.each(all_watchers, fn {ref, pid} ->
-            send(pid, {ref, %Vdr.WatchEvent.Update{command: command, db: db}})
+          [db1, db2]
+          |> Enum.flat_map(fn key_db ->
+            Enum.map(Vdr.TS.Watch.lookup_by_db(state.watch, key_db), &{&1, key_db})
+          end)
+          |> Enum.uniq_by(&elem(&1, 0))
+          |> Enum.each(fn {{ref, pid}, key_db} ->
+            send(pid, {ref, %Vdr.WatchEvent.Update{command: command, db: key_db}})
           end)
 
         # Regular key-based commands
         _ ->
-          Enum.each(affected_keys, fn key ->
-            exact = Vdr.TS.Watch.lookup(state.watch, db, key)
-            prefix = Vdr.TS.Watch.lookup_prefix(state.watch, db, key)
+          keys =
+            case command do
+              {:copy, src, dest, _, target} -> [{target, dest}, {db, src}]
+              {:move_key, key, target} -> [{target, key}, {db, key}]
+              _ -> Enum.map(affected_keys, &{db, &1})
+            end
 
-            Enum.uniq(exact ++ prefix)
-            |> Enum.each(fn {ref, pid} ->
-              send(pid, {ref, %Vdr.WatchEvent.Update{command: command, db: db}})
-            end)
+          Enum.flat_map(keys, fn {key_db, key} ->
+            exact = Vdr.TS.Watch.lookup(state.watch, key_db, key)
+            prefix = Vdr.TS.Watch.lookup_prefix(state.watch, key_db, key)
+            Enum.map(exact ++ prefix, &{&1, key_db})
+          end)
+          |> Enum.uniq_by(&elem(&1, 0))
+          |> Enum.each(fn {{ref, pid}, key_db} ->
+            send(pid, {ref, %Vdr.WatchEvent.Update{command: command, db: key_db}})
           end)
       end
     end

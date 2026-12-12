@@ -39,6 +39,59 @@ defmodule Veidrodelis.Integration.StringCommandsTest do
       end
     end
 
+    test "BITOP reads all sources before replacing the destination", %{redis: redis} do
+      for {op, sources, result} <- [
+            {"AND", ["bits", "short"], <<15, 0>>},
+            {"OR", ["bits", "missing"], <<15, 240>>},
+            {"XOR", ["bits", "short"], <<240, 240>>},
+            {"NOT", ["bits"], <<240, 15>>},
+            {"OR", ["missing"], nil}
+          ] do
+        Redix.pipeline!(redis, [
+          ["SET", "bits", <<15, 240>>],
+          ["SET", "short", <<255>>],
+          ["BITOP", op, "bits" | sources],
+          ["SET", "bits:barrier", op <> inspect(result)]
+        ])
+
+        assert_within 1000 do
+          assert Veidrodelis.get(vdr_id(), 0, "bits:barrier") == {:ok, op <> inspect(result)}
+        end
+
+        assert {:ok, ^result} = Veidrodelis.get(vdr_id(), 0, "bits")
+      end
+    end
+
+    test "BITFIELD handles signed widths, offsets and overflow policies", %{redis: redis} do
+      for {key, args} <- [
+            {"wrap", ~w(SET i4 2 7 INCRBY i4 2 1 GET i4 2)},
+            {"sat", ~w(OVERFLOW SAT SET u3 #2 42 INCRBY u3 #2 -1)},
+            {"unsigned:set", ~w(OVERFLOW SAT SET u4 0 -1)},
+            {"fail", ~w(SET i8 0 -128 OVERFLOW FAIL INCRBY i8 0 -1 SET u1 25 3)},
+            {"wide", ~w(SET i64 1 -9223372036854775808 SET u63 67 9223372036854775807)}
+          ] do
+        Redix.command!(redis, ["BITFIELD", key | args])
+        value = Redix.command!(redis, ["GET", key])
+
+        assert_within 1000 do
+          assert {:ok, ^value} = Veidrodelis.get(vdr_id(), 0, key)
+        end
+      end
+    end
+
+    test "SETBIT preserves other bits and extends the string", %{redis: redis} do
+      Redix.pipeline!(redis, [
+        ~w(SETBIT bitmap 0 1),
+        ~w(SETBIT bitmap 1 1),
+        ~w(SETBIT bitmap 0 0),
+        ~w(SETBIT bitmap 23 1)
+      ])
+
+      assert_within 1000 do
+        assert {:ok, <<64, 0, 1>>} == Veidrodelis.get(vdr_id(), 0, "bitmap")
+      end
+    end
+
     test "MSETEX replicates correctly", %{redis: redis} do
       Redix.command!(redis, ["MSETEX", "2", "msetex_k1", "v1", "msetex_k2", "v2"])
 

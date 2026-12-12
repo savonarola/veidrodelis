@@ -33,7 +33,7 @@ defmodule Vdr.Registry do
   end
 
   def init(_opts) do
-    :ets.new(@tab, [:named_table, :set, :protected])
+    :ets.new(@tab, [:named_table, :set, :protected, read_concurrency: true])
     {:ok, %State{instances: %{}}}
   end
 

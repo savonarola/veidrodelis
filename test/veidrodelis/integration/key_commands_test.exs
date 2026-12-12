@@ -34,6 +34,23 @@ defmodule Veidrodelis.Integration.KeyCommandsTest do
       assert {:ok, ["key_beta"]} == Veidrodelis.prev(vdr_id(), 0, "key_gamma", 1)
     end
 
+    test "COPY DB and MOVE write and notify in the target database", %{redis: redis} do
+      ref = make_ref()
+      :ok = Veidrodelis.watch_prefix(vdr_id(), 4, "target", ref)
+
+      Redix.pipeline!(redis, [
+        ~w(SET target_source v),
+        ~w(COPY target_source target_copy DB 4 REPLACE),
+        ~w(MOVE target_source 4)
+      ])
+
+      assert_receive {^ref, %Vdr.WatchEvent.Update{db: 4, command: {:copy, _, _, true, 4}}}, 1000
+      assert_receive {^ref, %Vdr.WatchEvent.Update{db: 4, command: {:move_key, _, 4}}}, 1000
+      assert {:ok, "v"} = Veidrodelis.get(vdr_id(), 4, "target_copy")
+      assert {:ok, "v"} = Veidrodelis.get(vdr_id(), 4, "target_source")
+      assert {:ok, nil} = Veidrodelis.get(vdr_id(), 0, "target_copy")
+    end
+
     test "read_tx accepts key navigation commands", %{redis: redis} do
       Redix.command!(redis, ["SET", "key_alpha", "1"])
       Redix.command!(redis, ["SET", "key_beta", "2"])

@@ -75,7 +75,7 @@ defmodule Veidrodelis do
   @type db :: non_neg_integer()
   @type command :: tuple()
   @type lua_script :: binary()
-  @type lua_compiled_script :: binary()
+  @opaque lua_compiled_script :: reference()
 
   # Public API
 
@@ -97,6 +97,13 @@ defmodule Veidrodelis do
     * `:password` - Redis password (default: nil). Only for direct connections.
     * `:ssl` - Use SSL/TLS (default: false). Only for direct connections.
     * `:ssl_opts` - SSL options (default: []). Only for direct connections.
+    * `:on_write_error` - `:resync` (default) requests a full snapshot on a replicated write error.
+      Reads return `{:error, :diverged}` until recovery. `:log` logs the error and continues.
+    * `:transaction_limit` - Maximum buffered commands between `MULTI` and `EXEC`
+      (default: 100,000). Exceeding it forces a full resync.
+    * `:lua_instruction_limit` - Instruction budget per Lua read (default: 1,000,000).
+      The VM checks the budget every 10,000 instructions and rounds the limit up to a whole block.
+    * `:lua_memory_limit` - Maximum Lua VM memory in bytes (default: 64 MiB, minimum: 1 MiB).
     * `:reconnect` - Enable automatic reconnection (default: true)
     * `:reconnect_delay_ms` - Initial delay before reconnection in ms (default: 1000)
     * `:max_reconnect_delay_ms` - Maximum delay between reconnection attempts in ms (default: 30000)
@@ -158,6 +165,7 @@ defmodule Veidrodelis do
 
   @doc """
   Gets the current replication state of a Veidrodelis instance.
+  Returns `:diverged` while a forced full resync is pending.
   """
   @spec get_replication_state(pid() | instance_id()) :: Replica.replica_state()
   def get_replication_state(pid) when is_pid(pid) do
@@ -923,22 +931,25 @@ defmodule Veidrodelis do
     with_handle(id, :read_tx, [db, commands])
   end
 
-  def read_tx(id, db, script) when is_binary(script) do
+  def read_tx(id, db, script) when is_binary(script) or is_reference(script) do
     with_handle(id, :read_tx, [db, script])
   end
 
   @doc """
-  Compiles a Lua script to bytecode for faster execution.
+  Compiles Lua source into an opaque resource for repeated reads on this node.
 
-  The compiled bytecode can be passed to `read_tx/3` instead of a script string.
+  Pass the opaque compiled script to `read_tx/3` instead of a script string.
+  It can be reused on the same BEAM node. Recompile from source after a restart.
+  Use it with the instance that compiled it. Calls through other instances wait for each other
+  and reload the script each time the instance changes.
   This is useful when the same script will be executed multiple times.
 
   ## Examples
 
       {:ok, pid} = Veidrodelis.start_link(id: :my_instance)
       script = "return ts.get('key1')"
-      {:ok, bytecode} = Veidrodelis.lua_load(:my_instance, script)
-      {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, bytecode)
+      {:ok, compiled} = Veidrodelis.lua_load(:my_instance, script)
+      {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, compiled)
   """
   @spec lua_load(instance_id(), lua_script()) :: {:ok, lua_compiled_script()} | {:error, term()}
   def lua_load(id, script) when is_binary(script) do
@@ -962,6 +973,9 @@ defmodule Veidrodelis do
   # Helper for single read command - checks ready flag and calls Vdr.TS.read_tx directly
   defp with_single_command_read_tx(id, db, command) do
     case Vdr.Registry.lookup(id) do
+      {:ok, %Vdr.Handle{handle_state: %{diverged: true}}} ->
+        {:error, :diverged}
+
       {:ok, %Vdr.Handle{handle_state: %{ready: ready, ts_storage: ts_storage}}} ->
         if ready do
           case Vdr.TS.read_tx(ts_storage, db, [command]) do

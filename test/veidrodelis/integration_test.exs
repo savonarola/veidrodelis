@@ -140,6 +140,9 @@ defmodule Veidrodelis.IntegrationTest do
     Redix.command!(redis, ["SETRANGE", "range_key", "5", "HELLO"])
     Redix.command!(redis, ["SETBIT", "bit_key", "7", "1"])
     Redix.command!(redis, ["SETBIT", "bit_key", "15", "1"])
+    Redix.command!(redis, ~w(BITOP NOT bit_inverse bit_key))
+    Redix.command!(redis, ~w(BITFIELD bit_field SET i4 0 7 OVERFLOW SAT INCRBY i4 0 2))
+    Redix.command!(redis, ~w(BITFIELD bit_read GET i4 0))
 
     # Commands that replicate as SET (not as their original command type)
     Redix.command!(redis, ["INCR", "incr_key"])
@@ -550,6 +553,7 @@ defmodule Veidrodelis.IntegrationTest do
     # COPY - copy key to another key (Redis 6.2.0+)
     Redix.command!(redis, ["SET", "copy_source", "copy_value"])
     Redix.command!(redis, ["COPY", "copy_source", "copy_dest"])
+    Redix.command!(redis, ["COPY", "copy_source", "copy_other_db", "DB", "4", "REPLACE"])
 
     # RESTORE - create a key from a serialized value (Redis 2.6.0+)
     # First create and DUMP a key, then RESTORE it to a new key
@@ -698,6 +702,9 @@ defmodule Veidrodelis.IntegrationTest do
     assert command_in_list({:append, "append_key", _}, commands), "Missing APPEND"
     assert command_in_list({:setrange, "range_key", _, _}, commands), "Missing SETRANGE"
     assert command_in_list({:setbit, "bit_key", _, _}, commands), "Missing SETBIT"
+    assert command_in_list({:bitop, "NOT", "bit_inverse", ["bit_key"]}, commands)
+    assert command_in_list({:bitfield, "bit_field", _}, commands)
+    refute command_in_list({:bitfield, "bit_read", _}, commands)
 
     # Numeric commands replicate as-is in Redis 8.4.0
     assert command_in_list({:incr, "incr_key"}, commands),
@@ -953,6 +960,8 @@ defmodule Veidrodelis.IntegrationTest do
     assert command_in_list({:copy, "copy_source", "copy_dest", _}, commands),
            "Missing COPY"
 
+    assert command_in_list({:copy, "copy_source", "copy_other_db", true, 4}, commands)
+
     # MOVE - replicates as MOVE (move_string to db 3)
     assert command_in_list({:move_key, "move_string", 3}, commands),
            "Missing MOVE for move_string"
@@ -977,6 +986,85 @@ defmodule Veidrodelis.IntegrationTest do
   end
 
   describe "low-level replica: comprehensive command replication" do
+    test "collector identifies writes that require a full snapshot", %{
+      redis: redis,
+      conn_opts: opts
+    } do
+      {:ok, replica} = Replica.start_link([callback_module: CollectorCallback] ++ opts)
+
+      assert_within 5000 do
+        assert Replica.get_replication_state(replica) == :streaming
+      end
+
+      Redix.command!(redis, ~w(SET original string))
+      Redix.command!(redis, ["RESTORE", "restored", 0, Redix.command!(redis, ~w(DUMP original))])
+
+      for command <- [
+            ~w(PFADD sketch member),
+            ~w(PFCOUNT sketch),
+            ~w(PFCOUNT sketch),
+            ~w(PFMERGE merged sketch),
+            ~w(RPUSH numbers 2 1),
+            ~w(SORT numbers STORE sorted),
+            ~w(GEOADD locations 1 1 city),
+            ~w(GEOSEARCHSTORE nearby locations FROMMEMBER city BYRADIUS 3 km),
+            ~w(GEORADIUS locations 1 1 3 km STORE radius),
+            ~w(BITOP NOT inverted original),
+            ~w(BITFIELD fields SET i8 0 7 OVERFLOW SAT INCRBY i8 0 2),
+            ~w(BITFIELD fields GET i8 0),
+            ~w(SET barrier finished)
+          ],
+          do: Redix.command!(redis, command)
+
+      assert_within 3000 do
+        commands = CollectorCallback.commands_for_db(Replica.get_callback_state(replica), 0)
+        assert {:set, "barrier", "finished"} in commands
+      end
+
+      commands = CollectorCallback.commands_for_db(Replica.get_callback_state(replica), 0)
+
+      assert for({:generic, [name | _]} <- commands, do: name) ==
+               ~w(RESTORE PFADD PFCOUNT PFMERGE SORT GEOSEARCHSTORE GEORADIUS)
+
+      assert command_in_list({:zadd, "locations", _, _}, commands)
+      assert command_in_list({:bitop, "NOT", "inverted", ["original"]}, commands)
+      assert Enum.count(commands, &match?({:bitfield, "fields", _}, &1)) == 1
+    end
+
+    test "multi-write transactions, scripts and functions have stream boundaries", %{
+      redis: redis,
+      conn_opts: opts
+    } do
+      {:ok, replica} = Replica.start_link([callback_module: CollectorCallback] ++ opts)
+
+      assert_within 5000 do
+        assert Replica.get_replication_state(replica) == :streaming
+      end
+
+      writes = "redis.call('set', 'first', '1'); redis.call('set', 'second', '2')"
+      Redix.pipeline!(redis, [["MULTI"], ~w(SET first 1), ~w(SET second 2), ["EXEC"]])
+      Redix.command!(redis, ["EVAL", writes, "0"])
+
+      library =
+        "#!lua name=tx_test\nredis.register_function('tx_writes', function() #{writes} end)"
+
+      Redix.command!(redis, ["FUNCTION", "LOAD", "REPLACE", library])
+      Redix.command!(redis, ["FCALL", "tx_writes", "0"])
+
+      assert_within 3000 do
+        commands = CollectorCallback.commands_for_db(Replica.get_callback_state(replica), 0)
+
+        transaction = [
+          {:multi},
+          {:set, "first", "1"},
+          {:set, "second", "2"},
+          {:exec}
+        ]
+
+        assert Enum.count(Enum.chunk_every(commands, 4, 1, :discard), &(&1 == transaction)) == 3
+      end
+    end
+
     @tag timeout: 30_000
     test "replicates all command types from RDB and streaming", %{
       redis: redis,

@@ -42,6 +42,21 @@ defmodule Veidrodelis.Integration.SetCommandsTest do
       end
     end
 
+    test "set stores can overwrite a source", %{redis: redis} do
+      for command <- ~w(SUNIONSTORE SINTERSTORE SDIFFSTORE) do
+        key = "source_#{command}"
+        Redix.command!(redis, ["SADD", key, "a", "b"])
+        Redix.command!(redis, ["SADD", "other", "b", "c"])
+        Redix.command!(redis, [command, key, key, "other"])
+        expected = Redix.command!(redis, ["SMEMBERS", key]) |> Enum.sort()
+
+        assert_within 1000 do
+          {:ok, members} = Veidrodelis.smembers(vdr_id(), 0, key)
+          assert Enum.sort(members) == expected
+        end
+      end
+    end
+
     test "SREM removes multiple members from set", %{redis: redis} do
       Redix.command!(redis, ["SADD", "srem_multi", "a", "b", "c", "d", "e"])
       Redix.command!(redis, ["SREM", "srem_multi", "b", "d"])

@@ -18,6 +18,37 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
   @id "lua_test_vdr"
 
+  @tag capture_log: true
+  test "compiled scripts and configured limits survive storage swaps", %{redis: redis} do
+    Redix.command!(redis, ~w(SET lua:key before))
+
+    {:ok, _} =
+      Veidrodelis.start_link(
+        @redis ++ [id: @id, lua_instruction_limit: 10_000, lua_memory_limit: 1024 * 1024]
+      )
+
+    {:ok, initial} = Veidrodelis.lua_load(@id, "return ts.get('lua:key')")
+
+    assert_within 5000 do
+      assert {:ok, "before"} = Veidrodelis.read_tx(@id, 0, initial)
+    end
+
+    {:ok, live} = Veidrodelis.lua_load(@id, "return ts.get('restored')")
+    ref = make_ref()
+    :ok = Veidrodelis.watch(@id, 0, "restored", ref)
+    Redix.command!(redis, ["RESTORE", "restored", 0, Redix.command!(redis, ~w(DUMP lua:key))])
+    assert_receive {^ref, %Vdr.WatchEvent.Init{}}, 5000
+
+    for compiled <- [initial, live] do
+      assert {:ok, "before"} = Veidrodelis.read_tx(@id, 0, compiled)
+    end
+
+    assert {:error, _} =
+             Veidrodelis.read_tx(@id, 0, "local n=0; for i=1,20000 do n=n+i end; return n")
+
+    assert {:error, _} = Veidrodelis.read_tx(@id, 0, "return string.rep('x', 2*1024*1024)")
+  end
+
   setup do
     {:ok, redis} = Redix.start_link(@redis)
     Redix.command!(redis, ["FLUSHALL"])
@@ -78,6 +109,48 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
   end
 
   describe "lua smoke test" do
+    test "scripts share globals and reset the instruction budget between reads" do
+      {:ok, _} = Veidrodelis.start_link([id: @id] ++ @redis)
+
+      assert_within 5000 do
+        assert Veidrodelis.get_replication_state(@id) == :streaming
+      end
+
+      for name <-
+            ~w(os io package debug ffi jit load loadfile loadstring dofile __storage_ptr __db) do
+        assert {:ok, nil} = Veidrodelis.read_tx(@id, 0, "return #{name}")
+      end
+
+      assert {:error, _} = Veidrodelis.read_tx(@id, 0, "ts.get = false")
+      assert {:error, _} = Veidrodelis.read_tx(@id, 0, "math.pi = 0")
+      assert {:ok, nil} = Veidrodelis.read_tx(@id, 0, "leftover = 1")
+
+      assert {:ok, true} =
+               Veidrodelis.read_tx(
+                 @id,
+                 0,
+                 "return leftover == 1 and math.pi > 3 and type(ts.get) == 'function'"
+               )
+
+      {:ok, script} = Veidrodelis.lua_load(@id, "leftover = leftover + 1; return leftover")
+      assert {:ok, 2} = Veidrodelis.read_tx(@id, 0, script)
+      assert {:ok, 3} = Veidrodelis.read_tx(@id, 0, script)
+      assert {:ok, 3} = Veidrodelis.read_tx(@id, 0, "return leftover")
+
+      assert {:error, _} = Veidrodelis.read_tx(@id, 0, "while true do end")
+      assert {:error, _} = Veidrodelis.read_tx(@id, 0, "return string.rep('a', 70 * 1024 * 1024)")
+      assert {:error, _} = Veidrodelis.read_tx(@id, 0, "local t = {}; t[1] = t; return t")
+
+      assert {:ok, %{}} =
+               Veidrodelis.read_tx(
+                 @id,
+                 0,
+                 "return setmetatable({}, {__index = function() return ts.get('k') end})"
+               )
+
+      assert {:ok, 42} = Veidrodelis.read_tx(@id, 0, "return 42")
+    end
+
     @tag timeout: 30_000
     test "executes all known Lua functions and gathers results", %{redis: redis} do
       Logger.info("=== Setting up test data in Redis ===")
@@ -390,7 +463,23 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       # Compile to bytecode via Veidrodelis
       assert {:ok, bytecode} = Veidrodelis.lua_load(@id, script)
-      assert is_binary(bytecode)
+      assert is_reference(bytecode)
+
+      for count <- [-9_223_372_036_854_775_808, -1_000_001] do
+        assert {:error, _} = Veidrodelis.hrandfield(@id, db, "hash_key", count)
+        assert {:error, _} = Veidrodelis.srandmember(@id, db, "set_a", count)
+      end
+
+      second = Vdr.TS.create()
+      {:ok, constant} = Veidrodelis.lua_load(@id, "return 42")
+      assert {:ok, 42} = Vdr.TS.read_tx(second, 0, constant)
+      assert {:error, _} = Veidrodelis.read_tx(@id, db, make_ref())
+
+      assert {:ok, dumped} =
+               Veidrodelis.read_tx(@id, db, "return string.dump(function() return 1 end)")
+
+      assert {:error, _} = Veidrodelis.read_tx(@id, db, dumped)
+      assert {:error, _} = Veidrodelis.lua_load(@id, dumped)
 
       # Execute the bytecode via Veidrodelis
       assert {:ok, results} = Veidrodelis.read_tx(@id, db, bytecode)

@@ -35,6 +35,20 @@ defmodule Veidrodelis.Integration.HashCommandsTest do
       assert {:ok, [{"b", "2"}]} == Veidrodelis.hprev(vdr_id(), 0, key, "c", 1)
     end
 
+    test "repeated random samples reject excessive counts", %{redis: redis} do
+      Redix.pipeline!(redis, [~w(HSET sample:h field value), ~w(SADD sample:s member)])
+
+      assert_within 1000 do
+        assert {:ok, 1} == Veidrodelis.scard(vdr_id(), 0, "sample:s")
+      end
+
+      for count <- [-9_223_372_036_854_775_808, -1_000_001] do
+        error = {:error, "random sample exceeds one million entries"}
+        assert error == Veidrodelis.hrandfield(vdr_id(), 0, "sample:h", count)
+        assert error == Veidrodelis.srandmember(vdr_id(), 0, "sample:s", count)
+      end
+    end
+
     test "read_tx supports hash navigation commands", %{redis: redis} do
       key = "integration_hash_nav_tx_#{:erlang.unique_integer([:positive])}"
       Redix.command!(redis, ["HSET", key, "a", "1", "b", "2", "c", "3"])

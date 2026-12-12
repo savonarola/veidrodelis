@@ -22,6 +22,72 @@ defmodule Veidrodelis.Integration.SortedSetCommandsTest do
       setup_veidrodelis(redis)
     end
 
+    test "score removal respects inclusive and exclusive infinity on either side", %{redis: redis} do
+      for {min, max, expected} <- [
+            {"+inf", "+inf", ["low", "finite"]},
+            {"-inf", "-inf", ["finite", "high"]},
+            {"(-inf", "(inf", ["low", "high"]}
+          ] do
+        key = "score:#{min}:#{max}"
+
+        Redix.pipeline!(redis, [
+          ["ZADD", key, "-inf", "low", "0", "finite", "inf", "high"],
+          ["ZREMRANGEBYSCORE", key, min, max]
+        ])
+
+        assert_within 1000 do
+          assert {:ok, ^expected} = Veidrodelis.zrange(vdr_id(), 0, key, 0, -1, false)
+        end
+      end
+    end
+
+    for {name, setup_commands, command, expected} <- [
+          {"hex score bounds", [~w(ZADD z 16 a 17 b 32 c)],
+           ~w[ZRANGESTORE result z (0x10 0x20 BYSCORE], ["b", "c"]},
+          {"reverse ranks", [~w(ZADD z 1 a 2 b 3 c)], ~w(ZRANGESTORE result z 0 0 REV), ["c"]},
+          {"reverse scores", [~w(ZADD z 1 a 2 b 3 c)],
+           ~w(ZRANGESTORE result z 2 -inf BYSCORE REV), ["a", "b"]},
+          {"reverse lex", [~w(ZADD z 1 a 1 b 1 c)],
+           ["ZRANGESTORE", "result", "z", "[b", "-", "BYLEX", "REV"], ["a", "b"]},
+          {"unlimited count", [~w(ZADD z 1 a 2 b 3 c)],
+           ~w(ZRANGESTORE result z -inf +inf BYSCORE LIMIT 1 -1), ["b", "c"]},
+          {"set union", [~w(SADD s a b), ~w(ZADD z 2 c)], ~w(ZUNIONSTORE result 2 s z),
+           ["a", "b", "c"]},
+          {"set intersection", [~w(SADD s a b), ~w(ZADD z 2 b)], ~w(ZINTERSTORE result 2 s z),
+           ["b"]},
+          {"set difference", [~w(SADD s a b), ~w(ZADD z 2 b)], ~w(ZDIFFSTORE result 2 s z), ["a"]}
+        ] do
+      test "replicates #{name}", %{redis: redis} do
+        Redix.pipeline!(redis, unquote(setup_commands) ++ [unquote(command), ~w(SET tested done)])
+
+        assert_within 750 do
+          assert {:ok, "done"} = Veidrodelis.get(vdr_id(), 0, "tested")
+        end
+
+        assert unquote(expected) == Redix.command!(redis, ~w(ZRANGE result 0 -1))
+        assert {:ok, unquote(expected)} = Veidrodelis.zrange(vdr_id(), 0, "result", 0, -1, false)
+      end
+    end
+
+    for {name, commands, score} <- [
+          {"infinite increment", [~w(ZINCRBY result inf a)], :pos_inf},
+          {"hexadecimal score", [~w(ZADD result 0x1.8p4 a)], 24.0},
+          {"infinite weight", [~w(ZADD z 2 a), ~w(ZUNIONSTORE result 1 z WEIGHTS inf)], :pos_inf},
+          {"zero times infinity", [~w(ZADD z inf a), ~w(ZINTERSTORE result 1 z WEIGHTS 0)], 0.0},
+          {"sum of opposite infinities",
+           [~w(ZADD z inf a), ~w(ZADD o -inf a), ~w(ZUNIONSTORE result 2 z o)], 0.0}
+        ] do
+      test "replicates #{name}", %{redis: redis} do
+        Redix.pipeline!(redis, unquote(commands) ++ [~w(SET tested done)])
+
+        assert_within 750 do
+          assert {:ok, "done"} = Veidrodelis.get(vdr_id(), 0, "tested")
+        end
+
+        assert {:ok, unquote(score)} == Veidrodelis.zscore(vdr_id(), 0, "result", "a")
+      end
+    end
+
     test "ZPOPMAX replicates correctly", %{redis: redis} do
       Redix.command!(redis, ["ZADD", "pop_test", "1", "a", "2", "b", "3", "c"])
       Redix.command!(redis, ["ZPOPMAX", "pop_test", "1"])
@@ -33,6 +99,45 @@ defmodule Veidrodelis.Integration.SortedSetCommandsTest do
 
         assert expected_card == redis_card
         assert expected_card == ts_card
+      end
+    end
+
+    test "rank ranges entirely outside a sorted set are empty", %{redis: redis} do
+      Redix.command!(redis, ~w(ZADD ranks 1 a 2 b))
+
+      assert_within 1000 do
+        assert {:ok, 2} = Veidrodelis.zcard(vdr_id(), 0, "ranks")
+      end
+
+      for {start, stop} <- [{2, 4}, {-4, -3}] do
+        assert {:ok, []} = Veidrodelis.zrange(vdr_id(), 0, "ranks", start, stop, false)
+        Redix.command!(redis, ["ZREMRANGEBYRANK", "ranks", start, stop])
+        Redix.command!(redis, ["ZRANGESTORE", "empty", "ranks", start, stop])
+      end
+
+      Redix.command!(redis, ~w(SET rank_barrier done))
+
+      assert_within 1000 do
+        assert {:ok, "done"} = Veidrodelis.get(vdr_id(), 0, "rank_barrier")
+      end
+
+      assert {:ok, 2} = Veidrodelis.zcard(vdr_id(), 0, "ranks")
+      assert {:ok, 0} = Veidrodelis.zcard(vdr_id(), 0, "empty")
+    end
+
+    test "sorted set stores can overwrite a source", %{redis: redis} do
+      for command <- ~w(ZUNIONSTORE ZINTERSTORE ZDIFFSTORE ZRANGESTORE) do
+        key = "source_#{command}"
+        Redix.command!(redis, ["ZADD", key, "1", "a", "2", "b"])
+        Redix.command!(redis, ["ZADD", "other", "2", "b", "3", "c"])
+
+        args = if command == "ZRANGESTORE", do: [key, "1", "-1"], else: ["2", key, "other"]
+        Redix.command!(redis, [command, key | args])
+        expected = Redix.command!(redis, ["ZRANGE", key, "0", "-1"])
+
+        assert_within 1000 do
+          assert {:ok, ^expected} = Veidrodelis.zrange(vdr_id(), 0, key, 0, -1, false)
+        end
       end
     end
 

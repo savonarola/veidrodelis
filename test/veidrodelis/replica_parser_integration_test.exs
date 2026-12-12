@@ -487,6 +487,41 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     def handle_destroy(_), do: :ok
   end
 
+  test "a transaction stays invisible across TCP chunks and PSYNC CONTINUE" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    instance = make_ref()
+
+    {:ok, _} =
+      Veidrodelis.start_link(
+        id: instance,
+        host: "127.0.0.1",
+        port: port,
+        reconnect_delay_ms: 10,
+        ack_interval_ms: 60_000
+      )
+
+    socket = accept_psync(listener, "?", -1)
+    rdb = build_minimal_rdb()
+    repl_id = String.duplicate("c", 40)
+    ack = resp(["REPLCONF", "GETACK", "*"])
+    first = resp(["MULTI"]) <> resp(~w(SET before one)) <> resp(~w(SELECT 1)) <> ack
+
+    :ok =
+      :gen_tcp.send(socket, ["+FULLRESYNC #{repl_id} 0\r\n$#{byte_size(rdb)}\r\n", rdb, first])
+
+    expect_frame(socket, ["REPLCONF", "ACK", "#{byte_size(first)}"])
+    assert {:ok, nil} = Veidrodelis.get(instance, 0, "before")
+
+    :ok = :gen_tcp.close(socket)
+    resumed = accept_psync(listener, repl_id, byte_size(first) + 1)
+    last = resp(~w(SET after two)) <> resp(["EXEC"]) <> ack
+    :ok = :gen_tcp.send(resumed, ["+CONTINUE\r\n", last])
+    expect_frame(resumed, ["REPLCONF", "ACK", "#{byte_size(first) + byte_size(last)}"])
+    assert {:ok, "one"} = Veidrodelis.get(instance, 0, "before")
+    assert {:ok, "two"} = Veidrodelis.get(instance, 1, "after")
+  end
+
   test "replica stops with handle_streaming_start_failed when the callback fails" do
     Process.flag(:trap_exit, true)
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
