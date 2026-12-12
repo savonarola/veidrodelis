@@ -22,6 +22,8 @@ struct ParserState {
     buffer: BytesMut,
     state: ReplicaState,
     current_db: u32,
+    frame_cursor: usize,
+    frame_elements: Vec<Vec<u8>>,
 
     // RDB transfer state
     rdb_parser: Option<ResourceArc<RDBParser>>,
@@ -71,6 +73,8 @@ impl ReplicaParser {
                     ReplicaState::WaitingRdb
                 },
                 current_db,
+                frame_cursor: 0,
+                frame_elements: Vec::new(),
                 rdb_parser: None,
                 rdb_bulk_size: None,
                 rdb_bytes_read: 0,
@@ -232,10 +236,8 @@ impl ParserState {
         let count = count_str.parse::<usize>().map_err(|_| "invalid_count")?;
 
         // Try to parse all elements
-        let mut cursor = count_end + 2; // Skip *<count>\r\n
-        let mut elements = Vec::new();
-
-        for _ in 0..count {
+        let mut cursor = self.frame_cursor.max(count_end + 2);
+        while self.frame_elements.len() < count {
             if cursor >= buf_slice.len() {
                 return Ok(None); // Need more data
             }
@@ -265,14 +267,18 @@ impl ParserState {
             if &buf_slice[data_end..next] != b"\r\n" {
                 return Err("invalid_bulk_terminator".into());
             }
-            elements.push(&buf_slice[data_start..data_end]);
+            self.frame_elements
+                .push(buf_slice[data_start..data_end].to_vec());
             cursor = next;
+            self.frame_cursor = cursor;
         }
 
-        let (name, args) = elements.split_first().ok_or("empty_command")?;
-        let result = match *name {
+        let mut elements = std::mem::take(&mut self.frame_elements).into_iter();
+        let name = elements.next().ok_or("empty_command")?;
+        self.frame_cursor = 0;
+        let result = match name.as_slice() {
             n if n.eq_ignore_ascii_case(b"SELECT") => {
-                let [_, db] = elements.as_slice() else {
+                let [db] = elements.as_slice() else {
                     return Err("invalid_select".into());
                 };
                 self.current_db = std::str::from_utf8(db)
@@ -289,7 +295,7 @@ impl ParserState {
             }
             n if n.eq_ignore_ascii_case(b"REPLCONF") => {
                 // Check if this is REPLCONF GETACK
-                if matches!(args, [sub, ..] if sub.eq_ignore_ascii_case(b"GETACK")) {
+                if matches!(elements.as_slice(), [sub, ..] if sub.eq_ignore_ascii_case(b"GETACK")) {
                     self.replconf_getack_received = true;
                 }
                 // Don't emit REPLCONF commands
@@ -299,8 +305,8 @@ impl ParserState {
                 // Convert to RawCommand
                 let cmd = RawCommand {
                     db: self.current_db,
-                    name: name.to_vec(),
-                    args: args.iter().map(|arg| arg.to_vec()).collect(),
+                    name,
+                    args: elements.collect(),
                 };
                 Ok(Some(vec![cmd]))
             }
@@ -336,7 +342,7 @@ fn create_parser(env: Env, skip_rdb: bool, current_db: u32) -> ResourceArc<Repli
 /// - {:error, reason} on error
 ///
 /// Commands are tuples: {db, name, [args...]}
-#[rustler::nif(name = "replica_data")]
+#[rustler::nif(name = "replica_data", schedule = "DirtyCpu")]
 fn feed_data<'a>(env: Env<'a>, parser: ResourceArc<ReplicaParser>, data: Binary) -> Term<'a> {
     // Verify parser ownership
     if parser.pid != env.pid() {

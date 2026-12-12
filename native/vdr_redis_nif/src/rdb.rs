@@ -128,6 +128,7 @@ struct ParserState {
     expire_ms: Option<u64>,
     finished: bool,
     saved_key: Vec<u8>, // Temporary storage for key when parsing value
+    collection_scan: Option<(u64, usize)>, // Remaining entries and next byte offset
 }
 
 pub struct RDBParser {
@@ -160,6 +161,7 @@ impl RDBParser {
                 expire_ms: None,
                 finished: false,
                 saved_key: Vec::new(),
+                collection_scan: None,
             }),
         }
     }
@@ -276,7 +278,7 @@ impl ParserState {
             let version: u32 = version_str.parse().map_err(|_| "invalid_version")?;
 
             if !(1..=12).contains(&version) {
-                return Err("unsupported_version".to_string());
+                return Err("unsupported_redis_rdb_version".to_string());
             }
             self.has_checksum = version >= 5;
         } else if &magic_version[0..6] == b"VALKEY" {
@@ -585,6 +587,7 @@ impl ParserState {
             self.parse_state = ParseState::Opcode;
             return Ok(Some(Vec::new()));
         }
+        self.collection_scan = None;
         let key = self.saved_key.clone();
         match self.load_object(value_type, &key)? {
             Some(mut commands) => {
@@ -615,23 +618,17 @@ impl ParserState {
 
     // Calculate the total size needed for a value (including all nested data)
     // Returns None if we don't have enough data to determine the size
-    fn calculate_value_size(&self, value_type: u8, offset: usize) -> Result<Option<usize>, String> {
+    fn calculate_value_size(
+        &mut self,
+        value_type: u8,
+        offset: usize,
+    ) -> Result<Option<usize>, String> {
         match value_type {
             RDB_TYPE_STREAM | RDB_TYPE_STREAM_2 | RDB_TYPE_STREAM_3 => {
                 self.stream_size(value_type, offset)
             }
             RDB_TYPE_MODULE_2 => self.module_size(offset, false),
             RDB_TYPE_PATH_HASH => self.path_hash_size(offset),
-            RDB_TYPE_HASH_METADATA => {
-                let mut pos = offset;
-                peek_raw!(self, pos, 8); // minimum field expiry
-                for _ in 0..peek_len!(self, pos) {
-                    peek_len!(self, pos); // relative field TTL
-                    peek_str!(self, pos); // field
-                    peek_str!(self, pos); // value
-                }
-                Ok(Some(pos - offset))
-            }
             RDB_TYPE_HASH_LISTPACK_EX => {
                 let mut pos = offset;
                 peek_raw!(self, pos, 8); // minimum field expiry
@@ -642,89 +639,6 @@ impl ParserState {
                 // Just need the string data
                 self.calculate_string_size(offset)
             }
-            RDB_TYPE_ZSET_2 => {
-                // Length + N * (string + 8 bytes for double)
-                let (count, len_bytes) = match self.peek_length_at(offset)? {
-                    Some(v) => v,
-                    None => return Ok(None),
-                };
-                let mut total = len_bytes;
-                let mut current_offset = offset + len_bytes;
-
-                for _ in 0..count {
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
-                    }
-                    total += 8; // 8 bytes for f64
-                    current_offset += 8;
-                }
-                Ok(Some(total))
-            }
-            RDB_TYPE_LIST | RDB_TYPE_SET | RDB_TYPE_HASH => {
-                // Length + N * (field string + value string)
-                let (count, len_bytes) = match self.peek_length_at(offset)? {
-                    Some(v) => v,
-                    None => return Ok(None),
-                };
-                let mut total = len_bytes;
-                let mut current_offset = offset + len_bytes;
-
-                for _ in 0..count {
-                    // Field
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
-                    }
-                    if value_type != RDB_TYPE_HASH {
-                        continue;
-                    }
-                    // Hash value
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
-                    }
-                }
-                Ok(Some(total))
-            }
-            // For encoded types (ziplist, listpack, etc.), the data is in a single string
-            RDB_TYPE_LIST_QUICKLIST_2 => {
-                // Length + N strings (each string is a listpack/ziplist)
-                let (count, len_bytes) = match self.peek_length_at(offset)? {
-                    Some(v) => v,
-                    None => return Ok(None),
-                };
-                let mut total = len_bytes;
-                let mut current_offset = offset + len_bytes;
-
-                for _i in 0..count {
-                    // For quicklist_2, there's a 1-byte container type before each string
-                    if current_offset < self.buffer.len() {
-                        total += 1;
-                        current_offset += 1;
-                    } else {
-                        return Ok(None);
-                    }
-
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
-                    }
-                }
-                Ok(Some(total))
-            }
             RDB_TYPE_HASH_LISTPACK
             | RDB_TYPE_SET_INTSET
             | RDB_TYPE_SET_LISTPACK
@@ -732,36 +646,45 @@ impl ParserState {
                 // These are all stored as a single string
                 self.calculate_string_size(offset)
             }
-            RDB_TYPE_HASH_2 => {
-                // Length-encoded count + (field + value + 8-byte expiry) * count
-                let (count, len_bytes) = match self.peek_length_at(offset)? {
-                    Some(v) => v,
-                    None => return Ok(None),
+            RDB_TYPE_LIST
+            | RDB_TYPE_SET
+            | RDB_TYPE_HASH
+            | RDB_TYPE_HASH_METADATA
+            | RDB_TYPE_HASH_2
+            | RDB_TYPE_ZSET_2
+            | RDB_TYPE_LIST_QUICKLIST_2 => {
+                let (mut remaining, mut pos) = match self.collection_scan {
+                    Some(scan) => scan,
+                    None => {
+                        let mut pos = offset;
+                        if value_type == RDB_TYPE_HASH_METADATA {
+                            peek_raw!(self, pos, 8);
+                        }
+                        let count = peek_len!(self, pos);
+                        (count, pos)
+                    }
                 };
-                let mut total = len_bytes;
-                let mut current_offset = offset + len_bytes;
-                for _ in 0..count {
-                    // Field
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
+                while remaining > 0 {
+                    self.collection_scan = Some((remaining, pos));
+                    if value_type == RDB_TYPE_HASH_METADATA {
+                        peek_len!(self, pos);
+                    } else if value_type == RDB_TYPE_LIST_QUICKLIST_2 {
+                        peek_raw!(self, pos, 1);
                     }
-                    // Value
-                    match self.calculate_string_size(current_offset)? {
-                        Some(size) => {
-                            total += size;
-                            current_offset += size;
-                        }
-                        None => return Ok(None),
+                    peek_str!(self, pos);
+                    if matches!(
+                        value_type,
+                        RDB_TYPE_HASH | RDB_TYPE_HASH_METADATA | RDB_TYPE_HASH_2
+                    ) {
+                        peek_str!(self, pos);
                     }
-                    // 8-byte expiry
-                    total += 8;
-                    current_offset += 8;
+                    if matches!(value_type, RDB_TYPE_HASH_2 | RDB_TYPE_ZSET_2) {
+                        peek_raw!(self, pos, 8);
+                    }
+                    remaining -= 1;
                 }
-                Ok(Some(total))
+                self.collection_scan = Some((0, pos));
+                Ok(Some(pos - offset))
             }
             _ => {
                 // Unknown type - cannot determine size
@@ -958,7 +881,7 @@ impl ParserState {
                     }
                     self.buffer_advance(peek_cursor);
                     let compressed = self.buffer.split_to(clen as usize);
-                    let decompressed = lzf_decompress(&compressed, ulen as usize)?;
+                    let decompressed = crate::lzf::lzf_decompress(&compressed, ulen as usize)?;
                     log::debug!(
                         "load_string, RDB_ENC_LZF, decompressed: {}",
                         String::from_utf8_lossy(&decompressed)
@@ -1540,38 +1463,6 @@ fn checked_string_size(header: usize, length: u64) -> Result<usize, String> {
         .ok_or_else(|| "invalid_string_length".into())
 }
 
-fn lzf_decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    extern "C" {
-        fn lzf_decompress(
-            in_data: *const u8,
-            in_len: libc::c_uint,
-            out_data: *mut u8,
-            out_len: libc::c_uint,
-        ) -> libc::c_uint;
-    }
-
-    let mut output = vec![0u8; expected_len];
-
-    unsafe {
-        let result = lzf_decompress(
-            compressed.as_ptr(),
-            compressed.len() as libc::c_uint,
-            output.as_mut_ptr(),
-            expected_len as libc::c_uint,
-        );
-
-        if result == 0 {
-            return Err("lzf_decompression_failed".to_string());
-        }
-
-        if result as usize != expected_len {
-            return Err("lzf_size_mismatch".to_string());
-        }
-    }
-
-    Ok(output)
-}
-
 // Helper function to convert binary to float safely
 fn binary_to_float_safe(bin: &[u8]) -> f64 {
     // Try to parse as float
@@ -1861,7 +1752,7 @@ fn create_parser(env: Env) -> ResourceArc<RDBParser> {
     ResourceArc::new(RDBParser::new(env.pid()))
 }
 
-#[rustler::nif(name = "rdb_data")]
+#[rustler::nif(name = "rdb_data", schedule = "DirtyCpu")]
 fn feed_data<'a>(env: Env<'a>, parser: ResourceArc<RDBParser>, data: Binary) -> Term<'a> {
     if parser.pid != env.pid() {
         return (atoms::error(), "parser_not_owned".to_string()).encode(env);

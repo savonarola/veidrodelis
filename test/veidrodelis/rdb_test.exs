@@ -419,6 +419,38 @@ defmodule Vdr.RedisStream.RDBTest do
   end
 
   describe "large entries" do
+    @tag :slow
+    @tag timeout: 180_000
+    test "replicates two-million-element lists from snapshot and stream", %{valkey: redis} do
+      write_list = fn key ->
+        for batch <- 1..40 do
+          elements = List.duplicate(Integer.to_string(batch), 50_000)
+
+          assert Redix.command!(redis, ["RPUSH", key | elements], timeout: 30_000) ==
+                   batch * 50_000
+        end
+      end
+
+      write_list.("large:snapshot")
+      id = :large_list_projection
+      {:ok, _} = Veidrodelis.start_link([id: id] ++ @valkey)
+
+      assert_within 60_000 do
+        assert {:ok, 2_000_000} = Veidrodelis.llen(id, 0, "large:snapshot")
+      end
+
+      write_list.("large:stream")
+
+      assert_within 60_000 do
+        assert {:ok, 2_000_000} = Veidrodelis.llen(id, 0, "large:stream")
+      end
+
+      for key <- ["large:snapshot", "large:stream"], index <- [0, 49_999, 50_000, -1] do
+        assert {:ok, [Redix.command!(redis, ["LINDEX", key, index])]} ==
+                 Veidrodelis.lrange(id, 0, key, index, index)
+      end
+    end
+
     @tag timeout: 120_000
     test "replicates large keys, values and collections from snapshot and stream", %{
       valkey: valkey
@@ -646,6 +678,22 @@ defmodule Vdr.RedisStream.RDBTest do
   end
 
   describe "RDB parser opcodes and implementation-specific types" do
+    test "rejects newer Redis snapshot versions" do
+      assert {:error, "unsupported_redis_rdb_version"} = parse_rdb(rdb("REDIS0013", []))
+    end
+
+    test "reports invalid LZF runs and short output" do
+      for {compressed, size, error} <- [
+            {<<1, ?a>>, 2, "lzf_decompression_failed"},
+            {<<32, 0>>, 3, "lzf_decompression_failed"},
+            {<<0, ?a, 32, 0>>, 2, "lzf_decompression_failed"},
+            {<<0, ?a>>, 2, "lzf_size_mismatch"}
+          ] do
+        body = [<<0>>, rdb_str("k"), <<0xC3, byte_size(compressed), size>>, compressed]
+        assert {:error, ^error} = parse_rdb(rdb("REDIS0012", body))
+      end
+    end
+
     test "skips LRU idle time and LFU frequency before a key" do
       body = [
         [<<248, 0x40, 0x10>>, rdb_set("lru", "1")],

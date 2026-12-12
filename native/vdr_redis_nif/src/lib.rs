@@ -1,4 +1,5 @@
 mod atoms;
+mod lzf;
 pub mod rdb;
 pub mod replica;
 
