@@ -6,6 +6,7 @@ rustler::atoms! {
     mset,
     msetex,
     del,
+    unlink,
     copy,
     pexpireat,
     persist,

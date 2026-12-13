@@ -914,7 +914,8 @@ fn handle_hsetnx<'a>(
     ) else {
         return Err("HSETNX requires 3 arguments: key, field, and value must be binaries");
     };
-    inner.hsetnx(db, key.as_slice(), field.as_slice(), value.as_slice())
+    inner.hsetnx(db, key.as_slice(), field.as_slice(), value.as_slice())?;
+    Ok(())
 }
 
 fn handle_hincrby<'a>(

@@ -480,10 +480,7 @@ pub fn apply(s: &mut StorageInner, db: u64, op: &str, args: &[Arg]) -> Result<Re
         }
         ("hsetnx", [k, f, v]) => {
             let (k, f, v) = (k.bytes()?, f.bytes()?, v.bytes()?);
-            if s.hexists(db, k, f)? {
-                return Ok(Bool(false));
-            }
-            s.hsetnx(db, k, f, v)?;
+            return Ok(Bool(s.hsetnx(db, k, f, v)?));
         }
         ("hincrbyfloat", [k, f, delta]) => {
             let (k, f, delta) = (k.bytes()?, f.bytes()?, delta.score()?);

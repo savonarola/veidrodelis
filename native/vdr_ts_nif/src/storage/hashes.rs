@@ -323,7 +323,7 @@ impl StorageInner {
         key: &[u8],
         field: &[u8],
         value: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let db_map = self.map.entry(db).or_default();
 
         // Check if key exists and validate type
@@ -344,11 +344,11 @@ impl StorageInner {
         };
 
         // Only set if field doesn't exist
-        if !hash.contains_key(field) {
-            hash.insert(Bytes::new(field), Bytes::new(value));
+        if hash.contains_key(field) {
+            return Ok(false);
         }
-
-        Ok(())
+        hash.insert(Bytes::new(field), Bytes::new(value));
+        Ok(true)
     }
 
     /// Increment integer field value in hash.

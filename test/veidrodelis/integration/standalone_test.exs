@@ -60,6 +60,27 @@ defmodule Veidrodelis.StandaloneTest do
     assert results == Enum.map(3..102, &{:ok, &1})
   end
 
+  test "single-item writes preserve results when a later command requires fallback", %{s: s} do
+    commands = [
+      {:decr, "n"},
+      {:decrby, "n", -3},
+      {:hsetnx, "h", "f", "1"},
+      {:hsetnx, "h", "f", "2"},
+      {:hdel, "h", ["f"]},
+      {:sadd, "s", ["m"]},
+      {:srem, "s", ["m"]},
+      {:unlink, "h"}
+    ]
+
+    expected = Enum.map([-1, 2, true, false, 1, 1, 1, 0], &{:ok, &1})
+    assert {:ok, ^expected} = V.write_tx(s, 0, commands)
+
+    fallback = commands ++ [{:sadd, "s", ["a", "b"]}, {:decrby, "n", -9_223_372_036_854_775_808}]
+    assert {:ok, results} = V.write_tx(s, 1, fallback)
+    assert results == expected ++ [{:ok, 2}, {:error, "decrement would overflow"}]
+    assert {:ok, "2"} = V.get(s, 1, "n")
+  end
+
   test "compiled scripts read their writes only under write_tx", %{s: s} do
     {:ok, script} =
       V.lua_load(s, """

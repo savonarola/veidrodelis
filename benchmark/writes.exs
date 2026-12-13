@@ -77,6 +77,16 @@ defmodule Writes do
     total = :ets.lookup_element(table, "n", 2) + batch * calls(div(ops, batch))
     {:ok, count} = V.get(store, 0, "n")
     ^total = String.to_integer(count)
+
+    measure("V decr", ops, 1, {nil}, fn _ -> {:ok, _} = V.decr(store, 0, "n") end)
+
+    measure("V hsetnx (existing)", ops, 1, {nil}, fn _ ->
+      {:ok, _} = V.hsetnx(store, 0, "h", "f", value)
+    end)
+
+    measure("V sadd (existing)", ops, 1, {nil}, fn _ ->
+      {:ok, _} = V.sadd(store, 0, "s", ["m"])
+    end)
   end
 
   defp integer(name, default), do: String.to_integer(System.get_env(name, to_string(default)))
