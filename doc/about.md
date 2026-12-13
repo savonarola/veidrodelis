@@ -1,15 +1,45 @@
 # Veidrodelis
 
-Veidrodelis keeps a local, read-only replica of your Redis or Valkey data (strings, lists, sets, sorted sets, hashes)
-inside the Erlang/Elixir node so your application can write through a standard client (for example, Redix) and read from a fast, in-process projection using the `Veidrodelis` module.
+Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside an Erlang/Elixir node.
 
-On Valkey 9.2 and later, Veidrodelis replicates `MOVE key db REPLACE`, including overwriting an existing key in the destination database. It also projects writes from `DELEX`, `INCREX`, and `SET … IFNE`. If you use a write-command ACL allowlist, add `+delex` and `+increx` on Valkey servers that support them.
+Use `Veidrodelis.standalone_storage/0` if the data belongs to one node. If several nodes need a local copy of data stored in Valkey, start a replica on each node with `Veidrodelis.start_link/1`. Both use the same read functions.
 
-## When to use Veidrodelis
+## Standalone storage
 
-Use Veidrodelis when:
+Suppose we want to look up a player's score by id and also find the ten highest scores. With ETS we would need to scan the table or maintain a second index. A sorted set already supports both operations:
 
-- the data lives in a Redis or Valkey primary;
+```elixir
+alias Veidrodelis, as: V
+
+{:ok, store} = V.standalone_storage()
+{:ok, 2} = V.zadd(store, 0, "scores", [{100, "alice"}, {120, "bob"}])
+{:ok, 130.0} = V.zincrby(store, 0, "scores", 30, "alice")
+{:ok, 130.0} = V.zscore(store, 0, "scores", "alice")
+{:ok, top_ten} = V.zlast(store, 0, "scores", 10)
+```
+
+The second argument is the database number. Processes on this node can share the handle. The VM releases the store when it collects the last reference. The data does not survive a node restart.
+
+Use `Veidrodelis.write_tx/3` to update several keys together:
+
+```elixir
+{:ok, [{:ok, 1}, {:ok, 1}]} = V.write_tx(store, 0, [
+  {:hset, "names", "carol", "Carol"},
+  {:zadd, "scores", [{0, "carol"}]}
+])
+```
+
+If a write depends on an earlier read, pass a Lua script instead of a command list. Other processes cannot access the store during the transaction. An error stops a script but does not stop a command list. Earlier writes remain in the store in either case.
+
+Run `mix do compile --force + run benchmark/writes.exs` to compare standalone writes with ETS.
+
+## Replication
+
+### When to use Veidrodelis
+
+Consider a replica when:
+
+- the data lives in a Valkey primary;
 - the data changes moderately often;
 - many nodes read it very often and need each read to be fast;
 - reads may lag a little behind writes. A writer that needs its own write can wait until it is visible locally (see [Watches for sync writes](#7-watches-for-sync-writes)).
@@ -26,11 +56,11 @@ Each node keeps a full copy and reads it in-process, like ETS.
 | `:persistent_term` | local | all, loaded by your code | yes; each update triggers a global GC |
 | **Veidrodelis** | **local** | **all** | **yes, by replication lag** |
 
-Do not use Veidrodelis when:
+Avoid replication when:
 
 - the data does not fit in each node twice (a full resync holds two copies);
 - requests read only a small part of a large dataset. Use client-side caching instead;
-- you use Redis Cluster or a service that blocks `SYNC`/`PSYNC`.
+- the data is sharded across a Valkey cluster or the service blocks `SYNC`/`PSYNC`.
 
 ### Measurements
 
@@ -59,6 +89,8 @@ across all readers. A list counts as one call. The ETS loop does not provide
 an atomic snapshot across keys.
 
 ### Consistency and deployment limits
+
+Veidrodelis uses the Redis replication protocol. On Valkey 9.2 and later, it replicates `MOVE key db REPLACE`, including overwriting an existing key in the destination database. It also projects writes from `DELEX`, `INCREX`, and `SET … IFNE`. If you use a write-command ACL allowlist, add `+delex` and `+increx` on Valkey servers that support them.
 
 Replication preserves the write order on a node. Different nodes can observe different offsets at the same moment. A full snapshot from a lagging upstream replica can move the visible state backwards. Allow memory for both the old and new datasets during a full resync.
 
@@ -102,7 +134,7 @@ discover and connect to the current primary or replica server.
 
 ### 3. Transactional writes
 
-Redis and Valkey wrap multi-write transactions, scripts and functions in `MULTI` and `EXEC` in the replication stream. Veidrodelis buffers the writes and commits them under one storage lock when `EXEC` arrives.
+Valkey wraps multi-write transactions, scripts and functions in `MULTI` and `EXEC` in the replication stream. Veidrodelis buffers the writes and commits them under one storage lock when `EXEC` arrives.
 
 Single writes need no wrapper. Valkey also omits a wrapper for writes from directly invoked commands marked `CMD_TOUCHES_ARBITRARY_KEYS` (`SCAN` and `RANDOMKEY` in Valkey 9). Expiry and eviction can propagate individual deletions outside a client transaction.
 
@@ -206,7 +238,7 @@ assert_receive {^ref, %Vdr.WatchEvent.Update{command: {:set, "user:123:name", _}
 
 ### 7. Watches for sync writes
 
-Wathches may be used to make "synchronous" writes, i.e, to make a write to Redis and wait till it is visible locally.
+Use a watch to wait until a write to Valkey is visible locally.
 
 ```elixir
 
@@ -227,7 +259,7 @@ Wathches may be used to make "synchronous" writes, i.e, to make a write to Redis
 
 #...
 
-# We want to issue a `["LPUSH", "events", "myevent"]` command into Redis
+# We want to issue an `LPUSH` command to Valkey
 # and block until the command is replicated to the local Veidrodelis instance.
 # Here is a way to do it.
 
@@ -236,7 +268,7 @@ ref = make_ref()
 :ok = Veidrodelis.watch(vdr_id(), 0, "events_version", ref)
 
 # 2. Issue the command in a multi transaction together with version increment
-["OK", "QUEUED", "QUEUED", [_, version]] = Redix.pipeline!(redis, [
+["OK", "QUEUED", "QUEUED", [_, version]] = Redix.pipeline!(rdx, [
   ["MULTI"],
   ["LPUSH", "events", "myevent"],
   ["INCR", "events_version"],

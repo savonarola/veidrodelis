@@ -14,7 +14,7 @@ defmodule Veidrodelis.MixProject do
       version: @version,
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      description: "In-memory projection of Redis/Valkey data",
+      description: "In-process storage for Elixir, standalone or as a Valkey replica",
       deps: deps(),
       erlc_paths: ["src"],
       compilers: Mix.compilers(),

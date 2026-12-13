@@ -1,21 +1,25 @@
 defmodule Veidrodelis do
   @moduledoc """
-  This is the main module for managing in-process replicas of Redis/Valkey data.
+  In-process storage for strings, hashes, lists, sets and sorted sets.
 
-  This module provides a simple interface for starting/stopping/inspecting replica instances,
-  as well as commands for accessing the replicated data.
+  Use the same read functions and `read_tx/3` with a standalone store or a replica.
 
-  Use `standalone_storage/1` for a writable local store. Pass its handle to the
-  read functions, individual write functions or `write_tx/3`. Replicas accept
-  reads only through this API.
+  ## Standalone storage
 
-  Veidrodelis instance is a single GenServer process that connects to Redis/Valkey, fetches
-  the data via replication protocol and builds an in-memory projection of the data.
+  Use `standalone_storage/1` to create a writable store. Share the handle with
+  other processes on the node. Use `write_tx/3` to group several writes.
 
-  The process is registered under global id which is used for reading the replicated
-  data without calls to the replicating GenServer.
+  ```elixir
+  {:ok, store} = Veidrodelis.standalone_storage()
+  {:ok, 1} = Veidrodelis.incr(store, 0, "counter")
+  {:ok, "1"} = Veidrodelis.get(store, 0, "counter")
+  ```
 
-  ## Sample Usage
+  ## Replication
+
+  Use `start_link/1` to replicate data from Valkey. Write to the primary and
+  pass the replica id to the read functions. Reads access the local projection
+  directly, without calling the replication GenServer.
 
   ```elixir
     # Start a Veidrodelis instance
@@ -25,11 +29,11 @@ defmodule Veidrodelis do
       port: 6379
     )
 
-    # Query data using accessor functions
+    # Read locally once the initial snapshot has loaded
     {:ok, value} = Veidrodelis.get(:my_instance, 0, "mykey")
     {:ok, len} = Veidrodelis.llen(:my_instance, 0, "mylist")
 
-    # Read ransacitons
+    # Read transactions
     {:ok, [{:ok, debit}, {:ok, credit}]} = Veidrodelis.read_tx(:my_instance, 0, [
       {:get, "account:123:debit"},
       {:get, "account:123:credit"}
@@ -357,21 +361,21 @@ defmodule Veidrodelis do
   def handle(id), do: Vdr.Registry.read_handle(id)
 
   @doc """
-  Starts a Veidrodelis instance that connects to Redis and processes replication stream.
+  Starts a replica that connects to Valkey and processes the replication stream.
 
   ## Options
 
     * `:id` - Veidrodelis instance ID, required
-    * `:host` - Redis host (default: "localhost"). Cannot be used with `:sentinel`.
-    * `:port` - Redis port (default: 6379). Cannot be used with `:sentinel`.
+    * `:host` - Valkey host (default: "localhost"). Cannot be used with `:sentinel`.
+    * `:port` - Valkey port (default: 6379). Cannot be used with `:sentinel`.
     * `:sentinel` - Sentinel configuration (keyword list). Cannot be used with `:host`/`:port`.
       * `:sentinels` - List of sentinel nodes (required), each with `:host` and `:port`
       * `:group` - Name of the primary group in sentinel (required)
       * `:role` - Server role to discover: `:primary` or `:replica` (default: `:primary`)
       * `:connect_opts` - Redix connection options for sentinel connections (optional)
-      * `:replica_connect_opts` - Redix connection options for discovered Redis server (optional)
-    * `:username` - Redis username for ACL authentication (default: nil). Only for direct connections.
-    * `:password` - Redis password (default: nil). Only for direct connections.
+      * `:replica_connect_opts` - Redix connection options for the discovered server (optional)
+    * `:username` - Valkey username for ACL authentication (default: nil). Only for direct connections.
+    * `:password` - Valkey password (default: nil). Only for direct connections.
     * `:ssl` - Use SSL/TLS (default: false). Only for direct connections.
     * `:ssl_opts` - SSL options (default: []). Only for direct connections.
     * `:on_write_error` - `:resync` (default) requests a full snapshot on a replicated write error.
@@ -420,7 +424,7 @@ defmodule Veidrodelis do
       role: :primary,
       # Optional: Connection options for sentinel
       connect_opts: [timeout: 1000],
-      # Optional: Connection options for Redis server
+      # Optional: Connection options for the Valkey server
       replica_connect_opts: [password: "redis_password", ssl: true]
     ]
   ]
@@ -460,7 +464,7 @@ defmodule Veidrodelis do
   end
 
   @doc """
-  Gets the host and port of the currently connected Redis server.
+  Gets the host and port of the currently connected Valkey server.
 
   Returns the actual host and port that the Veidrodelis instance is connected to.
   For sentinel-based connections, this returns the discovered server address.
