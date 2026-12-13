@@ -18,7 +18,7 @@ defmodule PointReads do
       do: raise(ArgumentError, "invalid workload")
 
     value = :binary.copy("x", integer("BYTES", 16))
-    storage = TS.create()
+    {:ok, {Vdr.Store, storage} = store} = Veidrodelis.standalone_storage()
     table = :ets.new(:reads, [:set, read_concurrency: true])
     start = System.monotonic_time(:millisecond)
 
@@ -72,7 +72,7 @@ defmodule PointReads do
       |> List.to_tuple()
 
     {:ok, handle} = Veidrodelis.handle(:bench)
-    targets = [{"ID", :bench}, {"handle", handle}]
+    targets = [{"standalone", store}, {"ID", :bench}, {"handle", handle}]
     ets_get = fn {k, _, _} -> {:ok, :ets.lookup_element(table, k, 2, nil)} end
     ets_hget = fn {_, k, f} -> {:ok, :ets.lookup_element(table, {k, f}, 2, nil)} end
 

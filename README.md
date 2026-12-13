@@ -408,15 +408,50 @@ With `role: :replica`, a few Valkey replicas can serve many application nodes, r
 
 ## Benchmarks
 
-To compare standalone writes with ETS, run:
+We compared a standalone store with an ETS `:set` on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). Both benchmarks use 100,000 keys and 16-byte values. The numbers below are medians of five runs.
+
+### Local reads
+
+Throughput in **millions of calls per second**, summed over all readers. A reader is an Elixir process. A batch of eight reads counts as one call.
+
+| Operation | Store | 1 reader | 4 readers | 8 readers |
+|---|---|---:|---:|---:|
+| `get` | ETS | 6.79 | 24.06 | 45.85 |
+| | Veidrodelis | 5.49 | 14.35 | 16.19 |
+| `hget` | ETS | 6.10 | 22.39 | 38.02 |
+| | Veidrodelis | 4.36 | 13.23 | 16.69 |
+| `hmget` (8 fields) | ETS | 0.60 | 2.89 | 5.06 |
+| | Veidrodelis | 1.36 | 4.68 | 7.87 |
+| `read_tx` (8 keys) | ETS | 0.69 | 3.76 | 6.42 |
+| | Veidrodelis | 1.10 | 3.25 | 5.68 |
+
+ETS scales better for single-key lookups in this test. For hashes we store each field under `{key, field}` in ETS. Reading eight fields takes eight `:ets.lookup_element/4` calls or one `Veidrodelis.hmget/4` call.
+
+### Local writes
+
+Time in **nanoseconds per update** with one writer. `set` replaces existing values. All increments update the same counter.
+
+| Operation | ETS | Veidrodelis |
+|---|---:|---:|
+| `set` | 149 | 138 |
+| `incr` | 85 | 100 |
+| 8 × `set` | 84 (list) / 150 (loop) | 134 |
+| 8 × `incr` | 19 (list) / 85 (loop) | 86 |
+
+For batches, ETS accepts a list of objects in `:ets.insert/2` or a list of updates to one object in `:ets.update_counter/3`. Both were faster than `write_tx/3` here. With `write_tx/3` you can also mix operations on different keys. A loop of individual ETS calls does not make the batch atomic.
+
+### Running the benchmarks
+
+Run from the project directory with the default settings. The first command builds the NIFs in release mode.
 
 ```sh
-mix do compile --force + run benchmark/writes.exs
+mix do compile --force + run benchmark/point_reads.exs
+mix run benchmark/writes.exs
 ```
 
-Set `BATCH` to change the number of updates per transaction. The benchmark measures individual writes, batches and Lua scripts. A loop of ETS calls does not give other processes an atomic view of the batch.
+The [read benchmark](benchmark/point_reads.exs) reports one run at a time. Use the `standalone` rows for the comparison above. The [write benchmark](benchmark/writes.exs) reports the median of five runs. Set `BATCH` to change the batch size in either benchmark.
 
-For reads, see [measurements and instructions](doc/about.md#measurements) for comparing Veidrodelis with ETS, a local Valkey replica and a direct connection to the primary.
+For replication, see [read latency compared with a local Valkey replica and a direct connection to the primary](doc/about.md#measurements).
 
 ## Project name
 
