@@ -3,8 +3,8 @@
 set -xe
 
 export MIX_ENV=test
-# enable trace logging to get full coverage
-export RUST_LOG=trace
+# Large snapshots emit a trace line for each element.
+export RUST_LOG="${RUST_LOG:-warn}"
 
 if [ "$1" == "slow" ]; then
     SLOW_TAG="--include slow"

@@ -44,6 +44,7 @@ openssl x509 -req -days $DAYS \
   -CA ca-cert.pem \
   -CAkey ca-key.pem \
   -CAcreateserial \
+  -extfile <(echo 'subjectAltName=DNS:localhost') \
   -out server-cert.pem
 echo "✓ Server certificate generated: server-cert.pem"
 echo "✓ Server private key generated: server-key.pem"
