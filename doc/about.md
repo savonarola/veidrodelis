@@ -1,8 +1,8 @@
 # Veidrodelis
 
-Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside an Erlang/Elixir node.
+Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
 
-Use `Veidrodelis.standalone_storage/0` if the data belongs to one node. If several nodes need a local copy of data stored in Valkey, start a replica on each node with `Veidrodelis.start_link/1`. Both use the same read functions.
+Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. If several VMs need a local copy of data stored in Valkey, start a replica in each VM with `Veidrodelis.start_link/1`. Both use the same read functions.
 
 ## Standalone storage
 
@@ -18,7 +18,7 @@ alias Veidrodelis, as: V
 {:ok, top_ten} = V.zlast(store, 0, "scores", 10)
 ```
 
-The second argument is the database number. Processes on this node can share the handle. The VM releases the store when it collects the last reference. The data does not survive a node restart.
+The second argument is the database number. You can pass the handle to other Elixir processes in the same BEAM VM. Two VMs on the same host cannot share a standalone store. The VM releases the store when it collects the last reference. The data does not survive a VM restart.
 
 Use `Veidrodelis.write_tx/3` to update several keys together:
 
@@ -161,7 +161,7 @@ instead of the instance ID to skip the ETS registry lookup.
 {:ok, results} = Veidrodelis.read_tx(handle, 0, [{:get, "status"}, {:hlen, "user"}])
 ```
 
-Processes on the same node can share a handle. It follows snapshot swaps and
+Elixir processes in the same BEAM VM can share a handle. It follows snapshot swaps and
 new projections registered under the same ID. Reads return `{:error, :not_connected}`
 while the ID has no owner and `{:error, :not_ready}` before the first snapshot.
 During a normal full resync, reads continue to use the previous snapshot.

@@ -9,12 +9,12 @@
 
 **In-process storage for Elixir**
 
-Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside an Erlang/Elixir node.
+Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
 
 There are two ways to use it:
 
-- [Standalone](#standalone-storage). Processes on the same node share a store, much as they would share an ETS table. They can read and write several keys in one transaction.
-- [As a replica](#replication). If the data already lives in Valkey, each application node can keep a local copy. You write to Valkey as usual and read from Veidrodelis without a network round trip.
+- [Standalone](#standalone-storage). Create a store and pass its handle to other Elixir processes in the same BEAM VM. They can read and write several keys in one transaction.
+- [As a replica](#replication). If the data already lives in Valkey, each BEAM VM can keep a local copy. You write to Valkey as usual and read from Veidrodelis without a network round trip.
 
 <img src="doc/veidrodelis.png" alt="Standalone: the application reads and writes locally. Replica: the application writes to Valkey via Redix and reads from a local copy maintained by Veidrodelis." width="100%">
 
@@ -52,13 +52,15 @@ alias Veidrodelis, as: V
 {:ok, top_ten} = V.zlast(store, 0, "scores", 10)
 ```
 
-The second argument (`0`) is the database number. You can pass `store` to any process on the node. The store lasts until the VM collects the last reference to it. There is no server to start and the data does not survive a node restart.
+The second argument (`0`) is the database number. Like an ETS table, a standalone store is local to one BEAM VM. Two VMs on the same host cannot share it.
+
+The VM releases the store when it collects the last reference to it. The data does not survive a VM restart.
 
 ETS can store arbitrary Erlang terms. Veidrodelis uses binary keys and values.
 
 ## Replication
 
-Now suppose the game runs on several nodes and players on all nodes share the same ranking. We can keep the scores in Valkey and run Veidrodelis on each node.
+Now suppose the game runs in several BEAM VMs and all players share the same ranking. We can keep the scores in Valkey and run a Veidrodelis replica in each VM.
 
 Veidrodelis connects to Valkey using the Redis replication protocol. It loads the initial snapshot (RDB) and applies subsequent writes in the order they arrive. We call this local copy a *projection*.
 
@@ -81,7 +83,7 @@ After the initial snapshot has loaded (`V.get_replication_state(vdr) == :streami
 
 Replication is asynchronous. A successful `ZINCRBY` tells us that Valkey has updated the score. A local read may still return the old score. If you need to see your own write, [register a watch before writing](doc/about.md#7-watches-for-sync-writes).
 
-This works well when reads are much more frequent than writes. Each node needs enough memory for the whole dataset, and temporarily for two copies during a full resync. [Compare this with other ways to serve reads](doc/about.md#when-to-use-veidrodelis).
+This works well when reads are much more frequent than writes. Each replica needs enough memory for the whole dataset, and temporarily for two copies during a full resync. [Compare this with other ways to serve reads](doc/about.md#when-to-use-veidrodelis).
 
 ## Writing to a standalone store
 

@@ -7,7 +7,7 @@ defmodule Veidrodelis do
   ## Standalone storage
 
   Use `standalone_storage/1` to create a writable store. Share the handle with
-  other processes on the node. Use `write_tx/3` to group several writes.
+  other Elixir processes in the same BEAM VM. Use `write_tx/3` to group several writes.
 
   ```elixir
   {:ok, store} = Veidrodelis.standalone_storage()
@@ -92,8 +92,8 @@ defmodule Veidrodelis do
   @doc """
   Creates a local store without a replication connection.
 
-  Pass the handle to any read or write function. Processes on this node can
-  share it. The VM releases the store when the last reference is collected.
+  Pass the handle to any read or write function. Elixir processes in the same
+  BEAM VM can share it. The VM releases the store when it collects the last reference.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
 
   Keys and hash fields do not expire. Use `del/3` or `hdel/4` to remove them.
