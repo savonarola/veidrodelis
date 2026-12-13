@@ -24,17 +24,17 @@ In both cases you use the same [read functions](#read-operations). You can also 
 
 ## Installation
 
-Standalone storage is not yet in the Hex release. To try both examples, add the following dependency to `mix.exs`:
+Add Veidrodelis to the dependencies in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:veidrodelis, github: "savonarola/veidrodelis", ref: "ea5587d64df3"}
+    {:veidrodelis, "~> 0.2.0"}
   ]
 end
 ```
 
-For replication alone you can use `{:veidrodelis, "~> 0.1.10"}`. Add `{:redix, "~> 1.5"}` if you use Sentinel or want to write to Valkey using Redix.
+Add `{:redix, "~> 1.5"}` if you use Sentinel or want to write to Valkey using Redix.
 
 ## Standalone storage
 
