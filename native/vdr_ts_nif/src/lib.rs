@@ -1,5 +1,6 @@
 mod atoms;
 mod handle;
+mod matcher;
 mod mutations;
 mod read_commands;
 mod standalone;
@@ -273,6 +274,18 @@ fn lua_table_to_term<'a>(
 ) -> Result<rustler::Term<'a>, String> {
     // Check if it's a list (sequential integer keys starting from 1)
     let len = table.raw_len();
+
+    if len == 0
+        && table.is_empty()
+        && table.metatable().is_some_and(|meta| {
+            matches!(
+                meta.raw_get::<mlua::Value>("__vdr_array"),
+                Ok(mlua::Value::Boolean(true))
+            )
+        })
+    {
+        return Ok(rustler::Term::list_new_empty(env));
+    }
 
     if len > 0 {
         // Try to read as array (1-indexed)

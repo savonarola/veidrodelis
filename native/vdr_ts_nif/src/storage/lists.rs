@@ -349,14 +349,11 @@ impl StorageInner {
             return Ok(Vec::new());
         };
 
-        let result: Vec<Bytes> = list
-            .iter()
-            .skip(start_pos)
-            .take(stop_pos - start_pos + 1)
-            .cloned()
-            .collect();
-
-        Ok(result)
+        // Seek to each match page without walking earlier pages again.
+        let mut focus = list.focus();
+        Ok((start_pos..=stop_pos)
+            .map(|index| focus.index(index).clone())
+            .collect())
     }
 
     /// Set the list element at index to value.

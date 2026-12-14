@@ -49,7 +49,8 @@ alias Veidrodelis, as: V
 {:ok, 2} = V.zadd(store, 0, "scores", [{100, "alice"}, {120, "bob"}])
 {:ok, 130.0} = V.zincrby(store, 0, "scores", 30, "alice")
 {:ok, 130.0} = V.zscore(store, 0, "scores", "alice")
-{:ok, top_ten} = V.zlast(store, 0, "scores", 10)
+{:ok, highest_scores} = V.zrange(store, 0, "scores", -10, -1)
+top_ten = Enum.reverse(highest_scores)
 ```
 
 The second argument (`0`) is the database number. Like an ETS table, a standalone store is local to one BEAM VM. Two VMs on the same host cannot share it.
@@ -78,7 +79,8 @@ After the initial snapshot has loaded (`V.get_replication_state(vdr) == :streami
 
 ```elixir
 {:ok, score} = V.zscore(:my_vdr_id, 0, "scores", "alice")
-{:ok, top_ten} = V.zlast(:my_vdr_id, 0, "scores", 10)
+{:ok, highest_scores} = V.zrange(:my_vdr_id, 0, "scores", -10, -1)
+top_ten = Enum.reverse(highest_scores)
 ```
 
 Replication is asynchronous. A successful `ZINCRBY` tells us that Valkey has updated the score. A local read may still return the old score. If you need to see your own write, [register a watch before writing](doc/about.md#7-watches-for-sync-writes).
@@ -202,17 +204,84 @@ The following functions work on both standalone stores and replicas:
 
 **String:** `get`
 
-**List:** `llen`, `lrange`
+**List:** `llen`, `lrange`, `lscan`
 
-**Set:** `smembers`, `scard`, `sismember`, `smismember`, `srandmember`, `sunion`, `sinter`, `sdiff`, `sintercard`, `sfirst`, `slast`, `snext`, `sprev`
+**Set:** `smembers`, `scard`, `sismember`, `smismember`, `srandmember`, `sunion`, `sinter`, `sdiff`, `sintercard`, `sscan`
 
-**Hash:** `hget`, `hmget`, `hgetall`, `hkeys`, `hvals`, `hlen`, `hexists`, `hstrlen`, `hrandfield`, `hfirst`, `hlast`, `hnext`, `hprev`
+**Hash:** `hget`, `hmget`, `hgetall`, `hkeys`, `hvals`, `hlen`, `hexists`, `hstrlen`, `hrandfield`, `hscan`
 
-**Sorted set:** `zscore`, `zcard`, `zrange`, `zrangebyscore`, `zrank`, `zrevrank`, `zcount`, `zfirst`, `zlast`, `znext`, `zprev`
+**Sorted set:** `zscore`, `zcard`, `zrange`, `zrangebyscore`, `zrank`, `zrevrank`, `zcount`, `zscan`
 
-Most names follow the corresponding Valkey commands. Veidrodelis also provides functions for iteration. For example, `zfirst/4` and `znext/5` let you traverse a sorted set a few members at a time.
+Use `scan` for database keys. The `first`, `next`, `last` and `prev` functions that take a store or replica id are deprecated. Use a scan cursor with `next/2` or `all/2`.
 
 Negative counts for `hrandfield` and `srandmember` request samples with replacement. A request for more than one million entries returns an error.
+
+### Scan cursors
+
+A scan creates an immutable cursor without reading the store. Read up to `n` results with `V.next(cursor, n)`. Continue with the returned cursor. `:done` marks the end. You can pass `:done` to `next` or `all` to get an empty result.
+
+```elixir
+cursor = V.scan(store, 0, prefix: "user:", direction: :desc)
+{:ok, first_page, rest} = V.next(cursor, 10)
+{:ok, remaining} = V.all(rest, limit: 100)
+```
+
+`V.all/2` returns all remaining results. `limit:` sets the number of entries examined per storage read. It defaults to 512. Between reads, writes can change the results. Use `V.all(cursor, limit: :infinity)` to read the remaining range atomically under one read lock. Writers wait for the read to finish. Both `next` and `all` return `{:error, reason}` on failure.
+
+Choose at most one filter: `prefix:`, `from:`, `match:` or `match_object:`. The default direction is `:asc`. Use `from: {:inclusive, key}` to include the starting key or `from: {:exclusive, key}` to skip it. With `direction: :desc`, the scan proceeds toward smaller keys.
+
+`hscan` returns `{field, value}` in field order. `lscan` uses zero-based list positions for `from:` and does not support `prefix:`.
+
+`zscan` returns `{member, score}` in member order by default. Set `order_by: :score` to use the score index. Members with equal scores sort by member bytes. `direction: :desc` reverses both orders. In score order, `from: {:exclusive, score}` skips all members at that score. Use `min_score:` and `max_score:` to set inclusive bounds in either direction.
+
+```elixir
+cursor = V.zscan(store, 0, "scores",
+  order_by: :score, direction: :desc, from: {:inclusive, 100.0})
+{:ok, rows, rest} = V.next(cursor, 10)
+
+# For members packed as {country, name}, return [name, score] in score order.
+V.zscan(store, 0, "country_scores", encoding: :tuple,
+  order_by: :score, min_score: 100, max_score: 200,
+  match: {{"uk", :"$1"}, :"$2"})
+|> V.all()
+```
+
+### Ordered tuples and matching
+
+Use `Vdr.Tuple.pack/1` to store nested tuples of binaries. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+
+```elixir
+alias Veidrodelis, as: V
+alias Vdr.Tuple, as: T
+
+{:ok, store} = V.standalone_storage()
+rows = [{"uk", "london", "alice"}, {"uk", "london", "bob"}, {"uk", "oxford", "chris"}]
+{:ok, 3} = V.sadd(store, 0, "users", Enum.map(rows, &T.pack/1))
+
+cursor = V.sscan(store, 0, "users", encoding: :tuple, prefix: {"uk", "london"})
+{:ok, [{"uk", "london", "alice"}], rest} = V.next(cursor, 1)
+{:ok, [{"uk", "london", "bob"}]} = V.all(rest)
+
+names = V.sscan(store, 0, "users", encoding: :tuple, match: {"uk", "london", :"$1"})
+{:ok, [["alice"], ["bob"]]} = V.all(names)
+
+oxford = V.sscan(store, 0, "users", encoding: :tuple, match_object: {:_, "oxford", :_})
+{:ok, [{"uk", "oxford", "chris"}]} = V.all(oxford)
+```
+
+`match:` returns bindings in variable number order. `match_object:` returns whole rows. Use `:_` to ignore a field. Repeat a variable to require equal values. A constant prefix narrows the scan of database keys, set members, hash fields or sorted set members. Lists always scan by position.
+
+Scans default to `encoding: :binary`. Use `encoding: :tuple` to query and return packed tuples. The collection name stays binary. Prefixes, member starting points and patterns must match the declared encoding. For example, `V.sscan(store, 0, "users", prefix: {"uk"})` raises `ArgumentError` before reading the store. A malformed stored tuple returns `{:error, :invalid_tuple}` when read.
+
+Use `{field_encoding, value_encoding}` for hashes. Each encoding is `:binary` or `:tuple`. The field encoding determines the type of the prefix and starting field.
+
+```elixir
+V.hset(store, 0, "orders", T.pack({"alice", "001"}), "paid")
+orders = V.hscan(store, 0, "orders",
+  encoding: {:tuple, :binary},
+  match: {{"alice", :"$1"}, "paid"})
+{:ok, [["001"]]} = V.all(orders)
+```
 
 ### Read transactions
 
@@ -242,7 +311,21 @@ return ts.hget('user:' .. owner_id, 'name')
 {:ok, owner_name} = V.read_tx(store, 0, script)
 ```
 
-We can also iterate over a sorted set in Lua. For example, count players with a non-zero score whose id starts with `guest:`:
+Lua cursors use the same filters as Elixir cursors. Use `ts.pack` to store a tuple as a binary and `ts.unpack` to read it as a Lua array. For example, if `orders` has packed `{customer, order_id}` fields and binary status values, this query returns the IDs of Alice's paid orders:
+
+```lua
+local orders = ts.hscan("orders", {
+  encoding = {"tuple", "binary"},
+  match = {{"alice", ts.var(1)}, "paid"}
+})
+return ts.all(orders)
+```
+
+Each match returns an array of bindings, such as `{"order-42"}`. Use `match_object` to return the entire field and value instead. Use `ts.any` to ignore a value. The strings `"_"` and `"$1"` match literally.
+
+To read one page, call `local rows, rest = ts.next(orders, 10)`. The original cursor stays valid. `rest` is `nil` when the scan ends. All pages in one script run in the same transaction.
+
+Sorted set cursors return `{member, score}`. The older `ts.zfirst` and `ts.znext` functions return `{score, member}`. For example, count players with a non-zero score whose id starts with `guest:`:
 
 ```elixir
 script = """

@@ -348,61 +348,15 @@ impl StorageInner {
         Ok(set.len())
     }
 
-    /// Get the first (minimum) members from set.
-    /// Returns up to count members.
-    pub fn sfirst(&self, db: u64, key: &[u8], count: usize) -> Result<Vec<Bytes>, &'static str> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Set(set) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(set.iter().take(count).cloned().collect())
-    }
-
-    /// Get the last (maximum) members from set.
-    /// Returns up to count members in reverse lexicographical order.
-    pub fn slast(&self, db: u64, key: &[u8], count: usize) -> Result<Vec<Bytes>, &'static str> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Set(set) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(set.iter().rev().take(count).cloned().collect())
-    }
-
-    /// Get the next members after the given member in set.
-    /// Returns up to count members.
-    pub fn snext(
+    pub fn set_page(
         &self,
         db: u64,
         key: &[u8],
-        member: &[u8],
         count: usize,
+        range: &crate::storage::LexRange,
+        cursor: Option<&[u8]>,
+        reverse: bool,
     ) -> Result<Vec<Bytes>, &'static str> {
-        use std::ops::Bound;
-
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -418,40 +372,12 @@ impl StorageInner {
         let StorageValue::Set(set) = value else {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
-
-        let range = set.range::<[u8], _>((Bound::Excluded(member), Bound::Unbounded));
-        Ok(range.take(count).cloned().collect())
-    }
-
-    /// Get the previous members before the given member in set.
-    /// Returns up to count members.
-    pub fn sprev(
-        &self,
-        db: u64,
-        key: &[u8],
-        member: &[u8],
-        count: usize,
-    ) -> Result<Vec<Bytes>, &'static str> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Set(set) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let range = set.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(member)));
-        Ok(range.rev().take(count).cloned().collect())
+        let bounds = range.bounds(cursor, reverse);
+        Ok(crate::storage::scan::page(
+            set.range::<[u8], _>(bounds).cloned(),
+            reverse,
+            count,
+        ))
     }
 
     /// Check if multiple members exist in set.

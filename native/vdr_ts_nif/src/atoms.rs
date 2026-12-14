@@ -123,6 +123,8 @@ rustler::atoms! {
     min,
     max,
     unbounded,
+    prefix,
+    invalid_tuple,
     included,
     excluded,
     nx,

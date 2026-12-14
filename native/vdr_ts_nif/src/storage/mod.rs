@@ -3,6 +3,8 @@ pub mod bytes;
 mod database;
 mod hashes;
 mod lists;
+mod scan;
+pub(crate) use scan::LexRange;
 pub mod lua;
 mod sets;
 mod strings;
@@ -109,9 +111,14 @@ impl StorageInner {
         }
     }
 
-    /// Get the first (minimum) keys in the database.
-    /// Returns up to count keys.
-    pub fn first(&self, db: u64, count: usize) -> Vec<Bytes> {
+    pub fn key_page(
+        &self,
+        db: u64,
+        count: usize,
+        range: &crate::storage::LexRange,
+        cursor: Option<&[u8]>,
+        reverse: bool,
+    ) -> Vec<Bytes> {
         if count == 0 {
             return Vec::new();
         }
@@ -119,64 +126,11 @@ impl StorageInner {
         let Some(db_map) = self.map.get(&db) else {
             return Vec::new();
         };
-
-        db_map.keys().iter().take(count).cloned().collect()
-    }
-
-    /// Get the last (maximum) keys in the database in reverse order.
-    /// Returns up to count keys.
-    pub fn last(&self, db: u64, count: usize) -> Vec<Bytes> {
-        if count == 0 {
-            return Vec::new();
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Vec::new();
-        };
-
-        db_map.keys().iter().rev().take(count).cloned().collect()
-    }
-
-    /// Get the next keys after the given key in the database.
-    /// Returns up to count keys.
-    pub fn next(&self, db: u64, key: &[u8], count: usize) -> Vec<Bytes> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Vec::new();
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Vec::new();
-        };
-
-        db_map
-            .keys()
-            .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
-            .take(count)
-            .cloned()
-            .collect()
-    }
-
-    /// Get the previous keys before the given key in the database in reverse order.
-    /// Returns up to count keys.
-    pub fn prev(&self, db: u64, key: &[u8], count: usize) -> Vec<Bytes> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Vec::new();
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Vec::new();
-        };
-
-        db_map
-            .keys()
-            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
-            .rev()
-            .take(count)
-            .cloned()
-            .collect()
+        let bounds = range.bounds(cursor, reverse);
+        crate::storage::scan::page(
+            db_map.keys().range::<[u8], _>(bounds).cloned(),
+            reverse,
+            count,
+        )
     }
 }

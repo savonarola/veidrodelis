@@ -702,34 +702,132 @@ defmodule Veidrodelis do
   import Vdr.TS, only: [defread: 1]
 
   @doc """
+  Create a lazy cursor over database keys. Construction validates options
+  without reading the store. Read pages with `next/2` or all rows with `all/1`.
+
+  All scans accept `direction: :asc` (default) or `:desc` and at most one filter:
+
+    * `prefix: key` restricts the scan to a binary or tuple prefix.
+    * `from: {:inclusive, key}` or `{:exclusive, key}` sets the starting point
+      in the requested direction. The key need not exist.
+    * `match: pattern` returns bindings in variable number order. Use `:_`
+      to ignore a field and `:"$1"`, `:"$2"`, etc. to bind fields. Repeated
+      variables require equal values.
+    * `match_object: pattern` returns matching entries.
+
+  `encoding: :binary` is the default. Use `encoding: :tuple` for keys or
+  members packed by `Vdr.Tuple.pack/1`. Hashes accept a pair of encodings
+  for fields and values, for example `encoding: {:tuple, :binary}`.
+  The encoding applies to filters and results. A mismatched prefix, starting
+  point or pattern raises `ArgumentError` when the cursor is created.
+  A malformed stored tuple returns `{:error, :invalid_tuple}` when read.
+  The collection key passed to `sscan`, `hscan`, `lscan` or `zscan` is binary.
+  Lists use zero-based positions for `:from` and do not support prefixes.
+
+      cursor = Veidrodelis.scan(store, 0, prefix: "user:")
+      {:ok, keys, rest} = Veidrodelis.next(cursor, 10)
+      {:ok, remaining} = Veidrodelis.all(rest)
+  """
+  @spec scan(instance_id(), db(), keyword()) :: Vdr.Cursor.t()
+  def scan(id, db, opts \\ []), do: Vdr.Cursor.new(id, db, :keys, nil, opts)
+
+  for {name, kind, description} <- [
+        {:sscan, :set, "set members in member order"},
+        {:hscan, :hash,
+         "hash `{field, value}` entries in field order. The field encoding controls `prefix:` and `from:`"},
+        {:lscan, :list, "list elements in positional order"}
+      ] do
+    @doc "Create a lazy cursor over #{description}. See `scan/3` for options."
+    @spec unquote(name)(instance_id(), db(), key(), keyword()) :: Vdr.Cursor.t()
+    def unquote(name)(id, db, key, opts \\ []),
+      do: Vdr.Cursor.new(id, db, unquote(kind), key, opts)
+  end
+
+  @doc """
+  Create a lazy cursor over sorted set `{member, score}` entries.
+
+  `order_by: :member` (default) orders by member bytes. `order_by: :score`
+  orders by score and breaks ties by member. `direction: :desc` reverses both.
+
+  In score order, `:from` takes a score. An exclusive start skips all members
+  with that score. `:min_score` and `:max_score` are inclusive in both directions
+  and can be combined with any one filter from `scan/3`. Scores may be integers,
+  floats, `:neg_inf` or `:pos_inf`. Patterns see stored scores as floats or atoms.
+
+      Veidrodelis.zscan(store, 0, "scores", encoding: :tuple, order_by: :score,
+        min_score: 100, max_score: 200, match: {{"uk", :"$1"}, :"$2"})
+      |> Veidrodelis.all()
+  """
+  @spec zscan(instance_id(), db(), key(), keyword()) :: Vdr.Cursor.t()
+  def zscan(id, db, key, opts \\ []), do: Vdr.Cursor.new(id, db, :zset, key, opts)
+
+  @doc """
+  Read up to `limit` results. The returned cursor resumes after the last
+  examined entry. `:done` marks exhaustion. Reading `:done` returns an empty page.
+  """
+  @spec next(Vdr.Cursor.t() | :done, pos_integer()) :: Vdr.Cursor.page()
+  def next(cursor, limit) when is_integer(limit) and limit > 0, do: Vdr.Cursor.next(cursor, limit)
+
+  @doc """
+  Read all remaining results. Return an error if any page fails.
+
+  `limit` controls the number of entries examined per storage read, not the
+  total number returned. It defaults to 512. Set `limit: :infinity` to read
+  all remaining entries atomically. Writers wait until that read finishes.
+
+      Veidrodelis.all(cursor, limit: 10)
+      Veidrodelis.all(cursor, limit: :infinity)
+  """
+  @spec all(Vdr.Cursor.t() | :done, keyword()) :: {:ok, list()} | {:error, term()}
+  def all(cursor, opts \\ []) do
+    opts = Keyword.validate!(opts, limit: 512)
+    Vdr.Cursor.all(cursor, opts[:limit])
+  end
+
+  for {prefix, kind, type} <- [
+        {"", :keys, quote(do: binary())},
+        {"s", :set, quote(do: binary())},
+        {"h", :hash, quote(do: {binary(), binary()})},
+        {"z", :zset, quote(do: {score(), binary()})}
+      ],
+      op <- [:first, :last, :next, :prev] do
+    name = :"#{prefix}#{op}"
+    key = if kind != :keys, do: Macro.var(:key, nil)
+    position = if op in [:next, :prev], do: Macro.var(:position, nil)
+    args = Enum.reject([key, position], &is_nil/1)
+    types = List.duplicate(quote(do: binary()), length(args))
+    reverse = op in [:last, :prev]
+
+    @deprecated "Use #{prefix}scan and next/2 instead"
+    @spec unquote(name)(instance_id(), db(), unquote_splicing(types), non_neg_integer()) ::
+            {:ok, [unquote(type)]} | {:error, term()}
+    @spec unquote(name)(
+            instance_id(),
+            db(),
+            unquote_splicing(types),
+            non_neg_integer(),
+            keyword()
+          ) ::
+            {:ok, [unquote(type)]} | {:error, term()}
+    def unquote(name)(id, db, unquote_splicing(args), count, opts \\ []) do
+      Vdr.Cursor.legacy(
+        id,
+        db,
+        unquote(kind),
+        unquote(key),
+        unquote(reverse),
+        unquote(position),
+        count,
+        opts
+      )
+    end
+  end
+
+  @doc """
   Gets the value of a string key.
   """
   @spec get(instance_id(), db(), key()) :: {:ok, binary() | nil} | {:error, term()}
   defread(get(id, db, key))
-
-  @doc """
-  Returns up to `count` lexicographically first keys in the database.
-  """
-  @spec first(instance_id(), db(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  defread(first(id, db, count))
-
-  @doc """
-  Returns up to `count` lexicographically last keys in the database in reverse order.
-  """
-  @spec last(instance_id(), db(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  defread(last(id, db, count))
-
-  @doc """
-  Returns up to `count` keys after `key` in the database.
-  """
-  @spec next(instance_id(), db(), key(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  defread(next(id, db, key, count))
-
-  @doc """
-  Returns up to `count` keys before `key` in the database in reverse order.
-  """
-  @spec prev(instance_id(), db(), key(), non_neg_integer()) :: {:ok, [key()]} | {:error, term()}
-  defread(prev(id, db, key, count))
 
   @doc """
   Returns the length of the list stored at key.
@@ -800,34 +898,6 @@ defmodule Veidrodelis do
   defread(sintercard(id, db, keys))
 
   @doc """
-  Gets up to `count` members from the beginning of a set.
-  """
-  @spec sfirst(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [binary()]} | {:error, term()}
-  defread(sfirst(id, db, key, count))
-
-  @doc """
-  Gets up to `count` members from the end of a set in reverse order.
-  """
-  @spec slast(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [binary()]} | {:error, term()}
-  defread(slast(id, db, key, count))
-
-  @doc """
-  Gets up to `count` members after the given member in a set.
-  """
-  @spec snext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [binary()]} | {:error, term()}
-  defread(snext(id, db, key, member, count))
-
-  @doc """
-  Gets up to `count` members before the given member in a set.
-  """
-  @spec sprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [binary()]} | {:error, term()}
-  defread(sprev(id, db, key, member, count))
-
-  @doc """
   Returns the value associated with field in the hash stored at key.
   """
   @spec hget(instance_id(), db(), key(), hash_key()) :: {:ok, binary() | nil} | {:error, term()}
@@ -883,34 +953,6 @@ defmodule Veidrodelis do
   @spec hrandfield(instance_id(), db(), key(), integer(), boolean()) ::
           {:ok, [{hash_key(), binary()} | binary()]} | {:error, term()}
   defread(hrandfield(id, db, key, count, with_values \\ true))
-
-  @doc """
-  Returns up to `count` lexicographically first field/value pairs in the hash stored at key.
-  """
-  @spec hfirst(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  defread(hfirst(id, db, key, count))
-
-  @doc """
-  Returns up to `count` lexicographically last field/value pairs in reverse order.
-  """
-  @spec hlast(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  defread(hlast(id, db, key, count))
-
-  @doc """
-  Returns up to `count` field/value pairs after `field` in the hash stored at key.
-  """
-  @spec hnext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  defread(hnext(id, db, key, field, count))
-
-  @doc """
-  Returns up to `count` field/value pairs before `field` in the hash stored at key.
-  """
-  @spec hprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [{hash_key(), binary()}]} | {:error, term()}
-  defread(hprev(id, db, key, field, count))
 
   @doc """
   Returns the specified range of elements in the sorted set stored at key.
@@ -973,35 +1015,20 @@ defmodule Veidrodelis do
   defread(zrevrank(id, db, key, member))
 
   @doc """
-  Returns up to `count` member/score pairs from the start of the sorted set.
-  """
-  @spec zfirst(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [{score(), binary()}]} | {:error, term()}
-  defread(zfirst(id, db, key, count))
-
-  @doc """
-  Returns up to `count` member/score pairs from the end of the sorted set in reverse order.
-  """
-  @spec zlast(instance_id(), db(), key(), non_neg_integer()) ::
-          {:ok, [{score(), binary()}]} | {:error, term()}
-  defread(zlast(id, db, key, count))
-
-  @doc """
-  Returns up to `count` member/score pairs after `member` in the sorted set.
-  """
-  @spec znext(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [{score(), binary()}]} | {:error, term()}
-  defread(znext(id, db, key, member, count))
-
-  @doc """
-  Returns up to `count` member/score pairs before `member` in the sorted set.
-  """
-  @spec zprev(instance_id(), db(), key(), binary(), non_neg_integer()) ::
-          {:ok, [{score(), binary()}]} | {:error, term()}
-  defread(zprev(id, db, key, member, count))
-
-  @doc """
   Executes multiple read-only commands or a Lua script atomically.
+
+  All `first`, `last`, `next` and `prev` variants accept a final keyword list.
+  Use `prefix: binary` or `min:` and `max:` bounds. Each bound accepts
+  `:unbounded`, `{:included, binary}` or `{:excluded, binary}`. Cursors are
+  exclusive. Bounds apply to keys, members or hash fields in byte order.
+
+      Veidrodelis.sfirst(store, 0, "users", 20, prefix: "uk:")
+      Veidrodelis.read_tx(store, 0, [{:first, 10, Vdr.Tuple.range({"user"})}])
+
+  Lua accepts a final options table. Omit unbounded endpoints.
+
+      ts.first(10, {prefix="user:"})
+      ts.hlast("h", 10, {min={"included","a"}, max={"excluded","b"}})
 
   ## With a list of commands
 
@@ -1065,7 +1092,47 @@ defmodule Veidrodelis do
 
   ## With a Lua script
 
-  Executes a Lua script atomically under the storage mutex. The script has access to:
+  Executes a Lua script atomically under the storage mutex.
+
+  ### Lua cursors
+
+  Use `ts.scan(opts)` for database keys or `ts.sscan(key, opts)`,
+  `ts.hscan(key, opts)`, `ts.zscan(key, opts)` and `ts.lscan(key, opts)`
+  for collections. Options are optional. Creating a cursor validates the
+  query without reading storage.
+
+  Use `ts.pack(array)` and `ts.unpack(binary)` for nested tuples of strings.
+  Scans default to `encoding="binary"`. Use `encoding="tuple"` for packed
+  entries. Hashes accept separate field and value encodings, for example
+  `encoding={"tuple", "binary"}`. Collection keys are always strings.
+
+  Set `direction` to `"asc"` (default) or `"desc"`. Choose at most one filter:
+
+  - `prefix` matches a string prefix or leading tuple elements, except on lists.
+  - `from={"inclusive", start}` or `from={"exclusive", start}` starts in the
+    scan direction. Use a zero-based list index or a score for score ordering.
+  - `match` returns bindings in numeric order. Use `ts.var(n)` to bind a value
+    and `ts.any` to ignore it. Repeated variables require equal values.
+  - `match_object` returns complete matching entries.
+
+  Hash rows are `{field, value}`. Sorted set rows are `{member, score}`.
+  Sorted sets default to `order_by="member"`. Use `order_by="score"` with
+  optional inclusive `min_score` and `max_score` bounds.
+
+      local c = ts.zscan("scores", {
+        encoding="tuple", order_by="score", min_score=100,
+        match={{"uk", ts.var(1)}, ts.var(2)}
+      })
+      local rows, rest = ts.next(c, 10)
+      return {rows, ts.all(rest)}
+
+  `ts.next(cursor, limit)` returns rows and a new cursor or `nil` at the end.
+  `ts.all(cursor)` returns all remaining rows. Its optional second argument
+  accepts `{limit=10}` for batching or `{limit="infinity"}` for one pass.
+  Both run inside the script's transaction. `ts.all(nil)` returns an empty array.
+
+  ### Lua commands
+
   - `ts.get(key)` - Get a string value
   - `ts.first(count)` - Get first keys in the database
   - `ts.last(count)` - Get last keys in the database
@@ -1179,9 +1246,10 @@ defmodule Veidrodelis do
     end
   end
 
+  @doc false
   @spec read_source(instance_id() | read_handle()) ::
           Vdr.TS.source() | :not_connected | :diverged | :not_ready
-  defp read_source({Vdr.ReadHandle, reader}), do: reader
-  defp read_source({Vdr.Store, store}), do: store
-  defp read_source(id), do: Vdr.Registry.read_source(id)
+  def read_source({Vdr.ReadHandle, reader}), do: reader
+  def read_source({Vdr.Store, store}), do: store
+  def read_source(id), do: Vdr.Registry.read_source(id)
 end

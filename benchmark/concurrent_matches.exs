@@ -1,0 +1,278 @@
+defmodule ConcurrentMatches do
+  @moduledoc """
+  Run `mix do compile --force + run benchmark/concurrent_matches.exs`.
+  For a shorter run, use:
+
+      READERS=1,4 CASES=prefix,nested KINDS=set MS=500 mix run benchmark/concurrent_matches.exs
+
+  GROUPS=100 and ROWS=20 control the dataset. PAGE=512 controls paged reads.
+  MS=250 sets the duration per measurement. Increase it for tail latency.
+  READERS, CASES, KINDS and LOADS accept comma-separated subsets of the defaults.
+  One reader is always measured first to calculate scaling.
+
+  Each operation builds a pattern and returns all results. ETS uses ordered_set
+  with read_concurrency. The set baseline wraps each key in a one-element row.
+  Hash and sorted set baselines store the value or score in the second column.
+  The writer alternately inserts and removes a nonmatching key in the same index.
+  Writes/s counts both operations. Ratios compare read throughput.
+  """
+  alias Veidrodelis, as: V
+  alias Vdr.Tuple, as: T
+
+  def run do
+    groups = positive("GROUPS", 100)
+    rows = positive("ROWS", 20)
+    page = positive("PAGE", 512)
+    duration = positive("MS", 250) * 1_000_000
+    readers = String.split(System.get_env("READERS", "1,2,4,8,16,32"), ",")
+    readers = Enum.uniq([1 | Enum.map(readers, &String.to_integer/1)])
+    if Enum.any?(readers, &(&1 < 1)), do: raise("READERS must be positive")
+    cases = select("CASES", ~w(prefix nested repeated full projection object miss))
+    kinds = select("KINDS", ~w(set hash zset))
+    loads = select("LOADS", ~w(hot random hot+writer random+writer))
+
+    IO.puts("# #{groups * rows} rows, page=#{page}, #{div(duration, 1_000_000)} ms per run")
+
+    IO.puts(
+      "kind,case,load,readers,engine,reads_s,writes_s,p50_us,p95_us,p99_us,scale,vs_ets,samples"
+    )
+
+    for kind <- kinds, {nested, scenarios} <- Enum.group_by(cases, &(&1 == "nested")) do
+      table = :ets.new(:matches, [:ordered_set, :public, read_concurrency: true])
+      {:ok, store} = V.standalone_storage()
+      load(store, table, kind, groups, rows, nested)
+      {insert, remove} = writer(store, kind)
+
+      ets_write = fn ->
+        true = :ets.insert_new(table, entry(kind, {"writer"}))
+        true = :ets.delete(table, {"writer"})
+      end
+
+      write = fn ->
+        {:ok, 1} = insert.()
+        {:ok, 1} = remove.()
+      end
+
+      for scenario <- scenarios do
+        engines = [
+          {"ets", fn key -> ets(table, kind, scenario, key) end, ets_write},
+          {"paged", fn key -> scan(store, kind, scenario, key, page) end, write},
+          {"atomic", fn key -> scan(store, kind, scenario, key, :infinity) end, write}
+        ]
+
+        hot = Integer.to_string(div(groups + 1, 2))
+        verify(engines, kind, scenario, hot, groups, rows)
+
+        for load <- loads, scenario != "projection" or not String.starts_with?(load, "random") do
+          for n <- readers, reduce: %{} do
+            singles ->
+              results =
+                for {name, read, update} <- engines do
+                  writer = if String.ends_with?(load, "+writer"), do: update
+                  fixed = if String.starts_with?(load, "hot"), do: hot
+                  {name, measure(n, duration, read, writer, fixed, groups)}
+                end
+
+              rates = Map.new(results, fn {name, stats} -> {name, stats.rate} end)
+              baseline = if n == 1, do: rates, else: singles
+
+              for {name, stats} <- results do
+                fields =
+                  [kind, scenario, load, n, name, round(stats.rate), round(stats.writes)] ++
+                    stats.latency ++
+                    [
+                      Float.round(stats.rate / baseline[name], 3),
+                      Float.round(stats.rate / rates["ets"], 3),
+                      stats.count
+                    ]
+
+                IO.puts(Enum.join(fields, ","))
+              end
+
+              baseline
+          end
+        end
+      end
+
+      :ets.delete(table)
+    end
+  end
+
+  defp positive(name, default) do
+    n = String.to_integer(System.get_env(name, to_string(default)))
+    if n < 1, do: raise("#{name} must be positive")
+    n
+  end
+
+  defp select(name, choices) do
+    values = String.split(System.get_env(name, Enum.join(choices, ",")), ",")
+
+    if values -- choices != [],
+      do: raise("invalid #{name}: choose from #{Enum.join(choices, ",")}")
+
+    values
+  end
+
+  defp entry("set", key), do: {key}
+  defp entry("hash", key), do: {key, "v"}
+  defp entry("zset", key), do: {key, 1.0}
+
+  defp load(store, table, kind, groups, rows, nested) do
+    for i <- 1..groups do
+      group = to_string(i)
+
+      terms =
+        for j <- 1..rows do
+          id = to_string(j)
+          if nested, do: {{"a", "b"}, {group, id}}, else: {group, id, id, group}
+        end
+
+      true = :ets.insert(table, Enum.map(terms, &entry(kind, &1)))
+      packed = Enum.map(terms, &T.pack/1)
+
+      {:ok, ^rows} =
+        case kind do
+          "set" -> V.sadd(store, 0, kind, packed)
+          "hash" -> V.hset(store, 0, kind, Enum.map(packed, &{&1, "v"}))
+          "zset" -> V.zadd(store, 0, kind, Enum.map(packed, &{1, &1}))
+        end
+    end
+  end
+
+  defp writer(store, kind) do
+    key = T.pack({"writer"})
+
+    case kind do
+      "set" ->
+        {fn -> V.sadd(store, 0, kind, [key]) end, fn -> V.srem(store, 0, kind, [key]) end}
+
+      "hash" ->
+        {fn -> V.hset(store, 0, kind, key, "v") end, fn -> V.hdel(store, 0, kind, [key]) end}
+
+      "zset" ->
+        {fn -> V.zadd(store, 0, kind, [{1, key}]) end, fn -> V.zrem(store, 0, kind, [key]) end}
+    end
+  end
+
+  defp pattern("nested", key), do: {{"a", "b"}, {key, :"$1"}}
+  defp pattern("repeated", key), do: {key, :"$1", :"$1", :_}
+  defp pattern("full", key), do: {:_, :"$1", :_, key}
+  defp pattern("projection", _), do: {:"$1", :"$2", :"$3", :"$4"}
+  defp pattern("miss", key), do: {key <> "!", :"$1", :_, :_}
+  defp pattern("object", key), do: {key, :_, :_, :_}
+  defp pattern("prefix", key), do: {key, :"$1", :_, :_}
+
+  defp ets(table, kind, scenario, key) do
+    p = pattern(scenario, key)
+    row = if kind == "set", do: {p}, else: {p, :_}
+    if scenario == "object", do: :ets.match_object(table, row), else: :ets.match(table, row)
+  end
+
+  defp scan(store, kind, scenario, key, limit) do
+    p = pattern(scenario, key)
+    filter = if scenario == "object", do: :match_object, else: :match
+
+    cursor =
+      case kind do
+        "set" -> V.sscan(store, 0, kind, [{filter, p}, encoding: :tuple])
+        "hash" -> V.hscan(store, 0, kind, [{filter, {p, :_}}, encoding: {:tuple, :binary}])
+        "zset" -> V.zscan(store, 0, kind, [{filter, {p, :_}}, encoding: :tuple])
+      end
+
+    {:ok, results} = V.all(cursor, limit: limit)
+    results
+  end
+
+  defp verify([{"ets", ets, _} | scans], kind, scenario, key, groups, rows) do
+    expected = ets.(key)
+
+    expected =
+      if {kind, scenario} == {"set", "object"},
+        do: Enum.map(expected, &elem(&1, 0)),
+        else: expected
+
+    count =
+      case scenario do
+        "miss" -> 0
+        "projection" -> groups * rows
+        _ -> rows
+      end
+
+    ^count = length(expected)
+    for {_, read, _} <- scans, do: ^expected = read.(key)
+  end
+
+  defp measure(n, duration, read, writer, fixed, groups) do
+    parent = self()
+
+    readers =
+      for id <- 1..n do
+        Task.async(fn ->
+          :rand.seed(:exsss, {id, 2, 3})
+          send(parent, :ready)
+
+          receive do
+            {:start, deadline} -> sample(read, fixed, groups, deadline, [])
+          end
+        end)
+      end
+
+    updater =
+      if writer do
+        Task.async(fn ->
+          send(parent, :ready)
+
+          receive do
+            {:start, deadline} -> update(writer, deadline, 0)
+          end
+        end)
+      end
+
+    tasks = readers ++ List.wrap(updater)
+
+    for _ <- tasks do
+      receive do
+        :ready -> :ok
+      end
+    end
+
+    start = System.monotonic_time(:nanosecond)
+    for task <- tasks, do: send(task.pid, {:start, start + duration})
+    results = Task.await_many(readers, :infinity)
+
+    {writes, stopped} =
+      if updater, do: Task.await(updater, :infinity), else: {0, start + duration}
+
+    finish = results |> Enum.map(&elem(&1, 0)) |> Enum.max()
+    samples = results |> Enum.flat_map(&elem(&1, 1)) |> Enum.sort() |> List.to_tuple()
+    count = tuple_size(samples)
+    latency = for p <- [50, 95, 99], do: elem(samples, div(count * p - 1, 100)) / 1000
+
+    %{
+      rate: count * 1.0e9 / (finish - start),
+      writes: writes * 1.0e9 / (stopped - start),
+      latency: latency,
+      count: count
+    }
+  end
+
+  defp sample(read, fixed, groups, deadline, samples) do
+    key = fixed || Integer.to_string(:rand.uniform(groups))
+    start = System.monotonic_time(:nanosecond)
+    read.(key)
+    finish = System.monotonic_time(:nanosecond)
+    samples = [finish - start | samples]
+
+    if finish < deadline,
+      do: sample(read, fixed, groups, deadline, samples),
+      else: {finish, samples}
+  end
+
+  defp update(writer, deadline, count) do
+    writer.()
+    finish = System.monotonic_time(:nanosecond)
+    if finish < deadline, do: update(writer, deadline, count + 2), else: {count + 2, finish}
+  end
+end
+
+ConcurrentMatches.run()

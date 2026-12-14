@@ -184,13 +184,14 @@ impl StorageInner {
         Ok(removed)
     }
 
-    /// Get the first (minimum) fields from hash.
-    /// Returns up to count field/value pairs.
-    pub fn hfirst(
+    pub fn hash_page(
         &self,
         db: u64,
         key: &[u8],
         count: usize,
+        range: &crate::storage::LexRange,
+        cursor: Option<&[u8]>,
+        reverse: bool,
     ) -> Result<Vec<(Bytes, Bytes)>, &'static str> {
         if count == 0 {
             return Ok(Vec::new());
@@ -207,113 +208,12 @@ impl StorageInner {
         let StorageValue::Hash(hash) = value else {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
-
-        Ok(hash
-            .iter()
-            .take(count)
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect())
-    }
-
-    /// Get the last (maximum) fields from hash.
-    /// Returns up to count field/value pairs in reverse lexicographical order.
-    pub fn hlast(
-        &self,
-        db: u64,
-        key: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Bytes, Bytes)>, &'static str> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Hash(hash) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(hash
-            .iter()
-            .rev()
-            .take(count)
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect())
-    }
-
-    /// Get the next fields after the given field in hash.
-    /// Returns up to count field/value pairs.
-    pub fn hnext(
-        &self,
-        db: u64,
-        key: &[u8],
-        field: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Bytes, Bytes)>, &'static str> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Hash(hash) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let range = hash.range((Bound::Excluded(field), Bound::Unbounded));
-        Ok(range
-            .take(count)
-            .map(|(f, v)| (f.clone(), v.clone()))
-            .collect())
-    }
-
-    /// Get the previous fields before the given field in hash.
-    /// Returns up to count field/value pairs.
-    pub fn hprev(
-        &self,
-        db: u64,
-        key: &[u8],
-        field: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Bytes, Bytes)>, &'static str> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Hash(hash) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let range = hash.range((Bound::Unbounded, Bound::Excluded(field)));
-        Ok(range
-            .rev()
-            .take(count)
-            .map(|(f, v)| (f.clone(), v.clone()))
-            .collect())
+        let bounds = range.bounds(cursor, reverse);
+        Ok(crate::storage::scan::page(
+            hash.range(bounds).map(|(f, v)| (f.clone(), v.clone())),
+            reverse,
+            count,
+        ))
     }
 
     /// Set field in hash only if it doesn't exist.

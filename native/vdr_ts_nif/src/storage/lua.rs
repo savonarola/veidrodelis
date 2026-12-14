@@ -3,6 +3,41 @@ use mlua::{Lua, Value as LuaValue};
 use ordered_float::OrderedFloat;
 use std::cell::Cell;
 
+fn lex_range(opts: Option<mlua::Table>) -> mlua::Result<super::LexRange> {
+    use super::{Bytes, LexRange};
+    use std::ops::Bound;
+    let Some(opts) = opts else {
+        return Ok(LexRange::default());
+    };
+    for pair in opts.clone().pairs::<String, LuaValue>() {
+        let (key, _) = pair?;
+        if !matches!(key.as_str(), "prefix" | "min" | "max") {
+            return Err(mlua::Error::runtime("unknown range option"));
+        }
+    }
+    if let Some(prefix) = opts.raw_get::<Option<mlua::String>>("prefix")? {
+        if opts.contains_key("min")? || opts.contains_key("max")? {
+            return Err(mlua::Error::runtime("expected prefix or min/max bounds"));
+        }
+        return Ok(LexRange::prefix(&prefix.as_bytes()));
+    }
+    let bound = |name| -> mlua::Result<Bound<Bytes>> {
+        let Some(pair) = opts.raw_get::<Option<mlua::Table>>(name)? else {
+            return Ok(Bound::Unbounded);
+        };
+        let value = Bytes::new(&pair.raw_get::<mlua::String>(2)?.as_bytes());
+        match pair.raw_get::<String>(1)?.as_str() {
+            "included" => Ok(Bound::Included(value)),
+            "excluded" => Ok(Bound::Excluded(value)),
+            _ => Err(mlua::Error::runtime("invalid range bound")),
+        }
+    };
+    Ok(LexRange {
+        min: bound("min")?,
+        max: bound("max")?,
+    })
+}
+
 thread_local! {
     static ACTIVE_READ: Cell<Option<(*const StorageInner, u64)>> = const { Cell::new(None) };
     static ACTIVE_WRITE: Cell<Option<(*mut StorageInner, u64)>> = const { Cell::new(None) };
@@ -19,7 +54,7 @@ impl Drop for ActiveTransaction {
 }
 
 /// Helper function to extract storage and db from Lua context
-fn get_tx_ctx(_lua_ctx: &mlua::Lua) -> mlua::Result<(&StorageInner, u64)> {
+pub(crate) fn get_tx_ctx(_lua_ctx: &mlua::Lua) -> mlua::Result<(&StorageInner, u64)> {
     let (ptr, db) = ACTIVE_READ
         .get()
         .ok_or_else(|| mlua::Error::runtime("no active read transaction"))?;
@@ -115,9 +150,9 @@ pub fn new_lua(memory: usize) -> Lua {
 
     // Key iteration functions
     let first_fn = lua
-        .create_function(|lua_ctx, count: usize| {
+        .create_function(|lua_ctx, (count, opts): (usize, Option<mlua::Table>)| {
             let (storage, db) = get_tx_ctx(lua_ctx)?;
-            let keys = storage.first(db, count);
+            let keys = storage.key_page(db, count, &lex_range(opts)?, None, false);
             let table = lua_ctx.create_table()?;
             for (i, key) in keys.iter().enumerate() {
                 table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
@@ -127,9 +162,9 @@ pub fn new_lua(memory: usize) -> Lua {
         .expect("Failed to create first");
 
     let last_fn = lua
-        .create_function(|lua_ctx, count: usize| {
+        .create_function(|lua_ctx, (count, opts): (usize, Option<mlua::Table>)| {
             let (storage, db) = get_tx_ctx(lua_ctx)?;
-            let keys = storage.last(db, count);
+            let keys = storage.key_page(db, count, &lex_range(opts)?, None, true);
             let table = lua_ctx.create_table()?;
             for (i, key) in keys.iter().enumerate() {
                 table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
@@ -139,27 +174,33 @@ pub fn new_lua(memory: usize) -> Lua {
         .expect("Failed to create last");
 
     let next_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            let keys = storage.next(db, &key.as_bytes(), count);
-            let table = lua_ctx.create_table()?;
-            for (i, key) in keys.iter().enumerate() {
-                table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
-            }
-            Ok(table)
-        })
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                let keys =
+                    storage.key_page(db, count, &lex_range(opts)?, Some(&key.as_bytes()), false);
+                let table = lua_ctx.create_table()?;
+                for (i, key) in keys.iter().enumerate() {
+                    table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
+                }
+                Ok(table)
+            },
+        )
         .expect("Failed to create next");
 
     let prev_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            let keys = storage.prev(db, &key.as_bytes(), count);
-            let table = lua_ctx.create_table()?;
-            for (i, key) in keys.iter().enumerate() {
-                table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
-            }
-            Ok(table)
-        })
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                let keys =
+                    storage.key_page(db, count, &lex_range(opts)?, Some(&key.as_bytes()), true);
+                let table = lua_ctx.create_table()?;
+                for (i, key) in keys.iter().enumerate() {
+                    table.set(i + 1, lua_ctx.create_string(key.as_slice())?)?;
+                }
+                Ok(table)
+            },
+        )
         .expect("Failed to create prev");
 
     // Create ts.hget function once
@@ -245,42 +286,59 @@ pub fn new_lua(memory: usize) -> Lua {
         .expect("Failed to create scard");
 
     let sfirst_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.sfirst(db, &key.as_bytes(), count) {
-                Ok(members) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, member) in members.iter().enumerate() {
-                        table.set(i + 1, lua_ctx.create_string(member.as_slice())?)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.set_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, false) {
+                    Ok(members) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, member) in members.iter().enumerate() {
+                            table.set(i + 1, lua_ctx.create_string(member.as_slice())?)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create sfirst");
 
     let slast_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.slast(db, &key.as_bytes(), count) {
-                Ok(members) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, member) in members.iter().enumerate() {
-                        table.set(i + 1, lua_ctx.create_string(member.as_slice())?)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.set_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, true) {
+                    Ok(members) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, member) in members.iter().enumerate() {
+                            table.set(i + 1, lua_ctx.create_string(member.as_slice())?)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create slast");
 
     let snext_fn = lua
         .create_function(
-            |lua_ctx, (key, member, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, member, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.snext(db, &key.as_bytes(), &member.as_bytes(), count) {
+                match storage.set_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&member.as_bytes()),
+                    false,
+                ) {
                     Ok(members) => {
                         let table = lua_ctx.create_table()?;
                         for (i, member) in members.iter().enumerate() {
@@ -296,9 +354,22 @@ pub fn new_lua(memory: usize) -> Lua {
 
     let sprev_fn = lua
         .create_function(
-            |lua_ctx, (key, member, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, member, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.sprev(db, &key.as_bytes(), &member.as_bytes(), count) {
+                match storage.set_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&member.as_bytes()),
+                    true,
+                ) {
                     Ok(members) => {
                         let table = lua_ctx.create_table()?;
                         for (i, member) in members.iter().enumerate() {
@@ -532,48 +603,66 @@ pub fn new_lua(memory: usize) -> Lua {
         .expect("Failed to create hexists");
 
     let hfirst_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.hfirst(db, &key.as_bytes(), count) {
-                Ok(entries) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, (field, value)) in entries.iter().enumerate() {
-                        let item = lua_ctx.create_table()?;
-                        item.set(1, lua_ctx.create_string(field.as_slice())?)?;
-                        item.set(2, lua_ctx.create_string(value.as_slice())?)?;
-                        table.set(i + 1, item)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.hash_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, false)
+                {
+                    Ok(entries) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, (field, value)) in entries.iter().enumerate() {
+                            let item = lua_ctx.create_table()?;
+                            item.set(1, lua_ctx.create_string(field.as_slice())?)?;
+                            item.set(2, lua_ctx.create_string(value.as_slice())?)?;
+                            table.set(i + 1, item)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create hfirst");
 
     let hlast_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.hlast(db, &key.as_bytes(), count) {
-                Ok(entries) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, (field, value)) in entries.iter().enumerate() {
-                        let item = lua_ctx.create_table()?;
-                        item.set(1, lua_ctx.create_string(field.as_slice())?)?;
-                        item.set(2, lua_ctx.create_string(value.as_slice())?)?;
-                        table.set(i + 1, item)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.hash_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, true) {
+                    Ok(entries) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, (field, value)) in entries.iter().enumerate() {
+                            let item = lua_ctx.create_table()?;
+                            item.set(1, lua_ctx.create_string(field.as_slice())?)?;
+                            item.set(2, lua_ctx.create_string(value.as_slice())?)?;
+                            table.set(i + 1, item)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create hlast");
 
     let hnext_fn = lua
         .create_function(
-            |lua_ctx, (key, field, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, field, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.hnext(db, &key.as_bytes(), &field.as_bytes(), count) {
+                match storage.hash_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&field.as_bytes()),
+                    false,
+                ) {
                     Ok(entries) => {
                         let table = lua_ctx.create_table()?;
                         for (i, (field, value)) in entries.iter().enumerate() {
@@ -592,9 +681,22 @@ pub fn new_lua(memory: usize) -> Lua {
 
     let hprev_fn = lua
         .create_function(
-            |lua_ctx, (key, field, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, field, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.hprev(db, &key.as_bytes(), &field.as_bytes(), count) {
+                match storage.hash_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&field.as_bytes()),
+                    true,
+                ) {
                     Ok(entries) => {
                         let table = lua_ctx.create_table()?;
                         for (i, (field, value)) in entries.iter().enumerate() {
@@ -753,48 +855,66 @@ pub fn new_lua(memory: usize) -> Lua {
         .expect("Failed to create zcount");
 
     let zfirst_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.zfirst(db, &key.as_bytes(), count) {
-                Ok(entries) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, (score, member)) in entries.iter().enumerate() {
-                        let item = lua_ctx.create_table()?;
-                        item.set(1, score.into_inner())?;
-                        item.set(2, lua_ctx.create_string(member.as_slice())?)?;
-                        table.set(i + 1, item)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.zset_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, false)
+                {
+                    Ok(entries) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, (score, member)) in entries.iter().enumerate() {
+                            let item = lua_ctx.create_table()?;
+                            item.set(1, score.into_inner())?;
+                            item.set(2, lua_ctx.create_string(member.as_slice())?)?;
+                            table.set(i + 1, item)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create zfirst");
 
     let zlast_fn = lua
-        .create_function(|lua_ctx, (key, count): (mlua::String, usize)| {
-            let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.zlast(db, &key.as_bytes(), count) {
-                Ok(entries) => {
-                    let table = lua_ctx.create_table()?;
-                    for (i, (score, member)) in entries.iter().enumerate() {
-                        let item = lua_ctx.create_table()?;
-                        item.set(1, score.into_inner())?;
-                        item.set(2, lua_ctx.create_string(member.as_slice())?)?;
-                        table.set(i + 1, item)?;
+        .create_function(
+            |lua_ctx, (key, count, opts): (mlua::String, usize, Option<mlua::Table>)| {
+                let (storage, db) = get_tx_ctx(lua_ctx)?;
+                match storage.zset_page(db, &key.as_bytes(), count, &lex_range(opts)?, None, true) {
+                    Ok(entries) => {
+                        let table = lua_ctx.create_table()?;
+                        for (i, (score, member)) in entries.iter().enumerate() {
+                            let item = lua_ctx.create_table()?;
+                            item.set(1, score.into_inner())?;
+                            item.set(2, lua_ctx.create_string(member.as_slice())?)?;
+                            table.set(i + 1, item)?;
+                        }
+                        Ok(table)
                     }
-                    Ok(table)
+                    Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
                 }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        })
+            },
+        )
         .expect("Failed to create zlast");
 
     let znext_fn = lua
         .create_function(
-            |lua_ctx, (key, member, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, member, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.znext(db, &key.as_bytes(), &member.as_bytes(), count) {
+                match storage.zset_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&member.as_bytes()),
+                    false,
+                ) {
                     Ok(entries) => {
                         let table = lua_ctx.create_table()?;
                         for (i, (score, member)) in entries.iter().enumerate() {
@@ -813,9 +933,22 @@ pub fn new_lua(memory: usize) -> Lua {
 
     let zprev_fn = lua
         .create_function(
-            |lua_ctx, (key, member, count): (mlua::String, mlua::String, usize)| {
+            |lua_ctx,
+             (key, member, count, opts): (
+                mlua::String,
+                mlua::String,
+                usize,
+                Option<mlua::Table>,
+            )| {
                 let (storage, db) = get_tx_ctx(lua_ctx)?;
-                match storage.zprev(db, &key.as_bytes(), &member.as_bytes(), count) {
+                match storage.zset_page(
+                    db,
+                    &key.as_bytes(),
+                    count,
+                    &lex_range(opts)?,
+                    Some(&member.as_bytes()),
+                    true,
+                ) {
                     Ok(entries) => {
                         let table = lua_ctx.create_table()?;
                         for (i, (score, member)) in entries.iter().enumerate() {
@@ -843,7 +976,8 @@ pub fn new_lua(memory: usize) -> Lua {
         .set("first", first_fn)
         .expect("Failed to set first");
     ts_table.set("last", last_fn).expect("Failed to set last");
-    ts_table.set("next", next_fn).expect("Failed to set next");
+    crate::matcher::lua::register(&lua, &ts_table, next_fn, memory)
+        .expect("Failed to register scan functions");
     ts_table.set("prev", prev_fn).expect("Failed to set prev");
 
     // List functions

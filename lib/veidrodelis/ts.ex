@@ -186,4 +186,30 @@ defmodule Vdr.TS do
 
   @spec read_tx_wait(source(), non_neg_integer(), [tuple()]) :: {:ok, [term()]} | {:error, term()}
   defp read_tx_wait(_source, _db, _commands), do: :erlang.nif_error(:nif_not_loaded)
+
+  @typep position :: binary() | integer() | {Veidrodelis.score(), binary()} | nil
+  @spec match_page(
+          source(),
+          non_neg_integer(),
+          map(),
+          position(),
+          {pos_integer() | nil, pos_integer() | nil}
+        ) ::
+          {:ok, list(), position()} | {:error, term()}
+  def match_page(source, db, query, cursor, {_, batch} = limits)
+      when is_nil(batch) or batch > 512,
+      do: match_page_wait(source, db, query, cursor, limits)
+
+  def match_page(source, db, query, cursor, limit) do
+    case try_match_page(source, db, query, cursor, limit) do
+      :busy -> match_page_wait(source, db, query, cursor, limit)
+      result -> result
+    end
+  end
+
+  defp try_match_page(_source, _db, _query, _cursor, _limit),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  defp match_page_wait(_source, _db, _query, _cursor, _limit),
+    do: :erlang.nif_error(:nif_not_loaded)
 end

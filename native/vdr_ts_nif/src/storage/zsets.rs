@@ -484,13 +484,14 @@ impl StorageInner {
         Ok(())
     }
 
-    /// Get the first members from sorted set.
-    /// Returns up to count member/score pairs in member order.
-    pub fn zfirst(
+    pub fn zset_page(
         &self,
         db: u64,
         key: &[u8],
         count: usize,
+        range: &crate::storage::LexRange,
+        cursor: Option<&[u8]>,
+        reverse: bool,
     ) -> Result<Vec<(Score, Bytes)>, &'static str> {
         if count == 0 {
             return Ok(Vec::new());
@@ -507,119 +508,14 @@ impl StorageInner {
         let StorageValue::ZSet(zset) = value else {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
         };
-
-        Ok(zset
-            .entries
-            .iter()
-            .take(count)
-            .map(|(member, score)| (*score, member.clone()))
-            .collect())
-    }
-
-    /// Get the last members from sorted set.
-    /// Returns up to count member/score pairs in reverse member order.
-    pub fn zlast(
-        &self,
-        db: u64,
-        key: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Score, Bytes)>, &'static str> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::ZSet(zset) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(zset
-            .entries
-            .iter()
-            .rev()
-            .take(count)
-            .map(|(member, score)| (*score, member.clone()))
-            .collect())
-    }
-
-    /// Get the next members after the given member in sorted set.
-    /// Returns up to count members.
-    pub fn znext(
-        &self,
-        db: u64,
-        key: &[u8],
-        member: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Score, Bytes)>, &'static str> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::ZSet(zset) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let range = zset
-            .entries
-            .range::<[u8], _>((Bound::Excluded(member), Bound::Unbounded));
-        Ok(range
-            .take(count)
-            .map(|(entry, score)| (*score, entry.clone()))
-            .collect())
-    }
-
-    /// Get the previous members before the given member in sorted set.
-    /// Returns up to count members.
-    pub fn zprev(
-        &self,
-        db: u64,
-        key: &[u8],
-        member: &[u8],
-        count: usize,
-    ) -> Result<Vec<(Score, Bytes)>, &'static str> {
-        use std::ops::Bound;
-
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
-        };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::ZSet(zset) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let range = zset
-            .entries
-            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(member)));
-        Ok(range
-            .rev()
-            .take(count)
-            .map(|(entry, score)| (*score, entry.clone()))
-            .collect())
+        let bounds = range.bounds(cursor, reverse);
+        Ok(crate::storage::scan::page(
+            zset.entries
+                .range::<[u8], _>(bounds)
+                .map(|(m, s)| (*s, m.clone())),
+            reverse,
+            count,
+        ))
     }
 
     /// Emit members in removal order. Replication discards them without allocating a result list.

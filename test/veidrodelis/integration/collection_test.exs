@@ -1,0 +1,408 @@
+defmodule Vdr.CollectionTest do
+  use ExUnit.Case, async: true
+  alias Veidrodelis, as: V
+  alias Vdr.Tuple, as: T
+
+  setup do
+    {:ok, store} = V.standalone_storage()
+    %{s: store}
+  end
+
+  test "construction is lazy and cursors keep the original bounds", %{s: s} do
+    c = V.sscan(s, 0, "missing", prefix: "b", direction: :desc)
+    V.sadd(s, 0, "missing", ~w(a b1 b2 b3 c))
+    assert {:ok, ["b3"], rest} = V.next(c, 1)
+    assert {:ok, ~w(b2 b1)} = V.all(rest, limit: 1)
+    assert {:ok, ~w(b2 b1)} = V.all(rest, limit: :infinity)
+    assert {:ok, ~w(b3 b2 b1)} = V.all(c, limit: 2)
+    assert {:ok, []} = V.all(:done)
+    V.set(s, 0, "missing", "now a string")
+    assert {:error, _} = V.all(rest)
+    assert {:error, _} = V.next(c, 2)
+  end
+
+  test "score order uses the member as a stable tie breaker", %{s: s} do
+    V.zadd(s, 0, "z", [{100, "b"}, {100, "a"}, {50, "z"}, {200, "c"}])
+    rows = [{"z", 50.0}, {"a", 100.0}, {"b", 100.0}, {"c", 200.0}]
+    assert {:ok, ^rows} = V.all(V.zscan(s, 0, "z", order_by: :score), limit: 1)
+    assert {:ok, [{"a", 100.0} | _]} = V.all(V.zscan(s, 0, "z", order_by: :member))
+
+    for {direction, inclusive, exclusive} <- [
+          {:asc, Enum.drop(rows, 1), [{"c", 200.0}]},
+          {:desc, Enum.drop(Enum.reverse(rows), 1), [{"z", 50.0}]}
+        ] do
+      cursor =
+        V.zscan(s, 0, "z", order_by: :score, direction: direction, from: {:inclusive, 100.0})
+
+      assert {:ok, ^inclusive} = V.all(cursor, limit: 1)
+      cursor = V.zscan(s, 0, "z", order_by: :score, direction: direction, from: {:exclusive, 100})
+      assert {:ok, ^exclusive} = V.all(cursor, limit: :infinity)
+    end
+
+    cursor = V.zscan(s, 0, "z", order_by: :score, min_score: 100, max_score: 100)
+    assert {:ok, [{"a", 100.0}], rest} = V.next(cursor, 1)
+    V.zrem(s, 0, "z", ["a"])
+    assert {:ok, [{"b", 100.0}], :done} = V.next(rest, 1)
+  end
+
+  test "score bounds intersect member patterns and prefixes before projection", %{s: s} do
+    V.zadd(s, 0, "scores", [
+      {99, T.pack({"uk", "low"})},
+      {100, T.pack({"uk", "zoe"})},
+      {150, "x"},
+      {200, T.pack({"uk", "alice"})},
+      {201, T.pack({"uk", "high"})}
+    ])
+
+    bounds = [encoding: :tuple, order_by: :score, min_score: 100.0, max_score: 200.0]
+    c = V.zscan(s, 0, "scores", [match: {{"uk", :"$1"}, :"$2"}] ++ bounds)
+    assert {:ok, [["zoe", 100.0]], rest} = V.next(c, 1)
+    assert {:ok, [["alice", 200.0]]} = V.all(rest, limit: 1)
+    c = V.zscan(s, 0, "scores", [prefix: {"uk"}, direction: :desc] ++ bounds)
+    assert {:ok, [{{"uk", "alice"}, 200.0}, {{"uk", "zoe"}, 100.0}]} = V.all(c, limit: 1)
+    c = V.zscan(s, 0, "scores", [match_object: {{"uk", :_}, 100.0}] ++ bounds)
+    assert {:ok, [{{"uk", "zoe"}, 100.0}]} = V.all(c, limit: :infinity)
+    assert {:ok, []} = V.all(V.zscan(s, 0, "scores", [from: {:exclusive, 200}] ++ bounds))
+
+    assert {:ok, []} =
+             V.all(V.zscan(s, 0, "scores", order_by: :score, min_score: 2, max_score: 1))
+
+    assert_raise ArgumentError, fn -> V.zscan(s, 0, "scores", order_by: :other) end
+
+    assert_raise ArgumentError, fn ->
+      V.zscan(s, 0, "scores", order_by: :score, from: {:inclusive, "x"})
+    end
+  end
+
+  test "score pages span index nodes in both directions", %{s: s} do
+    entries = for i <- 1..3000, do: {rem(i, 5) - 2, <<i::16>>}
+    V.zadd(s, 0, "z", entries)
+
+    expected =
+      for {score, member} <- Enum.sort(entries), score in -1..1, do: {member, score * 1.0}
+
+    for direction <- [:asc, :desc] do
+      c = V.zscan(s, 0, "z", order_by: :score, direction: direction, min_score: -1, max_score: 1)
+      rows = if direction == :asc, do: expected, else: Enum.reverse(expected)
+      assert {:ok, ^rows} = V.all(c, limit: 37)
+      assert {:ok, ^rows} = V.all(c, limit: :infinity)
+    end
+  end
+
+  test "the encoding controls both the starting point and the returned members", %{s: s} do
+    terms = [{"a"}, {"b"}, {"c"}]
+    packed = Enum.map(terms, &T.pack/1)
+    key = T.pack({"sets", "1"})
+    V.sadd(s, 0, key, packed)
+
+    assert {:ok, [{"b"}, {"c"}]} =
+             V.all(V.sscan(s, 0, key, encoding: :tuple, from: {:inclusive, {"b"}}))
+
+    assert {:ok, [{"b"}, {"a"}]} =
+             V.all(
+               V.sscan(s, 0, key, encoding: :tuple, from: {:inclusive, {"b"}}, direction: :desc)
+             )
+
+    assert {:ok, [{"c"}]} = V.all(V.sscan(s, 0, key, encoding: :tuple, from: {:exclusive, {"b"}}))
+    assert {:ok, ^packed} = V.all(V.sscan(s, 0, key, prefix: T.pack({})))
+    assert {:ok, ^packed} = V.all(V.sscan(s, 0, key, match_object: :_, encoding: :binary))
+    assert {:ok, ^terms} = V.all(V.sscan(s, 0, key, encoding: :tuple))
+  end
+
+  test "sparse matches resume on the last examined row, not the binding", %{s: s} do
+    terms = for i <- 1..1600, do: {<<i::16>>, if(rem(i, 600) == 0, do: "yes", else: "no")}
+    packed = Enum.map(terms, &T.pack/1)
+    V.sadd(s, 0, "s", packed)
+    V.rpush(s, 0, "l", packed)
+
+    for opts <- [[encoding: :tuple, direction: :desc, match: {:"$1", "yes"}]],
+        c <- [V.sscan(s, 0, "s", opts), V.lscan(s, 0, "l", opts)] do
+      assert {:ok, [[<<1200::16>>]], rest} = V.next(c, 1)
+      assert {:ok, [[<<600::16>>]]} = V.all(rest, limit: :infinity)
+
+      for size <- [10, 512, 800, :infinity] do
+        assert {:ok, [[<<1200::16>>], [<<600::16>>]]} = V.all(c, limit: size)
+      end
+    end
+
+    assert {:ok, ^terms} = V.all(V.lscan(s, 0, "l", encoding: :tuple), limit: :infinity)
+  end
+
+  test "all propagates errors after successful pages", %{s: s} do
+    V.rpush(s, 0, "l", [T.pack({"ok"}), <<255>>])
+    cursor = V.lscan(s, 0, "l", encoding: :tuple)
+    assert {:ok, [{"ok"}], _} = V.next(cursor, 1)
+    assert {:error, :invalid_tuple} = V.all(cursor, limit: 1)
+    assert {:error, :invalid_tuple} = V.all(cursor, limit: :infinity)
+  end
+
+  test "query validation does not require a live store" do
+    assert_raise ArgumentError, fn -> V.sscan(:offline, 0, "s", match: :_, prefix: "a") end
+    assert_raise ArgumentError, fn -> V.scan(:offline, 0, direction: :other) end
+    assert_raise ArgumentError, fn -> V.scan(:offline, 0, search: []) end
+    c = V.scan(:offline, 0)
+    assert_raise ArgumentError, fn -> V.all(c, limit: 0) end
+    assert {:error, :not_connected} = V.all(c)
+  end
+
+  test "scan filters must match the declared encoding at construction" do
+    for opts <- [[prefix: {"uk"}], [encoding: :binary, prefix: {"uk"}]] do
+      assert_raise ArgumentError, ~r/prefix.*:binary/, fn ->
+        V.sscan(:offline, 0, "users", opts)
+      end
+    end
+
+    for opts <- [
+          [encoding: :tuple, prefix: "uk"],
+          [encoding: :tuple, from: {:exclusive, "uk"}],
+          [from: {:inclusive, {"uk"}}],
+          [encoding: :binary, match: {"uk", :_}],
+          [encoding: :tuple, match_object: "uk"],
+          [encoding: :tuple, match: {"uk", {123}}],
+          [encoding: :tuple, match: {:"$bad"}],
+          [encoding: {:binary, :tuple}],
+          [unpack: true]
+        ] do
+      assert_raise ArgumentError, fn -> V.sscan(:offline, 0, "users", opts) end
+    end
+
+    assert_raise ArgumentError, fn -> V.scan(:offline, 0, prefix: {"uk"}) end
+    assert_raise ArgumentError, fn -> V.lscan(:offline, 0, "l", match: {"uk"}) end
+    assert_raise ArgumentError, fn -> V.zscan(:offline, 0, "z", match: {{"uk"}, :_}) end
+    assert_raise ArgumentError, fn -> V.zscan(:offline, 0, "z", match: {:_, "100"}) end
+
+    for opts <- [
+          [encoding: :tuple],
+          [encoding: {:binary, :tuple}, prefix: {"uk"}],
+          [encoding: {:tuple, :binary}, from: {:inclusive, "uk"}],
+          [encoding: {:tuple, :binary}, match: {{:_}, {"paid"}}],
+          [encoding: {:binary, :tuple}, match_object: {"alice", "paid"}],
+          [match: {"alice", "paid", :_}]
+        ] do
+      assert_raise ArgumentError, fn -> V.hscan(:offline, 0, "h", opts) end
+    end
+  end
+
+  test "hash field and value encodings apply even without structural patterns", %{s: s} do
+    field = T.pack({"alice", "001"})
+    value = T.pack({"paid"})
+    V.hset(s, 0, "orders", field, value)
+    assert {:ok, [{^field, ^value}]} = V.all(V.hscan(s, 0, "orders"))
+
+    for {f, expected_field} <- [binary: field, tuple: {"alice", "001"}],
+        {v, expected_value} <- [binary: value, tuple: {"paid"}] do
+      opts = [encoding: {f, v}]
+      expected = {:ok, [{expected_field, expected_value}]}
+      assert V.all(V.hscan(s, 0, "orders", opts)) == expected
+      assert V.all(V.hscan(s, 0, "orders", [prefix: expected_field] ++ opts)) == expected
+      assert V.all(V.hscan(s, 0, "orders", [match_object: {:_, :_}] ++ opts)) == expected
+
+      assert V.all(V.hscan(s, 0, "orders", [match: {:"$2", :"$1"}] ++ opts)) ==
+               {:ok, [[expected_value, expected_field]]}
+    end
+  end
+
+  test "bounds intersect exclusive cursors and handle arbitrary bytes", %{s: s} do
+    keys = ["", "a", "a\0", "b", <<254, 255>>, <<255>>, <<255, 0>>]
+    for k <- keys, do: V.set(s, 0, k, "")
+    assert {:ok, ^keys} = V.first(s, 0, 20, prefix: "")
+    assert {:ok, [<<255, 0>>, <<255>>]} = V.last(s, 0, 20, prefix: <<255>>)
+    assert {:ok, [<<254, 255>>]} = V.first(s, 0, 20, prefix: <<254, 255>>)
+    assert {:ok, ["a", "a\0"]} = V.next(s, 0, "", 10, prefix: "a")
+    assert {:ok, ["a\0", "a"]} = V.prev(s, 0, "b", 10, prefix: "a")
+    assert {:ok, []} = V.next(s, 0, "b", 10, prefix: "a")
+    assert {:ok, []} = V.prev(s, 0, "a", 10, min: {:excluded, "a"})
+    assert {:ok, []} = V.first(s, 0, 10, min: {:included, "b"}, max: {:included, "a"})
+    assert {:ok, ["a\0", "b"]} = V.first(s, 0, 10, min: {:excluded, "a"}, max: {:included, "b"})
+    assert {:error, _} = V.first(s, 0, 1, prefix: "", min: :unbounded)
+    assert {:error, _} = V.first(s, 0, 1, min: :bad)
+  end
+
+  test "all ordered reads use the same bounds directly, in transactions and in Lua", %{s: s} do
+    keys = ["a", "b1", "b2", "b3", "c"]
+    for k <- keys, do: V.set(s, 0, k, "")
+    V.sadd(s, 0, "s", keys)
+    V.hset(s, 0, "h", Enum.map(keys, &{&1, "v"}))
+    V.zadd(s, 0, "z", Enum.map(keys, &{1, &1}))
+
+    for {prefix, key} <- [{"", []}, {"h", ["h"]}, {"s", ["s"]}, {"z", ["z"]}],
+        {op, cursor, expected} <- [
+          {"first", [], ~w(b1 b2 b3)},
+          {"last", [], ~w(b3 b2 b1)},
+          {"next", ["b1"], ~w(b2 b3)},
+          {"prev", ["b3"], ~w(b2 b1)}
+        ] do
+      name = String.to_existing_atom(prefix <> op)
+      args = key ++ cursor ++ [10, [prefix: "b"]]
+
+      rows =
+        case prefix do
+          "h" -> Enum.map(expected, &{&1, "v"})
+          "z" -> Enum.map(expected, &{1.0, &1})
+          _ -> expected
+        end
+
+      assert {:ok, ^rows} = apply(V, name, [s, 0 | args])
+      assert {:ok, [ok: ^rows]} = V.read_tx(s, 0, [List.to_tuple([name | args])])
+      params = Enum.map_join(key ++ cursor, "", &"'#{&1}',")
+      lua = "return ts.#{name}(#{params}10, {prefix='b'})"
+      assert {:ok, result} = V.read_tx(s, 0, lua)
+      assert result == Enum.map(rows, fn x -> if is_tuple(x), do: Tuple.to_list(x), else: x end)
+    end
+
+    assert {:ok, ["b2"]} =
+             V.read_tx(s, 0, "return ts.first(10,{min={'excluded','b1'},max={'included','b2'}})")
+  end
+
+  test "scans encode bounds and cursors and preserve tuple structure", %{s: s} do
+    terms = [{"a"}, {"a", "1"}, {"a", "2"}, {"a\0"}, {"b"}]
+    for t <- terms, do: V.set(s, 1, T.pack(t), "")
+    keys = V.scan(s, 1, encoding: :tuple, prefix: {"a"})
+    assert {:ok, [{"a"}, {"a", "1"}], rest} = V.next(keys, 2)
+    assert {:ok, [{"a", "2"}], :done} = V.next(rest, 10)
+
+    assert {:ok, [{"a", "1"}, {"a"}]} =
+             V.all(
+               V.scan(s, 1, encoding: :tuple, direction: :desc, from: {:exclusive, {"a", "2"}})
+             )
+
+    assert {:ok, [{"a", "2"}], _} =
+             V.next(
+               V.scan(s, 1, encoding: :tuple, direction: :desc, from: {:exclusive, {"a\0"}}),
+               1
+             )
+
+    assert {:ok, [["1"], ["2"]]} = V.all(V.scan(s, 1, encoding: :tuple, match: {"a", :"$1"}))
+    assert {:ok, [{"a"}]} = V.all(V.scan(s, 1, encoding: :tuple, match_object: {"a"}))
+    assert {:ok, raw} = V.first(s, 1, 10, T.range({"a"}))
+    assert Enum.map(raw, &T.unpack/1) == Enum.take(terms, 3)
+  end
+
+  test "nested patterns seek to the constant prefix and check repeated bindings", %{s: s} do
+    a = {"uk", {"x", "1"}, "1"}
+    b = {"uk", {"x", "2"}, "3"}
+    V.sadd(s, 0, "s", [T.pack(a), T.pack(b), T.pack({"uk", {"y"}}) <> <<255>>])
+
+    assert {:ok, [["1"]]} =
+             V.all(V.sscan(s, 0, "s", encoding: :tuple, match: {"uk", {"x", :"$1"}, :"$1"}))
+
+    assert {:ok, [^a, ^b]} =
+             V.all(V.sscan(s, 0, "s", encoding: :tuple, match_object: {"uk", {"x", :_}, :_}))
+
+    assert {:ok, [["1", "1"], ["3", "2"]]} =
+             V.all(V.sscan(s, 0, "s", encoding: :tuple, match: {"uk", {"x", :"$2"}, :"$1"}))
+  end
+
+  test "hash and zset patterns match both components", %{s: s} do
+    key = T.pack({"alice", "2"})
+    V.hset(s, 0, "h", [{key, T.pack({"open", "2"})}])
+    V.zadd(s, 0, "z", [{55, key}])
+
+    assert {:ok, [["2"]]} =
+             V.all(
+               V.hscan(s, 0, "h",
+                 encoding: {:tuple, :tuple},
+                 match: {{"alice", :"$1"}, {"open", :"$1"}}
+               )
+             )
+
+    assert {:ok, [[^key]]} =
+             V.all(V.hscan(s, 0, "h", encoding: {:binary, :tuple}, match: {:"$1", {"open", :_}}))
+
+    assert {:ok, [["2", 55.0]]} =
+             V.all(V.zscan(s, 0, "z", encoding: :tuple, match: {{"alice", :"$1"}, :"$2"}))
+
+    assert {:ok, [{{"alice", "2"}, 55.0}], :done} =
+             V.next(V.zscan(s, 0, "z", encoding: :tuple), 1)
+
+    assert {:error, _} = V.all(V.sscan(s, 0, "z", match: :_))
+  end
+
+  test "sparse matches cross pages without dropping or duplicating entries", %{s: s} do
+    terms = for i <- 1..1100, do: {<<i::16>>, if(i > 1097, do: "yes", else: "no")}
+    packed = Enum.map(terms, &T.pack/1)
+    V.sadd(s, 0, "s", packed)
+    V.rpush(s, 0, "l", packed ++ [List.last(packed)])
+    assert {:ok, ^terms} = V.all(V.sscan(s, 0, "s", encoding: :tuple, match_object: :_))
+
+    assert {:ok, [[<<1098::16>>], [<<1099::16>>]], _} =
+             V.next(V.sscan(s, 0, "s", encoding: :tuple, match: {:"$1", "yes"}), 2)
+
+    assert {:ok, [[<<1098::16>>], [<<1099::16>>], [<<1100::16>>], [<<1100::16>>]]} =
+             V.all(V.lscan(s, 0, "l", encoding: :tuple, match: {:"$1", "yes"}))
+
+    assert {:ok, []} = V.all(V.lscan(s, 0, "l", encoding: :tuple, from: {:exclusive, 1100}))
+
+    assert {:ok, rows} =
+             V.all(V.lscan(s, 0, "l", direction: :desc, from: {:exclusive, 3}, encoding: :tuple))
+
+    assert rows == Enum.reverse(Enum.take(terms, 3))
+  end
+
+  test "native projection and variable equality agree with ETS", %{s: s} do
+    fields = ["", "a", <<0, 0, 255>>, {}, {"x", {"y", <<0>>}}]
+    terms = [{}, {"a"} | for(a <- fields, b <- fields, do: {a, b})]
+    packed = Enum.sort(Enum.map(terms, &T.pack/1))
+    V.sadd(s, 0, "s", packed)
+    V.rpush(s, 0, "l", packed)
+    rows = Enum.map(packed, &{T.unpack(&1)})
+
+    for pattern <- [
+          :_,
+          :"$1",
+          {},
+          {"a"},
+          {"a", :_},
+          {"a", :"$7"},
+          {:"$2", :"$2"},
+          {:"$9", :"$1"},
+          {<<0, 0, 255>>, :"$0"},
+          {{}, :"$1"},
+          {{"x", {:"$1", <<0>>}}, :_},
+          {{"x", {"y", <<0>>}}, :"$1"}
+        ],
+        scan <- [&V.sscan(s, 0, "s", &1), &V.lscan(s, 0, "l", &1)] do
+      bindings = :ets.match_spec_compile([{{pattern}, [], [:"$$"]}])
+      objects = :ets.match_spec_compile([{{pattern}, [], [:"$_"]}])
+
+      assert V.all(scan.(match: pattern, encoding: :tuple)) ==
+               {:ok, :ets.match_spec_run(rows, bindings)}
+
+      assert V.all(scan.(match_object: pattern, encoding: :tuple)) ==
+               {:ok, Enum.map(:ets.match_spec_run(rows, objects), &elem(&1, 0))}
+    end
+  end
+
+  test "hash and score bindings span columns and project complete rows", %{s: s} do
+    key = T.pack({"a", <<0, 255>>})
+    V.hset(s, 0, "h", [{key, <<0, 255>>}])
+    V.zadd(s, 0, "z", [{2.0, key}])
+
+    assert {:ok, [[<<0, 255>>]]} =
+             V.all(V.hscan(s, 0, "h", encoding: {:tuple, :binary}, match: {{"a", :"$4"}, :"$4"}))
+
+    assert {:ok, [[{{"a", <<0, 255>>}, <<0, 255>>}]]} =
+             V.all(V.hscan(s, 0, "h", encoding: {:tuple, :binary}, match: :"$1"))
+
+    assert {:ok, [[{"a", <<0, 255>>}]]} =
+             V.all(V.zscan(s, 0, "z", encoding: :tuple, match: {:"$1", 2.0}))
+
+    assert {:ok, []} = V.all(V.zscan(s, 0, "z", encoding: :tuple, match: {:"$1", 2}))
+
+    assert {:ok, [{{"a", <<0, 255>>}, 2.0}]} =
+             V.all(V.zscan(s, 0, "z", encoding: :tuple, match_object: :_))
+
+    assert {:ok, [[key]]} == V.all(V.zscan(s, 0, "z", match: {:"$1", :_}))
+  end
+
+  test "malformed candidates return errors and limits stop before later pages", %{s: s} do
+    V.rpush(s, 0, "l", List.duplicate(T.pack({"ok"}), 512) ++ [<<5, 1, 0, 255>>])
+    assert {:ok, rows, rest} = V.next(V.lscan(s, 0, "l", encoding: :tuple, match: {:"$1"}), 512)
+    assert rows == List.duplicate(["ok"], 512)
+    assert {:error, :invalid_tuple} = V.all(rest)
+    V.sadd(s, 0, "s", [<<0>>])
+
+    assert {:error, :invalid_tuple} =
+             V.all(V.sscan(s, 0, "s", encoding: :tuple, match_object: :_))
+  end
+end

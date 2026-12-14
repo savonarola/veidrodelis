@@ -15,7 +15,8 @@ alias Veidrodelis, as: V
 {:ok, 2} = V.zadd(store, 0, "scores", [{100, "alice"}, {120, "bob"}])
 {:ok, 130.0} = V.zincrby(store, 0, "scores", 30, "alice")
 {:ok, 130.0} = V.zscore(store, 0, "scores", "alice")
-{:ok, top_ten} = V.zlast(store, 0, "scores", 10)
+{:ok, highest_scores} = V.zrange(store, 0, "scores", -10, -1)
+top_ten = Enum.reverse(highest_scores)
 ```
 
 The second argument is the database number. You can pass the handle to other Elixir processes in the same BEAM VM. Two VMs on the same host cannot share a standalone store. The VM releases the store when it collects the last reference. The data does not survive a VM restart.

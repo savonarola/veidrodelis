@@ -1327,7 +1327,9 @@ fn decode_score_bound(term: rustler::Term) -> Result<Bound<Score>, rustler::Erro
 
 /// Helper function to decode Elixir bound tuples into Rust Bound<storage::Bytes>
 /// Elixir format: :unbounded | {:included, value} | {:excluded, value}
-fn decode_lex_bound(term: rustler::Term) -> Result<Bound<storage::Bytes>, rustler::Error> {
+pub(crate) fn decode_lex_bound(
+    term: rustler::Term,
+) -> Result<Bound<storage::Bytes>, rustler::Error> {
     // Try to decode as atom first (for :unbounded)
     if let Ok(atom) = term.decode::<rustler::Atom>() {
         if atom == atoms::unbounded() {

@@ -325,14 +325,43 @@ fn handle_get<'a>(
 }
 
 // Key commands
+pub(crate) fn lex_range(opts: Option<&Term>) -> Result<crate::storage::LexRange, &'static str> {
+    use crate::storage::LexRange;
+    use crate::write_commands::decode_lex_bound;
+    let Some(opts) = opts else {
+        return Ok(LexRange::default());
+    };
+    let options = opts
+        .decode::<Vec<(Atom, Term)>>()
+        .map_err(|_| "expected range options")?;
+    let mut range = LexRange::default();
+    for &(key, value) in &options {
+        if key == atoms::prefix() && options.len() == 1 {
+            return Ok(LexRange::prefix(
+                value
+                    .decode::<Binary>()
+                    .map_err(|_| "expected binary prefix")?
+                    .as_slice(),
+            ));
+        } else if key == atoms::min() {
+            range.min = decode_lex_bound(value).map_err(|_| "invalid min bound")?;
+        } else if key == atoms::max() {
+            range.max = decode_lex_bound(value).map_err(|_| "invalid max bound")?;
+        } else {
+            return Err("expected prefix or min/max bounds");
+        }
+    }
+    Ok(range)
+}
+
 fn handle_first<'a>(
     env: rustler::Env<'a>,
     inner: &StorageInner,
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 1 {
-        return Err("FIRST requires exactly 1 argument: count");
+    if args.len() != 1 && args.len() != 2 {
+        return Err("FIRST requires 1 argument: count and optional range");
     }
 
     let Ok(count) = args[0].decode::<u64>() else {
@@ -340,7 +369,7 @@ fn handle_first<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "FIRST count is too large")?;
-    let keys = inner.first(db, count);
+    let keys = inner.key_page(db, count, &lex_range(args.get(1))?, None, false);
     let binaries: Vec<rustler::Binary> = keys
         .iter()
         .map(|k| {
@@ -358,8 +387,8 @@ fn handle_last<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 1 {
-        return Err("LAST requires exactly 1 argument: count");
+    if args.len() != 1 && args.len() != 2 {
+        return Err("LAST requires 1 argument: count and optional range");
     }
 
     let Ok(count) = args[0].decode::<u64>() else {
@@ -367,7 +396,7 @@ fn handle_last<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "LAST count is too large")?;
-    let keys = inner.last(db, count);
+    let keys = inner.key_page(db, count, &lex_range(args.get(1))?, None, true);
     let binaries: Vec<rustler::Binary> = keys
         .iter()
         .map(|k| {
@@ -385,8 +414,8 @@ fn handle_next<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("NEXT requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("NEXT requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -395,7 +424,13 @@ fn handle_next<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "NEXT count is too large")?;
-    let keys = inner.next(db, key.as_slice(), count);
+    let keys = inner.key_page(
+        db,
+        count,
+        &lex_range(args.get(2))?,
+        Some(key.as_slice()),
+        false,
+    );
     let binaries: Vec<rustler::Binary> = keys
         .iter()
         .map(|k| {
@@ -413,8 +448,8 @@ fn handle_prev<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("PREV requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("PREV requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -423,7 +458,13 @@ fn handle_prev<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "PREV count is too large")?;
-    let keys = inner.prev(db, key.as_slice(), count);
+    let keys = inner.key_page(
+        db,
+        count,
+        &lex_range(args.get(2))?,
+        Some(key.as_slice()),
+        true,
+    );
     let binaries: Vec<rustler::Binary> = keys
         .iter()
         .map(|k| {
@@ -515,8 +556,8 @@ fn handle_sfirst<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("SFIRST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("SFIRST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -525,7 +566,14 @@ fn handle_sfirst<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "SFIRST count is too large")?;
-    match inner.sfirst(db, key.as_slice(), count) {
+    match inner.set_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        false,
+    ) {
         Ok(members) => {
             let binaries: Vec<rustler::Binary> = members
                 .iter()
@@ -547,8 +595,8 @@ fn handle_slast<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("SLAST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("SLAST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -557,7 +605,14 @@ fn handle_slast<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "SLAST count is too large")?;
-    match inner.slast(db, key.as_slice(), count) {
+    match inner.set_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        true,
+    ) {
         Ok(members) => {
             let binaries: Vec<rustler::Binary> = members
                 .iter()
@@ -579,8 +634,8 @@ fn handle_snext<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("SNEXT requires exactly 3 arguments: key, member, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("SNEXT requires 3 arguments: key, member, count and optional range");
     }
 
     let (Ok(key), Ok(member), Ok(count)) = (
@@ -592,7 +647,14 @@ fn handle_snext<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "SNEXT count is too large")?;
-    match inner.snext(db, key.as_slice(), member.as_slice(), count) {
+    match inner.set_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(member.as_slice()),
+        false,
+    ) {
         Ok(members) => {
             let binaries: Vec<rustler::Binary> = members
                 .iter()
@@ -614,8 +676,8 @@ fn handle_sprev<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("SPREV requires exactly 3 arguments: key, member, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("SPREV requires 3 arguments: key, member, count and optional range");
     }
 
     let (Ok(key), Ok(member), Ok(count)) = (
@@ -627,7 +689,14 @@ fn handle_sprev<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "SPREV count is too large")?;
-    match inner.sprev(db, key.as_slice(), member.as_slice(), count) {
+    match inner.set_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(member.as_slice()),
+        true,
+    ) {
         Ok(members) => {
             let binaries: Vec<rustler::Binary> = members
                 .iter()
@@ -1032,8 +1101,8 @@ fn handle_hfirst<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("HFIRST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("HFIRST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -1042,7 +1111,14 @@ fn handle_hfirst<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "HFIRST count is too large")?;
-    match inner.hfirst(db, key.as_slice(), count) {
+    match inner.hash_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        false,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
                 .iter()
@@ -1066,8 +1142,8 @@ fn handle_hlast<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("HLAST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("HLAST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -1076,7 +1152,14 @@ fn handle_hlast<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "HLAST count is too large")?;
-    match inner.hlast(db, key.as_slice(), count) {
+    match inner.hash_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        true,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
                 .iter()
@@ -1100,8 +1183,8 @@ fn handle_hnext<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("HNEXT requires exactly 3 arguments: key, field, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("HNEXT requires 3 arguments: key, field, count and optional range");
     }
 
     let (Ok(key), Ok(field), Ok(count)) = (
@@ -1113,7 +1196,14 @@ fn handle_hnext<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "HNEXT count is too large")?;
-    match inner.hnext(db, key.as_slice(), field.as_slice(), count) {
+    match inner.hash_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(field.as_slice()),
+        false,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
                 .iter()
@@ -1137,8 +1227,8 @@ fn handle_hprev<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("HPREV requires exactly 3 arguments: key, field, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("HPREV requires 3 arguments: key, field, count and optional range");
     }
 
     let (Ok(key), Ok(field), Ok(count)) = (
@@ -1150,7 +1240,14 @@ fn handle_hprev<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "HPREV count is too large")?;
-    match inner.hprev(db, key.as_slice(), field.as_slice(), count) {
+    match inner.hash_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(field.as_slice()),
+        true,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
                 .iter()
@@ -1459,8 +1556,8 @@ fn handle_zfirst<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("ZFIRST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("ZFIRST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -1469,7 +1566,14 @@ fn handle_zfirst<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "ZFIRST count is too large")?;
-    match inner.zfirst(db, key.as_slice(), count) {
+    match inner.zset_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        false,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
@@ -1494,8 +1598,8 @@ fn handle_zlast<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 2 {
-        return Err("ZLAST requires exactly 2 arguments: key, count");
+    if args.len() != 2 && args.len() != 3 {
+        return Err("ZLAST requires 2 arguments: key, count and optional range");
     }
 
     let (Ok(key), Ok(count)) = (args[0].decode::<rustler::Binary>(), args[1].decode::<u64>())
@@ -1504,7 +1608,14 @@ fn handle_zlast<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "ZLAST count is too large")?;
-    match inner.zlast(db, key.as_slice(), count) {
+    match inner.zset_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(2))?,
+        None,
+        true,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
@@ -1529,8 +1640,8 @@ fn handle_znext<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("ZNEXT requires exactly 3 arguments: key, member, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("ZNEXT requires 3 arguments: key, member, count and optional range");
     }
 
     let (Ok(key), Ok(member), Ok(count)) = (
@@ -1542,7 +1653,14 @@ fn handle_znext<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "ZNEXT count is too large")?;
-    match inner.znext(db, key.as_slice(), member.as_slice(), count) {
+    match inner.zset_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(member.as_slice()),
+        false,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
@@ -1567,8 +1685,8 @@ fn handle_zprev<'a>(
     db: u64,
     args: &[rustler::Term<'a>],
 ) -> ReadResult<'a> {
-    if args.len() != 3 {
-        return Err("ZPREV requires exactly 3 arguments: key, member, count");
+    if args.len() != 3 && args.len() != 4 {
+        return Err("ZPREV requires 3 arguments: key, member, count and optional range");
     }
 
     let (Ok(key), Ok(member), Ok(count)) = (
@@ -1580,7 +1698,14 @@ fn handle_zprev<'a>(
     };
 
     let count = usize::try_from(count).map_err(|_| "ZPREV count is too large")?;
-    match inner.zprev(db, key.as_slice(), member.as_slice(), count) {
+    match inner.zset_page(
+        db,
+        key.as_slice(),
+        count,
+        &lex_range(args.get(3))?,
+        Some(member.as_slice()),
+        true,
+    ) {
         Ok(entries) => {
             let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
                 .iter()
