@@ -491,7 +491,7 @@ With `role: :replica`, a few Valkey replicas can serve many application nodes, r
 
 ## Benchmarks
 
-We compared a standalone store with an ETS `:set` on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). Both benchmarks use 100,000 keys and 16-byte values. The numbers below are medians of five runs.
+For local reads and writes, we compared a standalone store with an ETS `:set` on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). These two benchmarks use 100,000 keys and 16-byte values. We report the median of five runs.
 
 ### Local reads
 
@@ -523,13 +523,41 @@ Time in **nanoseconds per update** with one writer. `set` replaces existing valu
 
 For batches, ETS accepts a list of objects in `:ets.insert/2` or a list of updates to one object in `:ets.update_counter/3`. Both were faster than `write_tx/3` here. With `write_tx/3` you can also mix operations on different keys. A loop of individual ETS calls does not make the batch atomic.
 
+### Nested tuple matching
+
+Each reader matched the same prefix in a set of 100,000 nested tuples. Each query returned 100 bindings. We compared ETS `:ordered_set` with two Veidrodelis scan modes. The results fit in one page of 512 entries. Each measurement lasted 500 ms.
+
+#### Read-only throughput
+
+Completed queries per second across all readers:
+
+| Readers | ETS | Paged | Atomic |
+|---:|---:|---:|---:|
+| 1 | 90,315 | 104,848 | 88,703 |
+| 8 | 602,312 | 732,538 | 469,523 |
+| 32 | 664,302 | 793,477 | 648,279 |
+
+#### 32 readers and one writer
+
+The writer repeatedly added and removed a member outside the matching prefix. Each addition and removal counted as one write.
+
+| Store | Queries/s | Writes/s |
+|---|---:|---:|
+| ETS | 451,267 | 17,353 |
+| Veidrodelis, paged | 679,209 | 1,011 |
+| Veidrodelis, atomic | 609,610 | 2,210 |
+
+Paged scans completed the most queries, but the writer made much less progress than with ETS.
+
 ### Running the benchmarks
 
-Run from the project directory with the default settings. The first command builds the NIFs in release mode.
+Run from the project directory. The first command builds the NIFs in release mode.
 
 ```sh
 mix do compile --force + run benchmark/point_reads.exs
 mix run benchmark/writes.exs
+env GROUPS=1000 ROWS=100 CASES=nested KINDS=set LOADS=hot,hot+writer MS=500 \
+  mix run benchmark/concurrent_matches.exs
 ```
 
 The [read benchmark](benchmark/point_reads.exs) reports one run at a time. Use the `standalone` rows for the comparison above. The [write benchmark](benchmark/writes.exs) reports the median of five runs. Set `BATCH` to change the batch size in either benchmark.
