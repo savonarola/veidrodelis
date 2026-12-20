@@ -100,22 +100,21 @@ impl Source<'_> {
     pub fn read<'a>(
         &self,
         env: Env<'a>,
+        db: u64,
         wait: bool,
         read: impl FnOnce(&crate::StorageInner) -> Term<'a>,
     ) -> Term<'a> {
         self.with_storage(env, |storage| {
             // Only a dirty scheduler may wait behind a replication batch.
-            let inner = if wait {
-                storage.data.read()
-            } else if let Some(guard) = storage.data.try_read() {
-                guard
-            } else {
-                return atoms::busy().encode(env);
-            };
-            if inner.diverged {
-                return (atoms::error(), atoms::diverged()).encode(env);
-            }
-            read(&inner)
+            storage
+                .data
+                .read(db, wait, |inner| {
+                    if storage.data.diverged() {
+                        return (atoms::error(), atoms::diverged()).encode(env);
+                    }
+                    read(inner)
+                })
+                .unwrap_or_else(|| atoms::busy().encode(env))
         })
     }
 

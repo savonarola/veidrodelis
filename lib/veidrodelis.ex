@@ -164,7 +164,8 @@ defmodule Veidrodelis do
   def result({_, _, ticket}), do: Vdr.TS.ticket_result(ticket)
 
   @doc """
-  Runs a list of writes or a Lua script under one exclusive store lock.
+  Runs a list of writes or a Lua script atomically. A commit locks every
+  database touched by the batch. Lua writes and `flushall/1` lock all databases.
 
   Each tuple contains a write function name and its arguments after the database.
   Commands run in order. An error appears in the result list and later commands
@@ -185,7 +186,7 @@ defmodule Veidrodelis do
       {:ok, 5} = Veidrodelis.write_tx(store, 0, "return ts.incr('n')")
 
   To replace a dataset, prepare a second database. Swap it with the current
-  database and clear the previous contents while holding the same lock.
+  database and clear the previous contents while holding both database locks.
 
       {:ok, true} = Veidrodelis.mset(store, 1, [{"n", "42"}])
       {:ok, [{:ok, true}, {:ok, true}]} =

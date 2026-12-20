@@ -1,4 +1,6 @@
-use crate::{atoms, lua_result, run_script, standalone, write_commands, TStorage};
+use crate::{
+    atoms, lua_result, run_script, standalone, write_commands, Scope, StorageInner, TStorage,
+};
 use parking_lot::Mutex;
 use rustler::{
     env::SavedTerm, types::list::ListIterator, Atom, Binary, Encoder, Env, LocalPid, OwnedEnv,
@@ -207,22 +209,51 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     if staging.owner.get().is_some_and(|pid| *pid != env.pid()) {
         return staging.committed.load(Ordering::Acquire);
     }
-    // Lua readers take these locks in the same order.
-    let lua = store.lua.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inner = store.data.write();
-    let (epoch, batch) = {
+    // Detach first so lock planning and waiting never block submissions.
+    let (epoch, mut batch) = {
         let mut q = staging.queue.lock();
+        if q.requests.is_empty() {
+            return staging.committed.load(Ordering::Acquire);
+        }
         q.commits += 1;
         q.commands += q.weight as u64;
         q.peak = q.peak.max(q.weight);
         q.weight = 0;
         (q.epoch, std::mem::take(&mut q.requests))
     };
-    // Keep ticket and input destructors outside the storage lock.
-    let mut batch = batch;
-    for request in &mut batch {
-        let db = request.db;
-        let result = match &mut request.input {
+    let mut scope = Scope::Empty;
+    for request in &batch {
+        match &request.input {
+            Input::Term(Some(heap), input, replica) => heap.run(|env| {
+                let cmd = input.load(env);
+                if replica.is_some() {
+                    scope.replica(cmd.into_list_iterator().unwrap());
+                } else {
+                    scope.standalone(request.db, cmd);
+                }
+            }),
+            _ => scope.add(request.db),
+        }
+        if matches!(scope, Scope::All) {
+            break;
+        }
+    }
+    // Lua readers take the VM lock before their database lock.
+    let lua =
+        matches!(scope, Scope::All).then(|| store.lua.lock().unwrap_or_else(|e| e.into_inner()));
+    store.data.write(&scope, |inner| {
+        for request in &mut batch {
+            request.apply(store, inner, lua.as_deref());
+        }
+    });
+    staging.committed.store(epoch, Ordering::Release);
+    epoch
+}
+
+impl Request {
+    fn apply(&mut self, store: &TStorage, inner: &mut StorageInner, lua: Option<&mlua::Lua>) {
+        let db = self.db;
+        let result = match &mut self.input {
             Input::Increment(key) => Output::Increment(inner.incr(db, key)),
             Input::Set(key, value) => {
                 inner.set(db, key, value);
@@ -237,9 +268,9 @@ fn commit(env: Env, store: &TStorage) -> u64 {
                             .decode::<ListIterator>()
                             .unwrap()
                             .map(|term| {
-                                let result = write_commands::execute(&mut inner, term);
+                                let result = write_commands::execute(inner, term);
                                 if *fail_closed && result.is_err() {
-                                    inner.diverged = true;
+                                    store.data.diverge();
                                 }
                                 result
                             })
@@ -250,19 +281,20 @@ fn commit(env: Env, store: &TStorage) -> u64 {
                             results.encode(env)
                         }
                     } else if cmd.is_list() || cmd.is_tuple() {
-                        standalone::run(env, &mut inner, db, cmd)
+                        standalone::run(env, inner, db, cmd)
                     } else {
-                        lua_result(env, inner.write_tx(db, &lua, |lua| run_script(lua, cmd)))
+                        lua_result(
+                            env,
+                            inner.write_tx(db, lua.expect("Lua requires all databases"), |lua| {
+                                run_script(lua, cmd)
+                            }),
+                        )
                     };
                     heap.save(value)
                 });
                 Output::Term(heap, result)
             }
         };
-        *request.ticket.result.lock() = Some(result);
+        *self.ticket.result.lock() = Some(result);
     }
-    drop(inner);
-    drop(lua);
-    staging.committed.store(epoch, Ordering::Release);
-    epoch
 }

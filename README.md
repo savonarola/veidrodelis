@@ -135,7 +135,7 @@ end
 {:ok, bonus_score} = V.write_tx(store, 0, script)
 ```
 
-Other processes cannot read or write the store between commands. A command error does not stop a batch. A script error stops the script. Neither rolls back earlier writes.
+Readers cannot observe intermediate changes in the affected databases. A command error does not stop a batch. A script error stops the script. Neither rolls back earlier writes.
 
 ### Write operations
 
@@ -164,6 +164,20 @@ uses arrays for tuples and lists, and strings for option atoms. For example,
 `ts.lmove('in', 'out', 'right', 'left')`. In `hgetdel` and `bitfield` results,
 Lua uses `false` for missing entries to preserve array positions.
 
+### Publishing a key from another database
+
+Suppose readers use a price list in database 0. You can spend several minutes building a replacement hash in database 1. Writes confined to database 1 leave database 0 available to readers.
+
+```elixir
+{:ok, _} = V.hset(store, 1, "prices", "apple", "120")
+{:ok, _} = V.hset(store, 1, "prices", "pear", "150")
+{:ok, true} = V.move(store, 1, "prices", 0, true)
+```
+
+The final `true` replaces the live key. `move` transfers the hash and removes it from database 1. Use `V.copy(store, 1, "prices", "prices", true, 0)` to keep the staging copy. Copying a large hash takes more work than moving it.
+
+The committer locks every database touched by the batch. The batch containing `move` or `copy` locks both databases. If you submit the staging writes asynchronously, await the last ticket before publishing to put the transfer in a separate batch. Check individual results for errors. Lua writes and `flushall` lock all databases.
+
 ### Replacing a dataset
 
 To replace a dataset atomically, write to an inactive database first:
@@ -174,7 +188,7 @@ To replace a dataset atomically, write to an inactive database first:
 {:ok, true} = V.flushdb(store, 1)
 ```
 
-To swap and clear under one lock, use
+To swap and clear in one transaction, use
 `V.write_tx(store, 1, [{:swapdb, 0}, {:flushdb}])`. The selected database
 remains 1 after the swap. `flushall` clears every database.
 
@@ -206,7 +220,7 @@ The `[:veidrodelis, :divergence]` telemetry event reports `%{count: 1}` with `:d
 
 ### Replicated transactions
 
-Veidrodelis buffers writes between `MULTI` and `EXEC` in the replication stream and applies them under one storage lock. The server also uses these boundaries for multi-write scripts and functions. Watches receive updates after commit.
+Veidrodelis buffers writes between `MULTI` and `EXEC` in the replication stream and locks all affected databases before applying the transaction. The server also uses these boundaries for multi-write scripts and functions. Watches receive updates after commit.
 
 The replica process groups live writes using the same `commit_interval` option. It commits pending writes before handling a watch change, an explicit ACK request or a disconnect. An open `MULTI` stays buffered across partial resynchronization until `EXEC`. Snapshot loading and streams with custom command filters apply batches synchronously.
 
@@ -252,7 +266,7 @@ cursor = V.scan(store, 0, prefix: "user:", direction: :desc)
 {:ok, remaining} = V.all(rest, limit: 100)
 ```
 
-`V.all/2` returns all remaining results. `limit:` sets the number of entries examined per storage read. It defaults to 512. Between reads, writes can change the results. Use `V.all(cursor, limit: :infinity)` to read the remaining range atomically under one read lock. Writers wait for the read to finish. Both `next` and `all` return `{:error, reason}` on failure.
+`V.all/2` returns all remaining results. `limit:` sets the number of entries examined per storage read. It defaults to 512. Between reads, writes can change the results. Use `V.all(cursor, limit: :infinity)` to read the remaining range atomically under one read lock. Commits that touch that database wait for the read to finish. Both `next` and `all` return `{:error, reason}` on failure.
 
 Choose at most one filter: `prefix:`, `from:`, `match:` or `match_object:`. The default direction is `:asc`. Use `from: {:inclusive, key}` to include the starting key or `from: {:exclusive, key}` to skip it. With `direction: :desc`, the scan proceeds toward smaller keys.
 
@@ -384,7 +398,7 @@ If you just need the members of a range, use `zrange` directly. The script holds
 
 Run trusted scripts only. Source and compiled scripts share globals across reads and databases on the same VM. Use `local` for temporary values. A snapshot swap replaces the VM and resets its globals.
 
-Scripts can use read-only storage functions through `ts`, basic Lua functions and the table, string and math libraries. Scripts cannot load modules, access files or run shell commands. `lua_memory_limit` defaults to 64 MiB per VM. The minimum is 1 MiB. `lua_instruction_limit` defaults to one million instructions per read, checked in blocks of 10,000. C library calls, including `string.find`, `match`, `gmatch` and `gsub`, can hold the storage lock without consuming Lua instructions. The instruction budget does not bound their runtime. Returned tables are limited to 64 levels and one million converted values. Exceeding a limit returns an error.
+Scripts can use read-only storage functions through `ts`, basic Lua functions and the table, string and math libraries. Scripts cannot load modules, access files or run shell commands. `lua_memory_limit` defaults to 64 MiB per VM. The minimum is 1 MiB. `lua_instruction_limit` defaults to one million instructions per read, checked in blocks of 10,000. C library calls, including `string.find`, `string.match` and `string.gsub`, can hold database locks without consuming Lua instructions. The instruction budget does not bound their runtime. Returned tables are limited to 64 levels and one million converted values. Exceeding a limit returns an error.
 
 ```elixir
 # Compile once
@@ -578,7 +592,7 @@ The writer repeatedly added and removed a member outside the matching prefix. Ea
 | Veidrodelis, paged | 652,483 | 149 |
 | Veidrodelis, atomic | 534,682 | 353 |
 
-With concurrent writes enabled, ETS sustained nearly its read-only throughput while completing far more writes. This workload lets ETS read and write different key ranges. Veidrodelis takes an exclusive lock on the whole store for each commit.
+With concurrent writes enabled, ETS sustained nearly its read-only throughput while completing far more writes. This workload lets ETS read and write different key ranges. Both Veidrodelis operations use the same database, so the writer needs exclusive access to that database.
 
 ### Pipelined counter updates
 
@@ -612,6 +626,7 @@ Run from the project directory. The first command builds the NIFs in release mod
 mix do compile --force + run benchmark/point_reads.exs
 OPS=30000 mix run benchmark/writes.exs
 READERS=0,32 mix run benchmark/staged_writes.exs
+WRITE_DB=1 READERS=8,32 MODES=async_tx,publish mix run benchmark/staged_writes.exs
 for wc in false true; do
   env ETS_WRITE_CONCURRENCY="$wc" GROUPS=1000 ROWS=100 READERS=1,8,32 \
     CASES=nested KINDS=set LOADS=hot,hot+writer MS=500 \

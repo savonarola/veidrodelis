@@ -32,11 +32,15 @@ Use `Veidrodelis.write_tx/3` to update several keys together:
 ])
 ```
 
-If a write depends on an earlier read, pass a Lua script instead of a command list. Other processes cannot access the store during the transaction. An error stops a script but does not stop a command list. Earlier writes remain in the store in either case.
+If a write depends on an earlier read, pass a Lua script instead of a command list. Readers cannot observe partial changes in the affected databases. An error stops a script but does not stop a command list. Earlier writes remain in the store in either case.
 
 ### Write visibility and completion
 
-Each store has one queue and one committer. Submitting a write takes the queue lock. Readers use a shared storage lock and see only committed data. The committer takes the exclusive storage lock and applies queued writes in order. A long read can delay a commit. A large commit can delay reads in any database in that store.
+Each store has one queue and one committer. Readers take a shared lock on their selected database. The committer detaches the pending batch, identifies the databases it touches and locks them exclusively in ascending database order. It applies the writes in submission order before releasing any database lock. New submissions enter the next batch.
+
+A long read can delay a commit that needs the same database. Later writes wait behind that commit, even if they target another database. Reads on unrelated databases can continue. `FLUSHDB` locks its database. `MOVE`, cross-database `COPY` and `SWAPDB` lock both databases. `FLUSHALL` and Lua writes lock every database because a script can choose its targets at runtime. Lua reads lock the selected database. Scripts share one Lua VM per store.
+
+For example, build a replacement hash in database 1 while readers use database 0. Publish the completed hash with `V.move(store, 1, "prices", 0, true)`. Only the batch containing the move needs database 0 if all earlier batches wrote exclusively to database 1. Use one `read_tx/3` to read several fields consistently across a possible replacement.
 
 Synchronous calls such as `V.incr/3` wait for the result. If later writes do not depend on earlier results, submit them asynchronously:
 

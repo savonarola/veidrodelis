@@ -57,7 +57,7 @@ macro_rules! direct_read {
     (@nif $name:ident, $handler:ident, |$inner:ident, $db:ident| ($($ctx:expr),+), $($arg:ident),+) => {
         #[rustler::nif]
         fn $name<'a>(env: Env<'a>, source: crate::handle::Source, $db: u64, $($arg: Term<'a>),+) -> Term<'a> {
-            source.read(env, false, |$inner| {
+            source.read(env, $db, false, |$inner| {
                 $handler(env, $($ctx),+, &[$($arg),+])
                     .unwrap_or_else(|reason| encode_error(env, reason))
             })

@@ -20,7 +20,7 @@ pub use zset_index::Score;
 pub use zsets::Aggregate;
 
 use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, OnceLock};
 
 use database::Database;
 type Databases = BTreeMap<u64, Database>;
@@ -64,10 +64,9 @@ fn rank_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
 
 /// Inner storage structure
 pub struct StorageInner {
-    pub(crate) diverged: bool,
     pub(crate) instruction_blocks: u64,
     pub(crate) map: Databases,
-    drop_queue: Option<mpsc::Sender<Databases>>,
+    drop_queue: Arc<OnceLock<mpsc::Sender<Databases>>>,
 }
 
 impl Drop for StorageInner {
@@ -88,7 +87,7 @@ impl StorageInner {
         if databases.is_empty() {
             return;
         }
-        let queue = self.drop_queue.get_or_insert_with(|| {
+        let queue = self.drop_queue.get_or_init(|| {
             let (sender, receiver) = mpsc::channel::<Databases>();
             let _ = std::thread::Builder::new()
                 .name("vdr-storage-drop".into())
@@ -104,10 +103,17 @@ impl StorageInner {
 
     pub fn new(instructions: u64) -> Self {
         StorageInner {
-            diverged: false,
             map: BTreeMap::new(),
-            drop_queue: None,
+            drop_queue: Arc::default(),
             instruction_blocks: instructions.div_ceil(10_000),
+        }
+    }
+
+    pub(crate) fn empty_like(&self) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            drop_queue: self.drop_queue.clone(),
+            instruction_blocks: self.instruction_blocks,
         }
     }
 

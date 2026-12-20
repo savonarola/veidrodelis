@@ -1,4 +1,5 @@
 mod atoms;
+mod databases;
 mod handle;
 mod matcher;
 mod mutations;
@@ -9,7 +10,7 @@ mod storage;
 mod write_commands;
 
 // for Encoder trait (.encode())
-use parking_lot::RwLock;
+use databases::{Databases, Scope};
 use rustler::Encoder;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -18,7 +19,7 @@ use storage::StorageInner;
 
 pub struct TStorage {
     staging: staging::Staging,
-    data: RwLock<StorageInner>,
+    data: Databases,
     lua: Mutex<mlua::Lua>,
 }
 
@@ -103,7 +104,7 @@ impl rustler::Resource for PrefixWatchTree {}
 fn create_storage(env: rustler::Env, instructions: u64, memory: usize) -> rustler::Term {
     rustler::ResourceArc::new(TStorage {
         staging: staging::Staging::default(),
-        data: RwLock::new(StorageInner::new(instructions)),
+        data: Databases::new(instructions),
         lua: Mutex::new(storage::lua::new_lua(memory)),
     })
     .encode(env)
@@ -168,18 +169,12 @@ fn destroy_storage<'a>(
     env: rustler::Env<'a>,
     storage: rustler::ResourceArc<TStorage>,
 ) -> rustler::Term<'a> {
-    // Lock the storage
-    let mut inner = storage.data.write();
-
-    // Clear all entries using encapsulated method
-    inner.clear();
-
-    // Return :ok
+    storage.data.write(&Scope::All, StorageInner::clear);
     atoms::ok().encode(env)
 }
 
 // Batch write command execution NIF
-// Executes multiple write commands under a single write lock
+// Acquire every affected database before applying the first command.
 #[rustler::nif(name = "tx", schedule = "DirtyCpu")]
 fn execute_write_commands<'a>(
     env: rustler::Env<'a>,
@@ -187,21 +182,20 @@ fn execute_write_commands<'a>(
     commands: Vec<rustler::Term<'a>>,
     fail_closed: bool,
 ) -> rustler::Term<'a> {
-    // Lock the storage once for all commands
-    let mut inner = storage.data.write();
-
-    let mut results = Vec::with_capacity(commands.len());
-
-    // Execute each command
-    for cmd_term in commands {
-        let result = write_commands::execute(&mut inner, cmd_term);
-        if fail_closed && result.is_err() {
-            inner.diverged = true;
-        }
-        results.push(result);
-    }
-
-    drop(inner);
+    let mut scope = Scope::Empty;
+    scope.replica(commands.iter().copied());
+    let results = storage.data.write(&scope, |inner| {
+        commands
+            .into_iter()
+            .map(|cmd| {
+                let result = write_commands::execute(inner, cmd);
+                if fail_closed && result.is_err() {
+                    storage.data.diverge();
+                }
+                result
+            })
+            .collect::<Vec<_>>()
+    });
     results.encode(env)
 }
 
@@ -234,7 +228,7 @@ fn read_commands<'a>(
     commands: rustler::types::list::ListIterator<'a>,
     wait: bool,
 ) -> rustler::Term<'a> {
-    source.read(env, wait, |inner| {
+    source.read(env, db, wait, |inner| {
         let database = inner.read_db(db);
         let mut results = read_commands::Results::new();
         for cmd in commands {
@@ -368,13 +362,16 @@ fn execute_tx_lua<'a>(
 ) -> rustler::Term<'a> {
     source.with_storage(env, |storage| {
         let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
-        let inner = storage.data.read();
-        if inner.diverged {
-            return (atoms::error(), atoms::diverged()).encode(env);
+        let result = storage.data.read(db, true, |inner| {
+            if storage.data.diverged() {
+                return None;
+            }
+            Some(inner.tx(db, &lua, |lua| run_script(lua, script)))
+        });
+        match result {
+            Some(Some(value)) => lua_result(env, value),
+            _ => (atoms::error(), atoms::diverged()).encode(env),
         }
-        let result = inner.tx(db, &lua, |lua| run_script(lua, script));
-        drop(inner);
-        lua_result(env, result)
     })
 }
 

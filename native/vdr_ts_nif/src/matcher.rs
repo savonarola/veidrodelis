@@ -698,7 +698,7 @@ fn match_page<'a>(
             results: Results::new(),
         },
     };
-    source.read(env, wait, |inner| {
+    source.read(env, db, wait, |inner| {
         match page.read(
             inner,
             db,
