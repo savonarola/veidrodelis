@@ -74,6 +74,7 @@ defmodule Veidrodelis do
   @type instance_id :: term()
   @opaque read_handle :: {Vdr.ReadHandle, Vdr.TS.reader()}
   @opaque store :: {Vdr.Store, Vdr.TS.storage()}
+  @opaque ticket :: {pid(), pos_integer(), reference()}
   @type key :: binary()
   @type hash_key :: binary()
   @typedoc """
@@ -95,6 +96,8 @@ defmodule Veidrodelis do
   Pass the handle to any read or write function. Elixir processes in the same
   BEAM VM can share it. The VM releases the store when it collects the last reference.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
+  `:commit_interval` delays the first pending write by 1 ms by default.
+  Set it to `0` to schedule a commit immediately.
 
   Keys and hash fields do not expire. Use `del/3` or `hdel/4` to remove them.
   `msetex/3` and `hsetex/5` accept no expiration options.
@@ -105,9 +108,60 @@ defmodule Veidrodelis do
   """
   @spec standalone_storage(keyword()) :: {:ok, store()}
   def standalone_storage(opts \\ []) do
-    Keyword.validate!(opts, [:lua_instruction_limit, :lua_memory_limit])
-    {:ok, {Vdr.Store, Vdr.TS.create(opts)}}
+    Keyword.validate!(opts, [:lua_instruction_limit, :lua_memory_limit, :commit_interval])
+    interval = Vdr.TS.Committer.interval(opts)
+    store = Vdr.TS.create(opts)
+    :ok = Vdr.TS.Committer.start(store, interval)
+    {:ok, {Vdr.Store, store}}
   end
+
+  @doc """
+  Submits one write. Dropping its ticket does not cancel the write.
+  A full queue blocks submission until the committer makes room.
+
+      {:ok, first} = Veidrodelis.write_async(store, 0, {:set, "n", "1"})
+      {:ok, last} = Veidrodelis.write_async(store, 0, {:incr, "n"})
+      :ok = Veidrodelis.await(last)
+      {:ok, true} = Veidrodelis.result(first)
+      {:ok, 2} = Veidrodelis.result(last)
+  """
+  @spec write_async(store(), db(), command()) :: {:ok, ticket()} | {:error, term()}
+  def write_async({Vdr.Store, store}, db, cmd) when is_tuple(cmd),
+    do: Vdr.TS.submit(store, db, cmd)
+
+  def write_async({Vdr.Store, _}, _, _), do: {:error, :invalid_write_input}
+  def write_async(_, _, _), do: {:error, :read_only}
+
+  @doc "Submits a `write_tx/3` transaction and returns a ticket for its entire result."
+  @spec write_tx_async(store(), db(), [command()] | lua_script() | lua_compiled_script()) ::
+          {:ok, ticket()} | {:error, term()}
+  def write_tx_async({Vdr.Store, store}, db, input)
+      when is_list(input) or is_reference(input) or is_binary(input),
+      do: Vdr.TS.submit(store, db, input)
+
+  def write_tx_async({Vdr.Store, _}, _, _), do: {:error, :invalid_write_input}
+  def write_tx_async(_, _, _), do: {:error, :read_only}
+
+  @doc "Checks whether the write has completed, including writes that returned errors."
+  @spec committed?(ticket()) :: boolean()
+  def committed?({_, _, ticket}), do: Vdr.TS.completed(ticket)
+
+  @doc "Waits for this write and all earlier writes on this store. Check `result/1` for errors."
+  @spec await(ticket()) :: :ok | {:error, :committer_down}
+  def await({pid, epoch, _} = ticket) do
+    if committed?(ticket) do
+      :ok
+    else
+      case Vdr.TS.Committer.wait(pid, epoch) do
+        :ok -> :ok
+        error -> if committed?(ticket), do: :ok, else: error
+      end
+    end
+  end
+
+  @doc "Returns `:pending` or the original command or transaction result."
+  @spec result(ticket()) :: :pending | {:ok, term()} | {:error, term()}
+  def result({_, _, ticket}), do: Vdr.TS.ticket_result(ticket)
 
   @doc """
   Runs a list of writes or a Lua script under one exclusive store lock.
@@ -378,6 +432,7 @@ defmodule Veidrodelis do
     * `:password` - Valkey password (default: nil). Only for direct connections.
     * `:ssl` - Use SSL/TLS (default: false). Only for direct connections.
     * `:ssl_opts` - SSL options (default: []). Only for direct connections.
+    * `:commit_interval` - Milliseconds before committing pending stream writes (default: 1).
     * `:on_write_error` - `:resync` (default) requests a full snapshot on a replicated write error.
       Reads return `{:error, :diverged}` until recovery. `:log` logs the error and continues.
     * `:transaction_limit` - Maximum buffered commands between `MULTI` and `EXEC`

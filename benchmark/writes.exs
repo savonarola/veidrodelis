@@ -12,7 +12,7 @@ defmodule Writes do
     batch = integer("BATCH", 8)
     bytes = integer("BYTES", 16)
     true = keys >= batch and ops >= batch and batch > 0 and bytes > 0
-    {:ok, store} = V.standalone_storage()
+    {:ok, store} = V.standalone_storage(commit_interval: integer("INTERVAL", 0))
     table = :ets.new(:writes, [:set, :public, write_concurrency: true])
     value = :binary.copy("x", bytes)
     IO.puts("keys=#{keys} ops=#{ops} batch=#{batch} bytes=#{bytes} (ns/update)")

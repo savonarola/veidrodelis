@@ -3,6 +3,7 @@ mod handle;
 mod matcher;
 mod mutations;
 mod read_commands;
+mod staging;
 mod standalone;
 mod storage;
 mod write_commands;
@@ -16,12 +17,17 @@ use std::sync::Mutex;
 use storage::StorageInner;
 
 pub struct TStorage {
+    staging: staging::Staging,
     data: RwLock<StorageInner>,
     lua: Mutex<mlua::Lua>,
 }
 
 #[rustler::resource_impl(register = false)]
-impl rustler::Resource for TStorage {}
+impl rustler::Resource for TStorage {
+    fn destructor(self, env: rustler::Env<'_>) {
+        self.staging.close(env);
+    }
+}
 
 struct CompiledScript {
     cached: Mutex<(mlua::WeakLua, mlua::Function)>,
@@ -96,6 +102,7 @@ impl rustler::Resource for PrefixWatchTree {}
 #[rustler::nif]
 fn create_storage(env: rustler::Env, instructions: u64, memory: usize) -> rustler::Term {
     rustler::ResourceArc::new(TStorage {
+        staging: staging::Staging::default(),
         data: RwLock::new(StorageInner::new(instructions)),
         lua: Mutex::new(storage::lua::new_lua(memory)),
     })
@@ -371,21 +378,6 @@ fn execute_tx_lua<'a>(
     })
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
-fn write_tx_lua<'a>(
-    env: rustler::Env<'a>,
-    storage: &TStorage,
-    db: u64,
-    script: rustler::Term<'a>,
-) -> rustler::Term<'a> {
-    let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
-    let result = storage
-        .data
-        .write()
-        .write_tx(db, &lua, |lua| run_script(lua, script));
-    lua_result(env, result)
-}
-
 fn run_script(lua: &mlua::Lua, script: rustler::Term) -> mlua::Result<mlua::Value> {
     if script.is_binary() {
         let source = script.decode::<rustler::Binary>().unwrap();
@@ -421,6 +413,7 @@ rustler::init!("Elixir.Vdr.TS", load = load_nif);
 
 fn load_nif(env: rustler::Env, _: rustler::Term) -> bool {
     env.register::<TStorage>().is_ok()
+        && env.register::<staging::Ticket>().is_ok()
         && handle::register(env)
         && env.register::<read_commands::LargeBinary>().is_ok()
         && env.register::<PrefixWatchTree>().is_ok()

@@ -112,37 +112,36 @@ defmodule Vdr.TS do
 
   @spec write(storage(), non_neg_integer(), tuple() | [tuple()] | binary() | reference()) ::
           {:ok, term()} | {:error, term()}
-  def write(store, db, script) when is_binary(script) or is_reference(script),
-    do: write_tx_lua(store, db, script)
-
-  def write(store, db, {:incr, key} = cmd) when is_binary(key) and byte_size(key) <= 4096 do
-    case try_incr(store, db, key) do
-      :busy -> write_wait(store, db, cmd)
-      result -> result
-    end
-  end
-
-  def write(store, db, {:set, key, value} = cmd)
-      when is_binary(key) and is_binary(value) and byte_size(key) <= 4096 and
-             byte_size(value) <= 4096 do
-    case try_set(store, db, key, value) do
-      :busy -> write_wait(store, db, cmd)
-      result -> result
-    end
-  end
-
   def write(store, db, commands) do
-    case try_write(store, db, commands) do
-      :busy -> write_wait(store, db, commands)
-      result -> result
+    with {:ok, ticket} <- submit(store, db, commands),
+         :ok <- Veidrodelis.await(ticket),
+         do: Veidrodelis.result(ticket)
+  end
+
+  def submit(store, db, input) do
+    case stage(store, db, input, nil) do
+      {:full, pid, epoch} ->
+        send(pid, {:commit_now, store, epoch})
+        with :ok <- Vdr.TS.Committer.wait(pid, epoch), do: submit(store, db, input)
+
+      result ->
+        result
     end
   end
 
-  defp try_write(_store, _db, _input), do: :erlang.nif_error(:nif_not_loaded)
-  defp try_incr(_store, _db, _key), do: :erlang.nif_error(:nif_not_loaded)
-  defp try_set(_store, _db, _key, _value), do: :erlang.nif_error(:nif_not_loaded)
-  defp write_wait(_store, _db, _input), do: :erlang.nif_error(:nif_not_loaded)
-  defp write_tx_lua(_store, _db, _script), do: :erlang.nif_error(:nif_not_loaded)
+  def set_committer(_store, _pid), do: :erlang.nif_error(:nif_not_loaded)
+
+  def stage(store, db, input, replica) when is_list(input) and length(input) > 4096,
+    do: stage_large(store, db, input, replica)
+
+  def stage(store, db, input, replica), do: stage_small(store, db, input, replica)
+  defp stage_small(_store, _db, _input, _replica), do: :erlang.nif_error(:nif_not_loaded)
+  defp stage_large(_store, _db, _input, _replica), do: :erlang.nif_error(:nif_not_loaded)
+  def take_commit_stats(_store), do: :erlang.nif_error(:nif_not_loaded)
+  def commit(_store), do: :erlang.nif_error(:nif_not_loaded)
+  def committed_epoch(_store), do: :erlang.nif_error(:nif_not_loaded)
+  def completed(_ticket), do: :erlang.nif_error(:nif_not_loaded)
+  def ticket_result(_ticket), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec lua_load(source(), binary()) ::
           {:ok, Veidrodelis.lua_compiled_script()} | {:error, term()}

@@ -89,6 +89,24 @@ This works well when reads are much more frequent than writes. Each replica need
 
 ## Writing to a standalone store
 
+### Buffered writes
+
+Ordinary writes wait for a commit. To submit a stream of writes, keep the last ticket and wait once:
+
+```elixir
+{:ok, first} = V.write_async(store, 0, {:set, "visits", "1"})
+{:ok, last} = V.write_async(store, 0, {:incr, "visits"})
+:ok = V.await(last)
+{:ok, true} = V.result(first)
+{:ok, 2} = V.result(last)
+```
+
+`V.await/1` covers all earlier submissions to the same store. Each ticket has its own result. Check `V.result/1` for individual errors. It returns `:pending` until completion. `V.committed?/1` checks completion without fetching the result. Dropping a ticket leaves the write queued. To submit a command list or Lua script as one transaction, use `V.write_tx_async/3`.
+
+The first queued write schedules a commit after `commit_interval` milliseconds (default `1`). Set `commit_interval: 0` in `V.standalone_storage/1` to schedule immediately. Scheduling and lock contention can add latency. A sequential writer waits for each commit, so use asynchronous submissions for throughput.
+
+The queue holds up to 4,096 commands per store. A full queue triggers a commit. Submission waits for space when necessary. A larger transaction runs alone. Each script counts as one command. The limit counts commands, so large payloads can still use substantial memory. If the committer exits unexpectedly, waiting and submitting return `{:error, :committer_down}`. Create a new store before resuming writes.
+
 ### Write transactions
 
 In the standalone example we can add a player to a hash of names and set the initial score in one operation:
@@ -183,6 +201,8 @@ The `[:veidrodelis, :divergence]` telemetry event reports `%{count: 1}` with `:d
 ### Replicated transactions
 
 Veidrodelis buffers writes between `MULTI` and `EXEC` in the replication stream and applies them under one storage lock. The server also uses these boundaries for multi-write scripts and functions. Watches receive updates after commit.
+
+The replica process groups live writes using the same `commit_interval` option. It commits pending writes before handling a watch change, an explicit ACK request or a disconnect. An open `MULTI` stays buffered across partial resynchronization until `EXEC`. Snapshot loading and streams with custom command filters apply batches synchronously.
 
 **Migration:** The previous transaction marker is now an ordinary key. Use a server transaction or script to group writes.
 
@@ -491,7 +511,7 @@ With `role: :replica`, a few Valkey replicas can serve many application nodes, r
 
 ## Benchmarks
 
-For local reads and writes, we compared a standalone store with an ETS `:set` on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). These two benchmarks use 100,000 keys and 16-byte values. We report the median of five runs.
+For local reads and writes, we compared a standalone store with an ETS `:set` on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). The point read and synchronous write benchmarks use 100,000 keys and 16-byte values. We report the median of five runs.
 
 ### Local reads
 
@@ -512,14 +532,14 @@ ETS scales better for single-key lookups in this test. For hashes we store each 
 
 ### Local writes
 
-Time in **nanoseconds per update** with one writer. `set` replaces existing values. All increments update the same counter.
+Time in **nanoseconds per update** with one synchronous writer and `commit_interval: 0`. `set` replaces existing values. All increments update the same counter.
 
 | Operation | ETS | Veidrodelis |
 |---|---:|---:|
-| `set` | 149 | 138 |
-| `incr` | 85 | 100 |
-| 8 × `set` | 84 (list) / 150 (loop) | 134 |
-| 8 × `incr` | 19 (list) / 85 (loop) | 86 |
+| `set` | 182 | 3,605 |
+| `incr` | 97 | 3,013 |
+| 8 × `set` | 89 (list) / 148 (loop) | 762 |
+| 8 × `incr` | 20 (list) / 88 (loop) | 550 |
 
 For batches, ETS accepts a list of objects in `:ets.insert/2` or a list of updates to one object in `:ets.update_counter/3`. Both were faster than `write_tx/3` here. With `write_tx/3` you can also mix operations on different keys. A loop of individual ETS calls does not make the batch atomic.
 
@@ -533,21 +553,32 @@ Completed queries per second across all readers:
 
 | Readers | ETS | Paged | Atomic |
 |---:|---:|---:|---:|
-| 1 | 90,315 | 104,848 | 88,703 |
-| 8 | 602,312 | 732,538 | 469,523 |
-| 32 | 664,302 | 793,477 | 648,279 |
+| 1 | 89,821 | 83,973 | 71,927 |
+| 8 | 433,016 | 564,248 | 404,009 |
+| 32 | 536,706 | 690,611 | 588,893 |
 
 #### 32 readers and one writer
 
-The writer repeatedly added and removed a member outside the matching prefix. Each addition and removal counted as one write.
+The writer repeatedly added and removed a member outside the matching prefix. Each addition and removal counted as one write. The writer waited for each operation with the default 1 ms commit interval.
 
 | Store | Queries/s | Writes/s |
 |---|---:|---:|
-| ETS | 451,267 | 17,353 |
-| Veidrodelis, paged | 679,209 | 1,011 |
-| Veidrodelis, atomic | 609,610 | 2,210 |
+| ETS | 304,738 | 16,738 |
+| Veidrodelis, paged | 671,821 | 139 |
+| Veidrodelis, atomic | 553,566 | 372 |
 
-Paged scans completed the most queries, but the writer made much less progress than with ETS.
+#### Pipelined counter updates
+
+One writer incremented a separate counter while 32 readers ran the same paged match. Each transaction contained 64 increments. The asynchronous writer waited only for the last ticket. These are medians of three one-second runs at the default 1 ms interval.
+
+| API | Updates/s without readers | Updates/s with 32 readers | Queries/s | Read p99 |
+|---|---:|---:|---:|---:|
+| `incr` | 499 | 139 | 661,626 | 1.06 ms |
+| `write_async` | 1,869,400 | 370,185 | 604,294 | 1.10 ms |
+| `write_tx` | 31,777 | 8,823 | 660,306 | 1.08 ms |
+| `write_tx_async` | 5,919,824 | 748,358 | 550,155 | 1.25 ms |
+
+With 32 readers, `write_async` averaged 2,701 updates per commit. `write_tx_async` averaged 4,074. Larger batches increased write throughput and read tail latency.
 
 ### Running the benchmarks
 
@@ -555,12 +586,15 @@ Run from the project directory. The first command builds the NIFs in release mod
 
 ```sh
 mix do compile --force + run benchmark/point_reads.exs
-mix run benchmark/writes.exs
+OPS=30000 mix run benchmark/writes.exs
+READERS=0,32 mix run benchmark/staged_writes.exs
 env GROUPS=1000 ROWS=100 CASES=nested KINDS=set LOADS=hot,hot+writer MS=500 \
   mix run benchmark/concurrent_matches.exs
 ```
 
 The [read benchmark](benchmark/point_reads.exs) reports one run at a time. Use the `standalone` rows for the comparison above. The [write benchmark](benchmark/writes.exs) reports the median of five runs. Set `BATCH` to change the batch size in either benchmark.
+
+The [buffered write benchmark](benchmark/staged_writes.exs) checks the final counter after every run. Set `INTERVAL` to change the commit interval. Set `PORT` to include a local test Redis primary. The benchmark writes temporary keys there and measures the time until the replica observes the final increment.
 
 For replication, see [read latency compared with a local Valkey replica and a direct connection to the primary](doc/about.md#measurements).
 

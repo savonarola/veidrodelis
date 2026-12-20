@@ -487,6 +487,57 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     def handle_destroy(_), do: :ok
   end
 
+  test "pending stream writes advance the offset only after commit" do
+    alias Vdr.RedisStream.Replica
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    instance = make_ref()
+
+    {:ok, replica} =
+      Veidrodelis.start_link(
+        id: instance,
+        host: "127.0.0.1",
+        port: port,
+        commit_interval: 30_000,
+        ack_interval_ms: 60_000,
+        reconnect_delay_ms: 10
+      )
+
+    socket = accept_psync(listener, "?", -1)
+    id = String.duplicate("d", 40)
+    rdb = build_minimal_rdb()
+    ack = resp(["REPLCONF", "GETACK", "*"])
+    write = resp(~w(INCR n))
+    :ok = :gen_tcp.send(socket, ["+FULLRESYNC #{id} 0\r\n$#{byte_size(rdb)}\r\n", rdb, write])
+    wait_for_pending(replica, 100)
+    assert 0 = Replica.get_offset(replica)
+    assert {:ok, nil} = Veidrodelis.get(instance, 0, "n")
+
+    ref = make_ref()
+    :ok = Veidrodelis.watch(instance, 0, "n", ref)
+    assert {:ok, "1"} = Veidrodelis.get(instance, 0, "n")
+    refute_received {^ref, %Vdr.WatchEvent.Update{}}
+    :ok = :gen_tcp.send(socket, [write, ack])
+    offset = byte_size(write) * 2 + byte_size(ack)
+    expect_frame(socket, ["REPLCONF", "ACK", "#{offset}"])
+    assert_receive {^ref, %Vdr.WatchEvent.Update{}}
+    assert {:ok, "2"} = Veidrodelis.get(instance, 0, "n")
+    :ok = :gen_tcp.send(socket, write)
+    wait_for_pending(replica, 100)
+    :ok = :gen_tcp.close(socket)
+    accept_psync(listener, id, offset + byte_size(write) + 1)
+    assert {:ok, "3"} = Veidrodelis.get(instance, 0, "n")
+  end
+
+  defp wait_for_pending(_, 0), do: flunk("expected a staged write")
+
+  defp wait_for_pending(pid, attempts) do
+    if Vdr.RedisStream.Replica.get_callback_state(pid).pending == [] do
+      Process.sleep(5)
+      wait_for_pending(pid, attempts - 1)
+    end
+  end
+
   test "a transaction stays invisible across TCP chunks and PSYNC CONTINUE" do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)

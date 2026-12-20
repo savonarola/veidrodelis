@@ -1,0 +1,268 @@
+use crate::{atoms, lua_result, run_script, standalone, write_commands, TStorage};
+use parking_lot::Mutex;
+use rustler::{
+    env::SavedTerm, types::list::ListIterator, Atom, Binary, Encoder, Env, LocalPid, OwnedEnv,
+    ResourceArc, Term,
+};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
+
+rustler::atoms! { dirty, full, pending, committer_down, close_store, commit_now, invalid_write_input }
+
+const CAPACITY: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct Staging {
+    queue: Mutex<Queue>,
+    committed: Arc<AtomicU64>,
+    owner: OnceLock<LocalPid>,
+}
+
+impl Staging {
+    pub fn close(&self, env: Env) {
+        if let Some(pid) = self.owner.get() {
+            let _ = env.send(pid, close_store());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    epoch: u64,
+    weight: usize,
+    commits: u64,
+    commands: u64,
+    peak: usize,
+    requests: Vec<Request>,
+}
+
+struct Request {
+    db: u64,
+    input: Input,
+    ticket: ResourceArc<Ticket>,
+}
+
+enum Input {
+    Increment(Vec<u8>),
+    Set(Vec<u8>, Vec<u8>),
+    Term(Option<OwnedEnv>, SavedTerm, Option<bool>),
+}
+
+impl Input {
+    fn new(input: Term, replica: Option<bool>) -> Self {
+        if replica.is_none() {
+            if let Ok((op, key)) = input.decode::<(Atom, Binary)>() {
+                if op == atoms::incr() && key.len() <= 64 {
+                    return Self::Increment(key.to_vec());
+                }
+            }
+            if let Ok((op, key, value)) = input.decode::<(Atom, Binary, Binary)>() {
+                if op == atoms::set() && key.len() <= 64 && value.len() <= 64 {
+                    return Self::Set(key.to_vec(), value.to_vec());
+                }
+            }
+        }
+        let heap = OwnedEnv::new();
+        let value = heap.save(input);
+        Self::Term(Some(heap), value, replica)
+    }
+}
+
+enum Output {
+    Increment(Result<i64, &'static str>),
+    Set,
+    Term(OwnedEnv, SavedTerm),
+}
+
+pub(crate) struct Ticket {
+    epoch: u64,
+    committed: Arc<AtomicU64>,
+    result: Mutex<Option<Output>>,
+}
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for Ticket {}
+
+#[rustler::nif]
+fn set_committer(store: &TStorage, pid: LocalPid) -> bool {
+    store.staging.owner.set(pid).is_ok()
+}
+
+#[rustler::nif]
+fn committed_epoch(store: &TStorage) -> u64 {
+    store.staging.committed.load(Ordering::Acquire)
+}
+
+#[rustler::nif]
+fn take_commit_stats(store: &TStorage) -> (u64, u64, usize) {
+    let mut q = store.staging.queue.lock();
+    (
+        std::mem::take(&mut q.commits),
+        std::mem::take(&mut q.commands),
+        std::mem::take(&mut q.peak),
+    )
+}
+
+#[rustler::nif]
+fn completed(ticket: &Ticket) -> bool {
+    ticket.committed.load(Ordering::Acquire) >= ticket.epoch
+}
+
+#[rustler::nif]
+fn ticket_result<'a>(env: Env<'a>, ticket: &Ticket) -> Term<'a> {
+    if ticket.committed.load(Ordering::Acquire) < ticket.epoch {
+        return pending().encode(env);
+    }
+    let result = ticket.result.lock();
+    match result.as_ref().unwrap() {
+        Output::Increment(value) => value.encode(env),
+        Output::Set => (atoms::ok(), true).encode(env),
+        Output::Term(heap, value) => heap.run(|src| value.load(src).in_env(env)),
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn stage_large<'a>(
+    env: Env<'a>,
+    store: ResourceArc<TStorage>,
+    db: u64,
+    input: Term<'a>,
+    replica: Option<bool>,
+) -> Term<'a> {
+    enqueue(env, store, db, input, replica)
+}
+
+#[rustler::nif]
+fn stage_small<'a>(
+    env: Env<'a>,
+    store: ResourceArc<TStorage>,
+    db: u64,
+    input: Term<'a>,
+    replica: Option<bool>,
+) -> Term<'a> {
+    enqueue(env, store, db, input, replica)
+}
+
+fn enqueue<'a>(
+    env: Env<'a>,
+    store: ResourceArc<TStorage>,
+    db: u64,
+    input: Term<'a>,
+    replica: Option<bool>,
+) -> Term<'a> {
+    let staging = &store.staging;
+    let owner = staging.owner.get();
+    if replica.is_some() != owner.is_none() || owner.is_some_and(|p| !p.is_alive(env)) {
+        return (atoms::error(), committer_down()).encode(env);
+    }
+    let weight = if input.is_list() {
+        let Ok(len) = input.list_length() else {
+            return (atoms::error(), invalid_write_input()).encode(env);
+        };
+        len.max(1)
+    } else if replica.is_some() {
+        return (atoms::error(), invalid_write_input()).encode(env);
+    } else {
+        1
+    };
+    let input = Input::new(input, replica);
+    let mut q = staging.queue.lock();
+    if q.weight > 0 && q.weight + weight > CAPACITY {
+        let epoch = q.epoch;
+        drop(q);
+        return (full(), owner.copied(), epoch).encode(env);
+    }
+    let first = q.requests.is_empty();
+    q.epoch += 1;
+    q.weight += weight;
+    let ticket = ResourceArc::new(Ticket {
+        epoch: q.epoch,
+        committed: staging.committed.clone(),
+        result: Mutex::new(None),
+    });
+    q.requests.push(Request {
+        db,
+        input,
+        ticket: ticket.clone(),
+    });
+    let at_capacity = q.weight >= CAPACITY;
+    drop(q);
+    if let Some(pid) = owner {
+        // Notify from the submitting NIF so a producer exit cannot strand a batch.
+        if first || at_capacity {
+            let tag = if at_capacity { commit_now() } else { dirty() };
+            let _ = env.send(pid, (tag, &store, ticket.epoch));
+        }
+        (atoms::ok(), (*pid, ticket.epoch, ticket)).encode(env)
+    } else {
+        (atoms::ok(), ticket, at_capacity).encode(env)
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn commit(env: Env, store: &TStorage) -> u64 {
+    let staging = &store.staging;
+    if staging.owner.get().is_some_and(|pid| *pid != env.pid()) {
+        return staging.committed.load(Ordering::Acquire);
+    }
+    // Lua readers take these locks in the same order.
+    let lua = store.lua.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inner = store.data.write();
+    let (epoch, batch) = {
+        let mut q = staging.queue.lock();
+        q.commits += 1;
+        q.commands += q.weight as u64;
+        q.peak = q.peak.max(q.weight);
+        q.weight = 0;
+        (q.epoch, std::mem::take(&mut q.requests))
+    };
+    // Keep ticket and input destructors outside the storage lock.
+    let mut batch = batch;
+    for request in &mut batch {
+        let db = request.db;
+        let result = match &mut request.input {
+            Input::Increment(key) => Output::Increment(inner.incr(db, key)),
+            Input::Set(key, value) => {
+                inner.set(db, key, value);
+                Output::Set
+            }
+            Input::Term(heap, input, replica) => {
+                let heap = heap.take().unwrap();
+                let result = heap.run(|env| {
+                    let cmd = input.load(env);
+                    let value = if let Some(fail_closed) = replica {
+                        let results = cmd
+                            .decode::<ListIterator>()
+                            .unwrap()
+                            .map(|term| {
+                                let result = write_commands::execute(&mut inner, term);
+                                if *fail_closed && result.is_err() {
+                                    inner.diverged = true;
+                                }
+                                result
+                            })
+                            .collect::<Vec<_>>();
+                        if results.iter().all(Result::is_ok) {
+                            atoms::ok().encode(env)
+                        } else {
+                            results.encode(env)
+                        }
+                    } else if cmd.is_list() || cmd.is_tuple() {
+                        standalone::run(env, &mut inner, db, cmd)
+                    } else {
+                        lua_result(env, inner.write_tx(db, &lua, |lua| run_script(lua, cmd)))
+                    };
+                    heap.save(value)
+                });
+                Output::Term(heap, result)
+            }
+        };
+        *request.ticket.result.lock() = Some(result);
+    }
+    drop(inner);
+    drop(lua);
+    staging.committed.store(epoch, Ordering::Release);
+    epoch
+}

@@ -22,7 +22,9 @@ defmodule Vdr.TSProj do
     :on_write_error,
     :lua_opts,
     :watch,
-    :monitors
+    :monitors,
+    pending: [],
+    buffered: false
   ]
 
   @type key :: binary()
@@ -72,6 +74,7 @@ defmodule Vdr.TSProj do
 
     replica_opts =
       [
+        commit_interval: Vdr.TS.Committer.interval(opts),
         callback_module: callback_module,
         callback_opts: callback_opts,
         vdr: id
@@ -155,7 +158,9 @@ defmodule Vdr.TSProj do
 
   defp process_commands([%{db: db, command: cmd} | rest], state) do
     if state.in_transaction and state.transaction_size >= state.transaction_limit do
-      request_resync(state, {:divergence, failure_metadata(db, cmd, :transaction_limit)})
+      with {:ok, state} <- commit(state) do
+        request_resync(state, {:divergence, failure_metadata(db, cmd, :transaction_limit)})
+      end
     else
       size = if state.in_transaction, do: state.transaction_size + 1, else: 0
 
@@ -307,6 +312,8 @@ defmodule Vdr.TSProj do
     new_state = %{
       state
       | new_ts_storage: Vdr.TS.create(state.lua_opts),
+        pending: [],
+        transaction_size: 0,
         tx_buffer: [],
         in_transaction: false
     }
@@ -353,7 +360,6 @@ defmodule Vdr.TSProj do
 
   # Transaction helper functions
 
-  # Flush buffered commands: execute all in single tx, notify watchers, clear buffer
   defp flush_tx_buffer(%__MODULE__{tx_buffer: []} = state), do: {:ok, state}
 
   defp flush_tx_buffer(%__MODULE__{tx_buffer: buffer} = state) do
@@ -374,19 +380,64 @@ defmodule Vdr.TSProj do
       |> Enum.map(fn {db, command} -> convert_command(db, command) end)
       |> Enum.reject(&is_nil/1)
 
-    # Execute all commands in a single tx call
-    results =
-      if cmd_tuples == [],
-        do: [],
-        else: Vdr.TS.tx(ts_storage, cmd_tuples, state.on_write_error == :resync)
+    state = %{state | tx_buffer: []}
 
-    process_tx_results(cmd_tuples, results, %{state | tx_buffer: []})
+    cond do
+      cmd_tuples == [] ->
+        {:ok, state}
+
+      state.buffered and is_nil(state.new_ts_storage) ->
+        stage(state, cmd_tuples)
+
+      true ->
+        results = Vdr.TS.tx(ts_storage, cmd_tuples, state.on_write_error == :resync)
+        process_tx_results(cmd_tuples, results, state)
+    end
+  end
+
+  defp stage(state, commands) do
+    case Vdr.TS.stage(state.ts_storage, 0, commands, state.on_write_error == :resync) do
+      {:ok, ticket, full} ->
+        state = %{state | pending: [{ticket, commands} | state.pending]}
+        if full, do: commit(state), else: {:ok, state}
+
+      {:full, nil, _} ->
+        with {:ok, state} <- commit(state), do: stage(state, commands)
+    end
+  end
+
+  @doc false
+  def commit(%{pending: []} = state), do: {:ok, state}
+
+  def commit(state) do
+    Vdr.TS.commit(state.ts_storage)
+
+    Enum.reduce_while(Enum.reverse(state.pending), {:ok, %{state | pending: []}}, fn
+      {ticket, commands}, {:ok, state} ->
+        case process_tx_results(commands, Vdr.TS.ticket_result(ticket), state) do
+          {:ok, _} = ok -> {:cont, ok}
+          error -> {:halt, error}
+        end
+    end)
+  end
+
+  defp process_tx_results(commands, :ok, state) do
+    if map_size(state.monitors) > 0 do
+      Enum.each(commands, fn {db, cmd} ->
+        notify_watchers(state, db, cmd, extract_affected_keys_for_notification(cmd))
+      end)
+    end
+
+    {:ok, state}
   end
 
   defp process_tx_results([], [], state), do: {:ok, state}
 
   defp process_tx_results([{db, cmd} | commands], [{:ok, _} | results], state) do
-    notify_watchers(state, db, cmd, extract_affected_keys_for_notification(cmd))
+    if map_size(state.monitors) > 0 do
+      notify_watchers(state, db, cmd, extract_affected_keys_for_notification(cmd))
+    end
+
     process_tx_results(commands, results, state)
   end
 

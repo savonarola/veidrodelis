@@ -399,6 +399,12 @@ defmodule Vdr.RedisStream.Replica do
 
     case callback_module.init(callback_opts) do
       {:ok, callback_state} ->
+        # Custom filters expect post_handle to observe the applied commands.
+        callback_state =
+          if callback_module == Vdr.TSProj and not Keyword.has_key?(opts, :command_filter),
+            do: %{callback_state | buffered: true},
+            else: callback_state
+
         state = %{
           # Instance identification
           vdr: vdr,
@@ -439,6 +445,10 @@ defmodule Vdr.RedisStream.Replica do
           stream_db: 0,
           replication_id: nil,
           replication_offset: 0,
+          parsed_offset: 0,
+          parsed_db: 0,
+          commit_interval: Keyword.get(opts, :commit_interval, 1),
+          commit_timer: nil,
           # Rust replica parser handles all parsing (RDB + commands)
           replica_parser: nil,
           # Buffer for protocol messages before replication starts
@@ -505,7 +515,18 @@ defmodule Vdr.RedisStream.Replica do
     end
   end
 
-  def handle_call({:callback_call, message}, _from, state) do
+  def handle_call({:callback_call, message}, from, state) do
+    case flush_pending(state) do
+      {:ok, state} ->
+        callback_call(message, state)
+
+      {:resync, reason, state} ->
+        GenServer.reply(from, {:error, :diverged})
+        reconnect_diverged(state, reason)
+    end
+  end
+
+  defp callback_call(message, state) do
     # Only allow calls when replica is in a valid state (after replication start)
     # Valid state is :replication (which handles both RDB and streaming)
     if state.state == :replication do
@@ -572,6 +593,15 @@ defmodule Vdr.RedisStream.Replica do
     end
   end
 
+  def handle_info({:timeout, timer, :commit}, %{commit_timer: timer} = state) do
+    case flush_pending(%{state | commit_timer: nil}) do
+      {:ok, state} -> {:noreply, state}
+      {:resync, reason, state} -> reconnect_diverged(state, reason)
+    end
+  end
+
+  def handle_info({:timeout, _, :commit}, state), do: {:noreply, state}
+
   def handle_info(:send_periodic_ack, state) do
     # Send REPLCONF ACK with current offset
     send_replconf_ack(state)
@@ -625,7 +655,16 @@ defmodule Vdr.RedisStream.Replica do
     end
   end
 
+  defp handle_disconnect(state, {:full_resync, _, _} = reason), do: disconnect(state, reason)
+
   defp handle_disconnect(state, reason) do
+    case flush_pending(state) do
+      {:ok, state} -> disconnect(state, reason)
+      {:resync, reason, state} -> reconnect_diverged(state, reason)
+    end
+  end
+
+  defp disconnect(state, reason) do
     if state.socket do
       transport_close(state.transport, state.socket)
     end
@@ -641,7 +680,8 @@ defmodule Vdr.RedisStream.Replica do
         transport: nil,
         # Save replication state for potential partial resync
         replication_id:
-          if(replication_state(state) != :rdb_transfer and not match?({:parse_failed, _}, reason),
+          if(
+            replication_state(state) != :rdb_transfer and not match?({:parse_failed, _}, reason),
             do: state.replication_id
           ),
         # Clear current replication state
@@ -1051,6 +1091,9 @@ defmodule Vdr.RedisStream.Replica do
           | callback_state: updated_callback_state,
             replication_id: replication_id,
             replication_offset: offset,
+            parsed_offset: offset,
+            parsed_db: 0,
+            stream_db: 0,
             replica_parser: replica_parser,
             state: :replication
         }
@@ -1088,44 +1131,23 @@ defmodule Vdr.RedisStream.Replica do
             updated = %{
               updated
               | replica_parser: new_replica_parser,
-                replication_offset: updated.replication_offset + flags.stream_bytes,
-                stream_db: flags.current_db
+                parsed_offset: updated.parsed_offset + flags.stream_bytes,
+                parsed_db: flags.current_db
             }
 
-            if flags.ping or flags.replconf_getack do
-              send_replconf_ack(updated)
-            end
+            ack = flags.ping or flags.replconf_getack
 
-            {:noreply, updated}
+            case schedule_commit(updated, ack) do
+              {:ok, updated} ->
+                if ack, do: send_replconf_ack(updated)
+                {:noreply, updated}
+
+              {:resync, reason, updated} ->
+                force_resync(updated, reason)
+            end
 
           {:resync, reason, updated} ->
-            stable =
-              updated.streaming_since != nil and
-                System.monotonic_time(:millisecond) - updated.streaming_since >=
-                  updated.max_reconnect_delay_ms
-
-            delay =
-              if stable, do: updated.reconnect_delay_ms, else: updated.forced_resync_delay_ms
-
-            if match?({:divergence, _}, reason) do
-              {:divergence, metadata} = reason
-
-              :telemetry.execute(
-                [:veidrodelis, :divergence],
-                %{count: 1},
-                Map.put(metadata, :resync_delay_ms, delay)
-              )
-            end
-
-            updated = %{
-              updated
-              | replication_id: nil,
-                diverged: true,
-                current_reconnect_delay_ms: delay,
-                forced_resync_delay_ms: min(delay * 2, updated.max_reconnect_delay_ms)
-            }
-
-            {:reconnect, {:full_resync, reason, delay_ms: delay}, updated}
+            force_resync(updated, reason)
 
           {:error, reason} ->
             {:stop, reason, state}
@@ -1138,6 +1160,75 @@ defmodule Vdr.RedisStream.Replica do
 
         {:reconnect, {:parse_failed, reason}, state}
     end
+  end
+
+  defp schedule_commit(%{callback_state: %Vdr.TSProj{pending: [_ | _]}} = state, false) do
+    timer = state.commit_timer || :erlang.start_timer(state.commit_interval, self(), :commit)
+    {:ok, %{state | commit_timer: timer}}
+  end
+
+  defp schedule_commit(state, _), do: flush_pending(state)
+
+  defp flush_pending(state) do
+    if state.commit_timer, do: Process.cancel_timer(state.commit_timer)
+    state = %{state | commit_timer: nil}
+
+    case state.callback_state do
+      %Vdr.TSProj{} = projection ->
+        case Vdr.TSProj.commit(projection) do
+          {:ok, projection} ->
+            # PSYNC CONTINUE retains an open MULTI buffer and its selected DB.
+            advance_offset(%{state | callback_state: projection})
+
+          {:resync, reason, projection} ->
+            {:resync, reason, %{state | callback_state: projection}}
+        end
+
+      _ ->
+        advance_offset(state)
+    end
+  end
+
+  defp advance_offset(state) do
+    {:ok, %{state | replication_offset: state.parsed_offset, stream_db: state.parsed_db}}
+  end
+
+  defp reconnect_diverged(state, reason) do
+    {:reconnect, reason, state} = force_resync(state, reason)
+    disconnect(state, reason)
+  end
+
+  defp force_resync(updated, reason) do
+    if updated.commit_timer, do: Process.cancel_timer(updated.commit_timer)
+
+    stable =
+      updated.streaming_since != nil and
+        System.monotonic_time(:millisecond) - updated.streaming_since >=
+          updated.max_reconnect_delay_ms
+
+    delay =
+      if stable, do: updated.reconnect_delay_ms, else: updated.forced_resync_delay_ms
+
+    if match?({:divergence, _}, reason) do
+      {:divergence, metadata} = reason
+
+      :telemetry.execute(
+        [:veidrodelis, :divergence],
+        %{count: 1},
+        Map.put(metadata, :resync_delay_ms, delay)
+      )
+    end
+
+    updated = %{
+      updated
+      | replication_id: nil,
+        commit_timer: nil,
+        diverged: true,
+        current_reconnect_delay_ms: delay,
+        forced_resync_delay_ms: min(delay * 2, updated.max_reconnect_delay_ms)
+    }
+
+    {:reconnect, {:full_resync, reason, delay_ms: delay}, updated}
   end
 
   defp apply_batch(commands, %{streaming_started: true, snapshot_commands: count}, state) do
