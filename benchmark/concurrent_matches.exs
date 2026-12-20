@@ -11,7 +11,8 @@ defmodule ConcurrentMatches do
   One reader is always measured first to calculate scaling.
 
   Each operation builds a pattern and returns all results. ETS uses ordered_set
-  with read_concurrency. The set baseline wraps each key in a one-element row.
+  with read_concurrency. Set ETS_WRITE_CONCURRENCY=true to enable concurrent
+  writes. The set baseline wraps each key in a one-element row.
   Hash and sorted set baselines store the value or score in the second column.
   The writer alternately inserts and removes a nonmatching key in the same index.
   Writes/s counts both operations. Ratios compare read throughput.
@@ -31,14 +32,29 @@ defmodule ConcurrentMatches do
     kinds = select("KINDS", ~w(set hash zset))
     loads = select("LOADS", ~w(hot random hot+writer random+writer))
 
+    concurrent =
+      case System.get_env("ETS_WRITE_CONCURRENCY", "false") do
+        "true" -> true
+        "false" -> false
+        _ -> raise "ETS_WRITE_CONCURRENCY must be true or false"
+      end
+
     IO.puts("# #{groups * rows} rows, page=#{page}, #{div(duration, 1_000_000)} ms per run")
+    IO.puts("# ETS ordered_set, read_concurrency=true, write_concurrency=#{concurrent}")
 
     IO.puts(
       "kind,case,load,readers,engine,reads_s,writes_s,p50_us,p95_us,p99_us,scale,vs_ets,samples"
     )
 
     for kind <- kinds, {nested, scenarios} <- Enum.group_by(cases, &(&1 == "nested")) do
-      table = :ets.new(:matches, [:ordered_set, :public, read_concurrency: true])
+      table =
+        :ets.new(:matches, [
+          :ordered_set,
+          :public,
+          read_concurrency: true,
+          write_concurrency: concurrent
+        ])
+
       {:ok, store} = V.standalone_storage()
       load(store, table, kind, groups, rows, nested)
       {insert, remove} = writer(store, kind)

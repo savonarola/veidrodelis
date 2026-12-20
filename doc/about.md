@@ -4,6 +4,8 @@ Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets an
 
 Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. If several VMs need a local copy of data stored in Valkey, start a replica in each VM with `Veidrodelis.start_link/1`. Both use the same read functions.
 
+Veidrodelis works best with many readers and a few producers that can batch writes. Prefer ETS when most operations access independent keys or each write needs a fast synchronous reply. Veidrodelis can simplify applications that maintain several indexes or need to read multiple keys atomically.
+
 ## Standalone storage
 
 Suppose we want to look up a player's score by id and also find the ten highest scores. With ETS we would need to scan the table or maintain a second index. A sorted set already supports both operations:
@@ -32,7 +34,27 @@ Use `Veidrodelis.write_tx/3` to update several keys together:
 
 If a write depends on an earlier read, pass a Lua script instead of a command list. Other processes cannot access the store during the transaction. An error stops a script but does not stop a command list. Earlier writes remain in the store in either case.
 
-Run `mix do compile --force + run benchmark/writes.exs` to compare standalone writes with ETS.
+### Write visibility and completion
+
+Each store has one queue and one committer. Submitting a write takes the queue lock. Readers use a shared storage lock and see only committed data. The committer takes the exclusive storage lock and applies queued writes in order. A long read can delay a commit. A large commit can delay reads in any database in that store.
+
+Synchronous calls such as `V.incr/3` wait for the result. If later writes do not depend on earlier results, submit them asynchronously:
+
+```elixir
+{:ok, first} = V.write_async(store, 0, {:set, "visits", "0"})
+{:ok, last} = V.write_async(store, 0, {:incr, "visits"})
+:ok = V.await(last)
+{:ok, true} = V.result(first)
+{:ok, 1} = V.result(last)
+```
+
+Each ticket identifies a position in the store's write order, called an epoch. Waiting for the last ticket covers all earlier epochs in that store. An earlier command may have failed. Keep its ticket if you need to check the result. `V.result/1` returns `:pending` until completion. `V.committed?/1` checks completion alone. Dropping a ticket does not cancel the write.
+
+Separate submissions can become visible in separate commits. Use `V.write_tx_async/3` for a command list or Lua script that must run as one transaction.
+
+The first pending write starts a timer. `commit_interval` defaults to 1 ms. Set it to `0` to schedule a commit immediately. Scheduling and lock waits can extend the delay. The queue triggers a commit at 4,096 commands. When the next request does not fit, submission waits for space. A larger transaction runs alone. A script counts as one command regardless of how much work it performs.
+
+Run `mix do compile --force + run benchmark/writes.exs` to compare synchronous writes with ETS at `commit_interval: 0`. Run `mix run benchmark/staged_writes.exs` to measure completed updates and read latency with concurrent readers.
 
 ## Replication
 
@@ -135,7 +157,11 @@ discover and connect to the current primary or replica server.
 
 ### 3. Transactional writes
 
-Valkey wraps multi-write transactions, scripts and functions in `MULTI` and `EXEC` in the replication stream. Veidrodelis buffers the writes and commits them under one storage lock when `EXEC` arrives.
+Valkey wraps multi-write transactions, scripts and functions in `MULTI` and `EXEC` in the replication stream. Veidrodelis collects the writes until `EXEC` and queues them as one indivisible transaction. An open transaction stays buffered across a partial resynchronization.
+
+The replica process commits live writes on the same `commit_interval` schedule. It flushes pending writes before changing watches, answering an explicit ACK request or reconnecting. Watchers receive updates after commit. Snapshot loading and streams with custom command filters apply batches synchronously.
+
+An ACK reports the stream position the replica can resume from. Periodic ACKs exclude pending commits. The replica can acknowledge commands in an open `MULTI` because it keeps the transaction buffer across partial resynchronization. Those commands remain invisible until the transaction commits.
 
 Single writes need no wrapper. Valkey also omits a wrapper for writes from directly invoked commands marked `CMD_TOUCHES_ARBITRARY_KEYS` (`SCAN` and `RANDOMKEY` in Valkey 9). Expiry and eviction can propagate individual deletions outside a client transaction.
 
