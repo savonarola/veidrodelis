@@ -339,6 +339,46 @@ defmodule Vdr.CollectionTest do
     assert rows == Enum.reverse(Enum.take(terms, 3))
   end
 
+  test "sparse hash and tied score matches resume after the last examined row", %{s: s} do
+    hits = [1, 512, 1025, 1026, 1100]
+
+    fields =
+      for i <- 1..1100 do
+        flag = if i in hits, do: "yes", else: "no"
+        {T.pack({<<i::16>>, flag}), flag}
+      end
+
+    V.hset(s, 0, "h", fields)
+    V.zadd(s, 0, "z", Enum.map(fields, fn {key, _} -> {1, key} end))
+
+    for direction <- [:asc, :desc] do
+      hash =
+        V.hscan(s, 0, "h",
+          encoding: {:tuple, :binary},
+          direction: direction,
+          match: {{:"$1", :_}, "yes"}
+        )
+
+      zset =
+        V.zscan(s, 0, "z",
+          encoding: :tuple,
+          order_by: :score,
+          direction: direction,
+          match: {{:"$1", "yes"}, 1.0}
+        )
+
+      ids = if direction == :asc, do: hits, else: Enum.reverse(hits)
+      expected = Enum.map(ids, fn i -> [<<i::16>>] end)
+      {first, tail} = Enum.split(expected, 3)
+
+      for cursor <- [hash, zset] do
+        assert {:ok, ^first, rest} = V.next(cursor, 3)
+        assert {:ok, ^tail} = V.all(rest, limit: 1)
+        assert {:ok, ^expected} = V.all(cursor, limit: :infinity)
+      end
+    end
+  end
+
   test "native projection and variable equality agree with ETS", %{s: s} do
     fields = ["", "a", <<0, 0, 255>>, {}, {"x", {"y", <<0>>}}]
     terms = [{}, {"a"} | for(a <- fields, b <- fields, do: {a, b})]
