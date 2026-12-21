@@ -289,11 +289,13 @@ V.zscan(store, 0, "country_scores", encoding: :tuple,
 
 ### Ordered tuples and matching
 
-Use `Vdr.Tuple.pack/1` to store nested tuples of binaries. It uses the FoundationDB tuple layer encoding for byte strings and nested tuples. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+Use `Vdr.Tuple.pack/1` to store FoundationDB tuples. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+
+Pass `nil`, binaries, nested tuples, integers and booleans directly. Tag other elements with `:utf8`, `:f32`, `:f64`, `:uuid` or `:versionstamp`. For example, `Vdr.Tuple.pack({42, {:utf8, "London"}, {:f32, 1.5}, nil})` produces the same bytes as `ts.pack({42, {utf8="London"}, {f32=1.5}, ts.null})` in Lua. See [Vdr.Tuple](lib/veidrodelis/tuple.ex) for validation rules and integer limits.
 
 Use `encoding: :tuple` with `prefix:` or use `Vdr.Tuple.range/1` for binary bounds. A raw byte prefix for `{"a"}` also matches `{<<97, 0>>}` because FoundationDB escapes zero bytes.
 
-The optional [Redis tuple module](redis-module/README.md) packs the same bytes on Redis or Valkey. For example, `T.SADD users { uk london alice }` stores one binary member and replicates an ordinary `SADD`.
+The optional [Redis tuple module](redis-module/README.md) supports byte strings and nested tuples. For example, `T.SADD users { uk london alice }` stores one binary member and replicates an ordinary `SADD`.
 
 ```elixir
 alias Veidrodelis, as: V

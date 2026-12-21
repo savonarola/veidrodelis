@@ -11,6 +11,12 @@ defmodule Vdr.TS do
   @opaque publisher :: reference()
   @type source :: storage() | reader()
 
+  @spec tuple_pack(tuple()) :: binary()
+  def tuple_pack(_tuple), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tuple_unpack(binary()) :: tuple()
+  def tuple_unpack(_bytes), do: :erlang.nif_error(:nif_not_loaded)
+
   @spec create(keyword()) :: storage()
   def create(opts \\ []) do
     {instructions, memory} = lua_limits(opts)

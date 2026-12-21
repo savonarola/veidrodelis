@@ -12,7 +12,7 @@ ahash = "0.8"
 arc-swap = "1.9"
 smallvec = "1"
 parking_lot = "0.12"
-rustler = "0.37.2"
+rustler = { version = "0.37.2", features = ["big_integer"] }
 im = "15.1.0"
 itoa = "1"
 indexset = "0.15.0"

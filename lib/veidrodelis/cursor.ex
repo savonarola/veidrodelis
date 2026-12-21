@@ -124,6 +124,18 @@ defmodule Vdr.Cursor do
 
   defp validate_pattern!(:_, _), do: :ok
   defp validate_pattern!(s, :score) when is_number(s) or s in [:neg_inf, :pos_inf, :nan], do: :ok
+  defp validate_pattern!(v, :element) when is_nil(v) or is_boolean(v), do: :ok
+
+  defp validate_pattern!({tag, _} = v, :element)
+       when tag in [:utf8, :f32, :f64, :uuid, :versionstamp] do
+    T.pack({v})
+    :ok
+  end
+
+  defp validate_pattern!(n, :element) when is_integer(n) do
+    T.pack({n})
+    :ok
+  end
 
   defp validate_pattern!(atom, _) when is_atom(atom) do
     with "$" <> digits <- Atom.to_string(atom),

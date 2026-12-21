@@ -1157,7 +1157,9 @@ defmodule Veidrodelis do
   for collections. Options are optional. Creating a cursor validates the
   query without reading storage.
 
-  Use `ts.pack(array)` and `ts.unpack(binary)` for nested tuples of strings.
+  Use `ts.pack(array)` and `ts.unpack(binary)` for FoundationDB tuples.
+  Use `ts.null` for nulls and single-key tables for tagged values, such as
+  `{f32 = 1.5}`. See `Vdr.Tuple` for the supported types and limits.
   Scans default to `encoding="binary"`. Use `encoding="tuple"` for packed
   entries. Hashes accept separate field and value encodings, for example
   `encoding={"tuple", "binary"}`. Collection keys are always strings.

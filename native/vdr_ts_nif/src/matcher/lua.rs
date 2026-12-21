@@ -29,6 +29,24 @@ impl Output for Rows<'_> {
     fn binary(&self, bytes: &[u8]) -> Result<Value> {
         Ok(Value::String(self.lua.create_string(bytes)?))
     }
+    fn scalar(&self, value: &Scalar) -> Result<Value> {
+        let (key, payload) = match value {
+            Scalar::Null => return Ok(Value::NULL),
+            Scalar::Bool(b) => return Ok(Value::Boolean(*b)),
+            Scalar::Integer(n) if n.bits() <= 53 => {
+                return Ok(Value::Integer(i64::try_from(n).unwrap()));
+            }
+            Scalar::Integer(n) => ("integer", self.binary(n.to_string().as_bytes())?),
+            Scalar::Utf8(s) => ("utf8", self.binary(s.as_bytes())?),
+            Scalar::F32(bits) => ("f32", Value::Number(f32::from_bits(*bits) as f64)),
+            Scalar::F64(bits) => ("f64", Value::Number(f64::from_bits(*bits))),
+            Scalar::Uuid(b) => ("uuid", self.binary(b)?),
+            Scalar::Versionstamp(b) => ("versionstamp", self.binary(b)?),
+        };
+        let tag = self.lua.create_table()?;
+        tag.raw_set(key, payload)?;
+        Ok(Value::Table(tag))
+    }
     fn score(&self, score: Score) -> Value {
         Value::Number(score.into_inner())
     }
@@ -152,15 +170,76 @@ fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
     Ok(())
 }
 
+fn badarg() -> Error {
+    Error::runtime("badarg: invalid tuple value")
+}
+
+// A keyed table denotes one scalar. Dense arrays always denote nested tuples.
+fn scalar(value: &Value, budget: &mut usize) -> Result<Option<Scalar>> {
+    let result = match value {
+        v if v.is_null() => Scalar::Null,
+        Value::Boolean(b) => Scalar::Bool(*b),
+        Value::Integer(i) if i.unsigned_abs() < (1 << 53) => Scalar::Integer((*i).into()),
+        Value::Number(n) if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 => {
+            Scalar::Integer((*n as i64).into())
+        }
+        Value::Table(t) if t.raw_len() == 0 && !t.is_empty() => {
+            let mut fields = t.pairs::<Value, Value>();
+            let (key, payload) = fields.next().ok_or_else(badarg)??;
+            if fields.next().is_some() {
+                return Err(badarg());
+            }
+            let name = option(&key).map_err(|_| badarg())?;
+            if name == "f32" || name == "f64" {
+                let n = score(&payload).map_err(|_| badarg())?.into_inner();
+                Scalar::float(n, name == "f32").map_err(|_| badarg())?
+            } else {
+                let bytes = payload.as_string().ok_or_else(badarg)?.as_bytes();
+                charge(budget, bytes.len())?;
+                match name.as_str() {
+                    "utf8" => Scalar::Utf8(
+                        std::str::from_utf8(&bytes)
+                            .map_err(|_| badarg())?
+                            .to_owned(),
+                    ),
+                    "uuid" => Scalar::Uuid(bytes.as_ref().try_into().map_err(|_| badarg())?),
+                    "versionstamp" => {
+                        Scalar::Versionstamp(bytes.as_ref().try_into().map_err(|_| badarg())?)
+                    }
+                    "integer" if bytes.len() <= 616 => {
+                        let text = std::str::from_utf8(&bytes).map_err(|_| badarg())?;
+                        let n = text.parse::<rustler::BigInt>().map_err(|_| badarg())?;
+                        if n.to_string() != text {
+                            return Err(badarg());
+                        }
+                        Scalar::integer(n).map_err(|_| badarg())?
+                    }
+                    _ => return Err(badarg()),
+                }
+            }
+        }
+        Value::Table(_) | Value::String(_) => return Ok(None),
+        _ => return Err(badarg()),
+    };
+    Ok(Some(result))
+}
+
 fn pack(value: &Value, out: &mut Vec<u8>, depth: usize, budget: &mut usize) -> Result<()> {
     if depth > 64 {
-        return Err(Error::runtime("tuple exceeds nesting limit"));
+        return Err(badarg());
     }
     let Value::Table(t) = value else {
-        return Err(Error::runtime("expected a tuple array"));
+        return Err(badarg());
     };
-    for i in 1..=array(t)? {
-        match t.raw_get::<Value>(i)? {
+    for i in 1..=array(t).map_err(|_| badarg())? {
+        let value = t.raw_get::<Value>(i)?;
+        if let Some(s) = scalar(&value, budget)? {
+            let start = out.len();
+            s.pack(out, depth != 0);
+            charge(budget, out.len() - start)?;
+            continue;
+        }
+        match value {
             Value::String(s) => {
                 charge(budget, s.as_bytes().len() + 3)?;
                 pack_field(out, &s.as_bytes());
@@ -171,7 +250,7 @@ fn pack(value: &Value, out: &mut Vec<u8>, depth: usize, budget: &mut usize) -> R
                 pack(&child, out, depth + 1, budget)?;
                 out.push(0);
             }
-            _ => return Err(Error::runtime("expected a string or nested tuple")),
+            _ => return Err(badarg()),
         }
     }
     Ok(())
@@ -213,6 +292,12 @@ fn compile(
             Some(id) => Op::Bind(id),
         });
         return Ok(());
+    }
+    if matches!(ty, Column::Element) {
+        if let Some(value) = scalar(&v, budget)? {
+            ops.push(Op::Scalar(value));
+            return Ok(());
+        }
     }
     match (ty, v) {
         (Column::Pair(key, value), row) => {
@@ -415,6 +500,7 @@ pub(crate) fn register(
     memory: usize,
 ) -> Result<()> {
     ts.set("any", Variable(None))?;
+    ts.set("null", Value::NULL)?;
     ts.set(
         "var",
         lua.create_function(|_, value: Value| {

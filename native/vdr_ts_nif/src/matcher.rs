@@ -12,7 +12,9 @@ use std::borrow::Cow;
 use std::ops::Bound::Included;
 use std::ops::RangeBounds;
 
+mod codec;
 pub(crate) mod lua;
+use codec::Scalar;
 
 type Limits = (Option<usize>, Option<usize>);
 
@@ -29,6 +31,7 @@ enum Op<'a> {
     Open,
     Close,
     Binary(Cow<'a, [u8]>),
+    Scalar(Scalar),
     Score(Score),
     Any,
     Bind(usize),
@@ -51,7 +54,9 @@ impl<'a> Pattern<'a> {
                 ops.push(Op::Close);
                 continue;
             };
-            let op = if let Ok(fields) = tuple::get_tuple(term) {
+            let op = if let Some(Ok(value)) = Scalar::from_term(term) {
+                Op::Scalar(value)
+            } else if let Ok(fields) = tuple::get_tuple(term) {
                 pending.push(None);
                 pending.extend(fields.into_iter().rev().map(Some));
                 Op::Open
@@ -123,6 +128,7 @@ impl<'a> Pattern<'a> {
         for (i, op) in self.ops[start + 1..].iter().enumerate() {
             match op {
                 Op::Binary(b) => pack_field(&mut prefix, b),
+                Op::Scalar(value) => value.pack(&mut prefix, depth != 0),
                 Op::Open => {
                     prefix.push(5);
                     depth += 1;
@@ -167,6 +173,10 @@ fn tuple_prefix(mut prefix: Vec<u8>) -> LexRange {
 
 fn pack_field(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(1);
+    pack_string(out, bytes);
+}
+
+fn pack_string(out: &mut Vec<u8>, bytes: &[u8]) {
     for &byte in bytes {
         out.push(byte);
         if byte == 0 {
@@ -191,6 +201,7 @@ enum Node<'a> {
     Open(usize),
     Close,
     Binary(Cow<'a, [u8]>),
+    Scalar(Scalar),
     Score(Score),
 }
 
@@ -221,8 +232,15 @@ impl<'a> Row<'a> {
             match tag {
                 1 => self.0.push(Node::Binary(field(&mut bytes)?)),
                 5 => parents.push(self.open()),
-                0 => self.close(parents.pop().ok_or(())?),
-                _ => return Err(()),
+                0 if !parents.is_empty() => {
+                    if let Some(rest) = bytes.strip_prefix(&[255]) {
+                        bytes = rest;
+                        self.0.push(Node::Scalar(Scalar::Null));
+                    } else {
+                        self.close(parents.pop().ok_or(())?);
+                    }
+                }
+                _ => self.0.push(Node::Scalar(Scalar::read(tag, &mut bytes)?)),
             }
         }
         if !parents.is_empty() {
@@ -248,6 +266,7 @@ impl<'a> Row<'a> {
             match (op, self.0.get(pos)?) {
                 (Op::Open, Node::Open(_)) | (Op::Close, Node::Close) => (),
                 (Op::Binary(b), Node::Binary(value)) if b == value => (),
+                (Op::Scalar(a), Node::Scalar(b)) if a == b => (),
                 (Op::Score(score), Node::Score(value)) if score == value => (),
                 (_, Node::Close) => return None,
                 (Op::Bind(_) | Op::Any, _) => {
@@ -303,6 +322,7 @@ trait Output {
     type Value;
     type Error: From<ScanError>;
     fn binary(&self, bytes: &[u8]) -> Result<Self::Value, Self::Error>;
+    fn scalar(&self, value: &Scalar) -> Result<Self::Value, Self::Error>;
     fn score(&self, score: Score) -> Self::Value;
     fn tuple(&self, items: &[Self::Value]) -> Result<Self::Value, Self::Error>;
     fn bindings(&self, items: &[Self::Value]) -> Result<Self::Value, Self::Error>;
@@ -328,6 +348,9 @@ impl<'e> Output for Beam<'e> {
     }
     fn field(&self, bytes: &Bytes) -> Result<Term<'e>, ScanError> {
         Ok(field_binary(self.env, bytes))
+    }
+    fn scalar(&self, value: &Scalar) -> Result<Term<'e>, ScanError> {
+        value.to_term(self)
     }
     fn score(&self, score: Score) -> Term<'e> {
         encode_score(self.env, score.into_inner())
@@ -363,6 +386,7 @@ fn project<O: Output>(out: &O, nodes: &[Node]) -> Result<O::Value, O::Error> {
             }
             Node::Score(score) => values.push(out.score(*score)),
             Node::Binary(b) => values.push(out.binary(b)?),
+            Node::Scalar(v) => values.push(out.scalar(v)?),
         }
     }
     Ok(values.pop().unwrap())

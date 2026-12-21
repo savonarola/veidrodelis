@@ -158,7 +158,8 @@ defmodule Vdr.CollectionTest do
           [from: {:inclusive, {"uk"}}],
           [encoding: :binary, match: {"uk", :_}],
           [encoding: :tuple, match_object: "uk"],
-          [encoding: :tuple, match: {"uk", {123}}],
+          [encoding: :tuple, match: {"uk", {1.25}}],
+          [encoding: :tuple, match: {{:uuid, "short"}}],
           [encoding: :tuple, match: {:"$bad"}],
           [encoding: {:binary, :tuple}],
           [unpack: true]
@@ -440,7 +441,7 @@ defmodule Vdr.CollectionTest do
     assert {:ok, rows, rest} = V.next(V.lscan(s, 0, "l", encoding: :tuple, match: {:"$1"}), 512)
     assert rows == List.duplicate(["ok"], 512)
     assert {:error, :invalid_tuple} = V.all(rest)
-    V.sadd(s, 0, "s", [<<0>>])
+    V.sadd(s, 0, "s", [<<255>>])
 
     assert {:error, :invalid_tuple} =
              V.all(V.sscan(s, 0, "s", encoding: :tuple, match_object: :_))

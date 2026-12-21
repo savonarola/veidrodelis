@@ -345,6 +345,7 @@ fn lua_value_to_term<'a>(
     *remaining -= 1;
     match value {
         mlua::Value::Nil => Ok(atoms::nil().encode(env)),
+        v if v.is_null() => Ok(atoms::nil().encode(env)),
         mlua::Value::Boolean(b) => Ok(b.encode(env)),
         mlua::Value::Integer(i) => Ok(i.encode(env)),
         mlua::Value::Number(n) => Ok(read_commands::encode_score(env, n)),
