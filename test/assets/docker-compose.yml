@@ -37,6 +37,28 @@ services:
       veidrodelis-net:
         ipv4_address: 172.28.0.11
 
+  redis-tuples:
+    image: redis:7.2-alpine
+    container_name: veidrodelis-redis-tuples
+    ports:
+      - "127.0.0.1:26384:6379"
+    volumes:
+      - ../../redis-module/build:/modules:ro
+    command: ["redis-server", "--loadmodule", "/modules/vdr_tuple.so", "--save", "", "--repl-diskless-sync-delay", "0"]
+    networks:
+      - veidrodelis-net
+
+  valkey-tuples:
+    image: valkey/valkey:9.2.1-alpine
+    container_name: veidrodelis-valkey-tuples
+    ports:
+      - "127.0.0.1:16384:6379"
+    volumes:
+      - ../../redis-module/build:/modules:ro
+    command: ["valkey-server", "--loadmodule", "/modules/vdr_tuple.so", "--save", "", "--repl-diskless-sync-delay", "0"]
+    networks:
+      - veidrodelis-net
+
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.9.0
     container_name: veidrodelis-toxiproxy

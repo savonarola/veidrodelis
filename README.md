@@ -42,6 +42,19 @@ end
 
 Add `{:redix, "~> 1.5"}` if you use Sentinel or want to write to Valkey using Redix.
 
+### Optional Redis and Valkey tuple module
+
+Install `vdr_tuple` on the server if you want to send tuples from `redis-cli` or another client using `T.` commands. Standalone stores and clients that pack tuples with `Vdr.Tuple.pack/1` need no server module.
+
+From a Linux checkout, build the module and start a local Redis server:
+
+```sh
+make -C redis-module
+redis-server --loadmodule "$PWD/redis-module/build/vdr_tuple.so"
+```
+
+For Valkey, use `valkey-server` with the same option. See the [installation guide](redis-module/README.md#installation) for prerequisites, existing services, Docker and verification.
+
 ## Standalone storage
 
 Suppose we keep the scores of players in a game. With ETS we could use the player id as the key and look up a player's score. To find the top ten players without scanning the table, we would also need an index ordered by score.
@@ -275,6 +288,8 @@ V.zscan(store, 0, "country_scores", encoding: :tuple,
 ### Ordered tuples and matching
 
 Use `Vdr.Tuple.pack/1` to store nested tuples of binaries. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+
+The optional [Redis tuple module](redis-module/README.md) packs the same bytes on Redis or Valkey. For example, `T.SADD users { uk london alice }` stores one binary member and replicates an ordinary `SADD`.
 
 ```elixir
 alias Veidrodelis, as: V

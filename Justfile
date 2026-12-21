@@ -45,6 +45,7 @@ clippy: compile
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 dc-start:
+    make -C redis-module
     cd test/assets && docker compose up -d
 
 dc-stop:

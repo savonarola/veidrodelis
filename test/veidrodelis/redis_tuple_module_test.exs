@@ -1,0 +1,135 @@
+defmodule Vdr.RedisTupleModuleTest do
+  use ExUnit.Case,
+    async: false,
+    parameterize: [
+      %{backend: :redis, opts: [host: "127.0.0.1", port: 26384]},
+      %{backend: :valkey, opts: [host: "127.0.0.1", port: 16384]}
+    ]
+
+  use CommandMatchers
+  alias Veidrodelis, as: V
+  import Redix, only: [command!: 2]
+
+  setup %{opts: opts} do
+    {:ok, redis} = Redix.start_link(opts)
+    command!(redis, ["FLUSHDB"])
+    %{redis: redis}
+  end
+
+  test "pack and unpack preserve empty fields, nesting and arbitrary bytes", %{redis: r} do
+    assert "" == command!(r, ~w(T.PACK { }))
+    assert [] == command!(r, ["T.UNPACK", ""])
+    bytes = :binary.list_to_bin(Enum.to_list(0..255))
+    packed = command!(r, ["T.PACK", "{", "", "{", bytes, "{", "}", "}", "a", "}"])
+
+    assert packed ==
+             <<1, 0, 0, 5, 1, 0, 255, binary_part(bytes, 1, 255)::binary, 0, 0, 5, 0, 0, 1, ?a, 0,
+               0>>
+
+    assert ["", [^bytes, []], "a"] = command!(r, ["T.UNPACK", packed])
+  end
+
+  test "only whole tokens are special and backslash quotes one argument", %{redis: r} do
+    literals = ["{", "}", "\\", "{word}", "a\0b"]
+    escaped = Enum.flat_map(literals, &["\\", &1])
+    key = ["\\", "{"]
+    assert "OK" == command!(r, ["T.SET"] ++ key ++ ["{"] ++ escaped ++ ["}"])
+    value = command!(r, ["GET", "{"])
+    assert value == command!(r, ["T.GET" | key])
+    assert literals == command!(r, ["T.UNPACK", value])
+    assert "OK" == command!(r, ["T.SET", "raw", "\\", "}"])
+    assert "}" == command!(r, ["GET", "raw"])
+  end
+
+  test "tuple keys, native options, multiple fields and mixed members", %{redis: r} do
+    assert "OK" == command!(r, ~w(t.set { user 123 } { alice london } NX))
+    assert nil == command!(r, ~w(T.SET { user 123 } other NX))
+    assert command!(r, ~w(T.GET { user 123 })) == command!(r, ~w(T.PACK { alice london }))
+    assert 2 == command!(r, ~w(T.HSET orders { alice 1 } { open } { bob 2 } paid))
+    assert [<<1, "open", 0, 0>>, "paid"] == command!(r, ~w(T.HMGET orders { alice 1 } { bob 2 }))
+    assert 3 == command!(r, ~w(T.SADD users { uk { london alice } } { uk bob } raw))
+    assert [1, 0, 1] == command!(r, ~w(T.SMISMEMBER users { uk bob } { uk } raw))
+    assert 2 == command!(r, ~w(T.ZADD scores NX 101 { uk bob } 102 { uk alice }))
+    assert "101" == command!(r, ~w(T.ZSCORE scores { uk bob }))
+    assert 2 == command!(r, ~w(T.RPUSH events { login { alice } } logout))
+
+    assert [command!(r, ~w(T.PACK { login { alice } })), "logout"] ==
+             command!(r, ~w(T.LRANGE events 0 -1))
+  end
+
+  test "malformed input fails before writes and native errors pass through", %{redis: r} do
+    for args <- [["{"], ["}"], ["\\"], ["{", "{", "}"]] do
+      assert {:error, %Redix.Error{}} = Redix.command(r, ["T.SADD", "bad", "first" | args])
+    end
+
+    assert 0 == command!(r, ~w(EXISTS bad))
+
+    for bytes <- [<<0>>, <<1>>, <<1, 0>>, <<1, 0, 255>>, <<5>>, <<1, 0, 2>>, <<6>>] do
+      assert {:error, %Redix.Error{message: "ERR invalid packed tuple"}} =
+               Redix.command(r, ["T.UNPACK", bytes])
+    end
+
+    assert {:error, %Redix.Error{}} = Redix.command(r, ~w(T.PACK { a } { b }))
+    assert {:error, %Redix.Error{}} = Redix.command(r, ~w(T.SET { a }))
+    command!(r, ~w(SET string value))
+
+    assert {:error, %Redix.Error{message: "WRONGTYPE" <> _}} =
+             Redix.command(r, ~w(T.SADD string { a }))
+  end
+
+  test "the wrapped command checks the caller's key permissions", %{redis: r, opts: opts} do
+    command!(r, ~w(ACL SETUSER limited reset on >test +t.set +set ~allowed))
+    {:ok, user} = Redix.start_link(opts ++ [username: "limited", password: "test"])
+    assert "OK" == command!(user, ~w(T.SET allowed { yes }))
+
+    assert {:error, %Redix.Error{message: message}} =
+             Redix.command(user, ~w(T.SET { protected } no))
+
+    assert String.starts_with?(message, ["NOPERM", "ERR acl verification failed"])
+    assert nil == command!(r, ~w(T.GET { protected }))
+  end
+
+  test "Veidrodelis receives ordinary writes with the packed bytes", %{redis: r, opts: opts} do
+    id = :tuple_module_replica
+    {:ok, replica} = V.start_link([id: id] ++ opts)
+
+    assert_within 5000 do
+      assert :streaming == V.get_replication_state(replica)
+    end
+
+    key = <<1, "group", 0, 0>>
+    value = <<1, "uk", 0, 0, 5, 1, "alice", 0, 0, 0>>
+    command!(r, ~w(T.SET { group } { uk { alice } }))
+    command!(r, ~w(T.SADD replica-set { uk { alice } }))
+    command!(r, ~w(T.HSET replica-hash { group } { uk { alice } }))
+    command!(r, ~w(T.ZADD replica-zset 23 { uk { alice } }))
+    command!(r, ~w(T.RPUSH replica-list { uk { alice } }))
+
+    assert_within 5000 do
+      assert {:ok, ^value} = V.get(id, 0, key)
+      assert {:ok, true} = V.sismember(id, 0, "replica-set", value)
+      assert {:ok, ^value} = V.hget(id, 0, "replica-hash", key)
+      assert {:ok, 23.0} = V.zscore(id, 0, "replica-zset", value)
+      assert {:ok, [^value]} = V.lrange(id, 0, "replica-list", 0, -1)
+    end
+  end
+
+  if path = System.get_env("VDR_TUPLE_CODEC") do
+    Code.require_file(path)
+  end
+
+  if Code.ensure_loaded?(Vdr.Tuple) do
+    test "cross-check generated values against Vdr.Tuple", %{redis: r} do
+      for i <- 0..255 do
+        field = <<0, i, 255, 0>>
+        term = {field, {{}, {"", field}}, "tail"}
+
+        packed =
+          command!(r, ["T.PACK", "{", field, "{", "{", "}", "{", "", field, "}", "}", "tail", "}"])
+
+        assert packed == Vdr.Tuple.pack(term)
+        assert Vdr.Tuple.unpack(packed) == term
+      end
+    end
+  end
+end

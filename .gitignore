@@ -58,6 +58,7 @@ doc/Mix*.md
 doc/Vdr*.md
 doc/api-reference.md
 doc/readme.md
+doc/redis-tuple-module.md
 doc/llms.txt
 doc/Veidrodelis.md
 doc/acl.md
