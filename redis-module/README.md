@@ -18,9 +18,14 @@ its slot from one argument.
 
 ### Build on Linux
 
-Install Make, a C compiler, `curl` and `sha256sum`. Build on a system
-compatible with the server's CPU architecture and C library. The module
-builds independently of Mix and the Rust NIFs.
+Install stable Rust with Cargo, Make, a C compiler, `curl` and `sha256sum`.
+Build on a system compatible with the server's CPU architecture and C library.
+The module builds independently of Mix and runs without the BEAM.
+
+The Redis module and the storage NIF share the Rust codec in `native/vdr_tuple`.
+The module in `native/vdr_redis_module` exports `RedisModule_OnLoad` through
+the C ABI. A small C shim initializes the Redis API, registers commands and
+calls the variadic `RedisModule_Call` function.
 
 ```sh
 git clone https://github.com/savonarola/veidrodelis.git
@@ -29,8 +34,9 @@ make -C redis-module
 ```
 
 Make downloads the Redis 7.2.5 module API header and checks its SHA-256
-digest. To build offline, use `make -C redis-module REDIS_INCLUDE=/path/to/redis/src`
-with a directory containing `redismodule.h`. The output is
+digest. To use a local header, run `make -C redis-module REDIS_INCLUDE=/path/to/redis/src`
+with a directory containing `redismodule.h`. An offline build also requires
+cached Cargo dependencies. The output is
 `redis-module/build/vdr_tuple.so`.
 
 Choose one of the following ways to load the module.
@@ -67,17 +73,18 @@ Stored tuples remain ordinary binary data.
 
 ### Run in Docker
 
-Mount the build directory read-only. This example exposes Redis on the
-local loopback interface:
+Mount the build directory read-only. This example uses a glibc image and
+exposes Redis on the local loopback interface. A glibc build cannot load
+in a standard Alpine image.
 
 ```sh
 docker run --rm -p 127.0.0.1:6379:6379 \
   -v "$PWD/redis-module/build:/modules:ro" \
-  redis:7.2-alpine redis-server --loadmodule /modules/vdr_tuple.so
+  redis:7.2 redis-server --loadmodule /modules/vdr_tuple.so
 ```
 
-For Valkey, replace `redis:7.2-alpine redis-server` with
-`valkey/valkey:9.2.1-alpine valkey-server`.
+For Valkey, replace `redis:7.2 redis-server` with
+`valkey/valkey:9.2.1 valkey-server`.
 
 ### Verify the installation
 
@@ -110,11 +117,59 @@ T.RPUSH events { login { user 123 } }
 becomes one Redis argument. `{ }` encodes an empty tuple. Outside a group,
 ordinary arguments pass through unchanged. A single backslash argument
 quotes the next argument literally, inside or outside groups. Use it for
-literal `{`, `}` and `\` arguments. Other binaries, including `a{b` and
-embedded zero bytes, need no escaping.
+literal `{`, `}` and `\` arguments and for fields starting with `:` inside
+tuples. Binaries containing embedded braces or zero bytes need no escaping.
+
+### Tuple elements
+
+Inside braces, send a type marker and its value as separate arguments.
+Unmarked fields are byte strings, even when they look like numbers.
+
+```redis
+T.SET { user :int 42 } { :utf8 Alice :int 30 :true } NX
+T.SADD users { uk { :utf8 London :int 42 } }
+T.PACK { :f32 1.5 :f64 -3.25 :null }
+```
+
+| Input | FoundationDB type | Rules |
+|---|---|---|
+| `123` or `:bin 123` | Byte string | Accept any bytes. |
+| `:utf8 London` | Unicode string | Require valid UTF-8. Preserve embedded zeros and do no normalization. |
+| `:int -42` | Integer | Use canonical decimal digits with optional minus. The magnitude must fit in 255 bytes. |
+| `:f32 1.5` | Single precision | Round to 32 bits. Reject overflow. |
+| `:f64 1.5` | Double precision | Accept decimal and scientific notation. |
+| `:true`, `:false` | Boolean | No value argument. |
+| `:null` | Null | No value argument. |
+| `:uuid 550e8400-e29b-41d4-a716-446655440000` | UUID | Use 32 hex digits with the four hyphens shown. |
+| `:versionstamp 000000000000000100020003` | Versionstamp | Use 24 hex digits for the 12 bytes. |
+| `{ x :int 1 }` | Nested tuple | Send each brace separately. |
+
+Both float markers accept `inf`, `-inf` and `nan`. Markers are lowercase.
+A marker that takes a value consumes the next argument literally. For
+example, `T.PACK { :bin :int :utf8 } }` packs the binary `:int` and the
+Unicode string `}`. Outside braces, `:int` remains an ordinary argument.
+The module rejects unknown markers and invalid values before issuing any write.
+
+### Unpacking
 
 `T.PACK { ... }` returns one packed binary. `T.UNPACK binary` returns nested
-RESP arrays. Wrappers preserve the native command's reply, including raw
+RESP arrays. Nulls become null replies. Integers within the signed 64-bit
+range become integer replies. RESP3 supports booleans, doubles and big
+numbers. RESP2 returns booleans as `1` or `0` and floats and large integers
+as strings. UUIDs and versionstamps return lowercase hex text.
+
+`T.UNPACK binary TYPED` returns a flat list of arguments with braces and
+type markers. Use this form to preserve the distinction between binary
+and UTF-8 strings or between float widths:
+
+```elixir
+bytes = Redix.command!(redis, ~w(T.PACK { user :int 42 :true }))
+args = Redix.command!(redis, ["T.UNPACK", bytes, "TYPED"])
+["{", "user", ":int", "42", ":true", "}"] = args
+^bytes = Redix.command!(redis, ["T.PACK" | args])
+```
+
+Wrappers preserve the native command's reply, including raw
 binary values. Redis cannot distinguish a packed tuple from a raw binary
 with the same bytes. Decode only fields you know contain tuples:
 
@@ -126,6 +181,8 @@ packed = Redix.command!(redis, ["GET", "location"])
 ["uk", ["london", "alice"]] = Redix.command!(redis, ["T.UNPACK", packed])
 Redix.command!(redis, ["T.SADD", "tokens", "{", "\\", "{", "\\", "}", "}"])
 ```
+
+### Wrapped commands
 
 Prefix each of these commands with `T.`. Preserve the native argument order
 and options. The caller needs ACL permission for both the wrapper and the
@@ -141,10 +198,11 @@ underlying command on the packed keys.
 
 ## Encoding
 
-The module supports FoundationDB tuple layer byte strings and nested tuples.
+The module uses the same FoundationDB tuple layer encoding as `Vdr.Tuple`.
 Concatenate the encoded fields of the outer tuple. Start each binary with
 `01`, replace each `00` byte with `00 FF`, and end the binary with `00`.
-Enclose a nested tuple in `05` and `00`. All byte values here are hexadecimal.
+Enclose a nested tuple in `05` and `00`. Encode null as `00` at the top
+level and `00 FF` inside a nested tuple. All byte values here are hexadecimal.
 For example, `{ a { b } }` encodes to `01 61 00 05 01 62 00 00`.
 
 ## Tests

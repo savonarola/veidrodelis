@@ -30,7 +30,8 @@ defmodule Veidrodelis.MixProject do
         files:
           ~w(lib mix.exs README.md CHANGELOG.md LICENSE) ++
             ~w(native/vdr_redis_nif/Cargo.toml native/vdr_redis_nif/Cargo.lock native/vdr_redis_nif/src) ++
-            ~w(native/vdr_ts_nif/Cargo.toml native/vdr_ts_nif/Cargo.lock native/vdr_ts_nif/src),
+            ~w(native/vdr_ts_nif/Cargo.toml native/vdr_ts_nif/Cargo.lock native/vdr_ts_nif/src) ++
+            ~w(native/vdr_tuple/Cargo.toml native/vdr_tuple/src),
         licenses: ["Apache-2.0"],
         links: %{
           "GitHub" => @github_url

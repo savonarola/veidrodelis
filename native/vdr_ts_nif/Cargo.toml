@@ -8,6 +8,7 @@ name = "vdr_ts_nif"
 crate-type = ["cdylib"]
 
 [dependencies]
+vdr_tuple = { path = "../vdr_tuple" }
 ahash = "0.8"
 arc-swap = "1.9"
 smallvec = "1"

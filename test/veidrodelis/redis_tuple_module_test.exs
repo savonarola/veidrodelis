@@ -40,6 +40,128 @@ defmodule Vdr.RedisTupleModuleTest do
     assert "}" == command!(r, ["GET", "raw"])
   end
 
+  test "separate markers match Vdr.Tuple and typed replies can be packed again", %{redis: r} do
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    stamp = "000000000000000100020003"
+
+    args =
+      ~w({ user 123 :int -257 :true :false :null { :null :utf8 λ :f32 -1.5 :f64 3.25 } :uuid #{uuid} :versionstamp #{stamp} })
+
+    bytes = command!(r, ["T.PACK" | args])
+
+    assert bytes ==
+             Vdr.Tuple.pack(
+               {"user", "123", -257, true, false, nil,
+                {nil, {:utf8, "λ"}, {:f32, -1.5}, {:f64, 3.25}},
+                {:uuid, Base.decode16!(String.replace(uuid, "-", ""), case: :mixed)},
+                {:versionstamp, Base.decode16!(stamp)}}
+             )
+
+    assert ["user", "123", -257, 1, 0, nil, [nil, "λ", "-1.5", "3.25"], ^uuid, ^stamp] =
+             command!(r, ["T.UNPACK", bytes])
+
+    assert ^args = command!(r, ["T.UNPACK", bytes, "TYPED"])
+    assert ["{", "}"] = command!(r, ["T.UNPACK", "", "typed"])
+    assert {:error, %Redix.Error{}} = Redix.command(r, ["T.UNPACK", bytes, "bad"])
+  end
+
+  test "markers are local to tuples and consume literal arguments", %{redis: r} do
+    args = ["{", ":bin", ":int", "\\", ":unknown", ":utf8", "}", ":bin", "{", ":bin", "\\", "}"]
+    assert "OK" == command!(r, ["T.SET", ":null" | args] ++ ["NX"])
+    bytes = command!(r, ["GET", ":null"])
+    assert Vdr.Tuple.unpack(bytes) == {":int", ":unknown", {:utf8, "}"}, "{", "\\"}
+    typed = command!(r, ["T.UNPACK", bytes, "TYPED"])
+    assert bytes == command!(r, ["T.PACK" | typed])
+  end
+
+  test "integer and floating point boundaries survive typed replies", %{redis: r} do
+    max = Integer.pow(256, 255) - 1
+
+    for i <- [-max, -Integer.pow(2, 63), -256, -1, 0, 1, 255, 256, Integer.pow(2, 63) - 1, max] do
+      bytes = Vdr.Tuple.pack({i})
+      assert bytes == command!(r, ["T.PACK", "{", ":int", Integer.to_string(i), "}"])
+
+      assert [if(abs(i) == max, do: Integer.to_string(i), else: i)] ==
+               command!(r, ["T.UNPACK", bytes])
+
+      assert bytes == command!(r, ["T.PACK" | command!(r, ["T.UNPACK", bytes, "TYPED"])])
+    end
+
+    for tag <- [:f32, :f64], value <- [-0.0, 0.1, 1.0e-35, :neg_inf, :pos_inf, :nan] do
+      bytes = Vdr.Tuple.pack({{tag, value}})
+      typed = command!(r, ["T.UNPACK", bytes, "TYPED"])
+      assert bytes == command!(r, ["T.PACK" | typed])
+    end
+  end
+
+  test "UTF-8 validation agrees with Vdr.Tuple at sequence boundaries", %{redis: r} do
+    for lead <- [0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5],
+        second <- [0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0] do
+      tail =
+        cond do
+          lead < 0xE0 -> ""
+          lead < 0xF0 -> <<0x80>>
+          true -> <<0x80, 0x80>>
+        end
+
+      field = <<"a", 0, lead, second, tail::binary, "z">>
+      check_utf8(r, field)
+    end
+
+    for field <- [
+          "",
+          "a\0λ🙂",
+          <<0x80>>,
+          <<0xC0, 0x80>>,
+          <<0xC1, 0xBF>>,
+          <<0xC2>>,
+          <<0xE1, 0x80>>,
+          <<0xF0, 0x90, 0x80>>,
+          <<0xF0, 0x90, 0x80, 0x7F>>,
+          <<255>>
+        ] do
+      check_utf8(r, field)
+    end
+  end
+
+  defp check_utf8(r, field) do
+    bytes = Vdr.Tuple.pack({field})
+    assert bytes == command!(r, ["T.PACK", "{", field, "}"])
+    <<1, rest::binary>> = bytes
+    tagged = <<2, rest::binary>>
+
+    if String.valid?(field) do
+      assert tagged == Vdr.Tuple.pack({{:utf8, field}})
+      assert tagged == command!(r, ["T.PACK", "{", ":utf8", field, "}"])
+      assert [^field] = command!(r, ["T.UNPACK", tagged])
+    else
+      assert_raise ArgumentError, fn -> Vdr.Tuple.pack({{:utf8, field}}) end
+      assert {:error, %Redix.Error{}} = Redix.command(r, ["T.PACK", "{", ":utf8", field, "}"])
+      assert {:error, %Redix.Error{}} = Redix.command(r, ["T.UNPACK", tagged])
+    end
+  end
+
+  test "invalid markers reject the entire write", %{redis: r} do
+    for args <- [
+          [":unknown"],
+          [":int"],
+          [":int", "01"],
+          [":int", "1.5"],
+          [":int", Integer.to_string(Integer.pow(256, 255))],
+          [":f32", "1e100"],
+          [":f64", "3\0"],
+          [":f64", "3junk"],
+          [":utf8", <<0xED, 0xA0, 0x80>>],
+          [":uuid", String.duplicate("x", 36)],
+          [":versionstamp", String.duplicate("0", 23)]
+        ] do
+      assert {:error, %Redix.Error{}} =
+               Redix.command(r, ["T.SADD", "bad", "first", "{"] ++ args ++ ["}"])
+    end
+
+    assert 0 == command!(r, ~w(EXISTS bad))
+  end
+
   test "tuple keys, native options, multiple fields and mixed members", %{redis: r} do
     assert "OK" == command!(r, ~w(t.set { user 123 } { alice london } NX))
     assert nil == command!(r, ~w(T.SET { user 123 } other NX))
@@ -63,7 +185,19 @@ defmodule Vdr.RedisTupleModuleTest do
 
     assert 0 == command!(r, ~w(EXISTS bad))
 
-    for bytes <- [<<0>>, <<1>>, <<1, 0, 0>>, <<1, 0, 255>>, <<5>>, <<1, 0, 2>>, <<6>>] do
+    for bytes <- [
+          <<255>>,
+          <<1>>,
+          <<1, 0, 255>>,
+          <<5>>,
+          <<1, 0, 2>>,
+          <<6>>,
+          <<0x0B>>,
+          <<0x1D, 9>>,
+          <<0x21, 1>>,
+          <<0x30>>,
+          <<0x33>>
+        ] do
       assert {:error, %Redix.Error{message: "ERR invalid packed tuple"}} =
                Redix.command(r, ["T.UNPACK", bytes])
     end
@@ -103,6 +237,9 @@ defmodule Vdr.RedisTupleModuleTest do
     command!(r, ~w(T.HSET replica-hash { group } { uk { alice } }))
     command!(r, ~w(T.ZADD replica-zset 23 { uk { alice } }))
     command!(r, ~w(T.RPUSH replica-list { uk { alice } }))
+    command!(r, ~w(T.SET { user :int 42 } { :utf8 Alice :true :null }))
+    typed_key = Vdr.Tuple.pack({"user", 42})
+    typed_value = Vdr.Tuple.pack({{:utf8, "Alice"}, true, nil})
 
     assert_within 5000 do
       assert {:ok, ^value} = V.get(id, 0, key)
@@ -110,6 +247,7 @@ defmodule Vdr.RedisTupleModuleTest do
       assert {:ok, ^value} = V.hget(id, 0, "replica-hash", key)
       assert {:ok, 23.0} = V.zscore(id, 0, "replica-zset", value)
       assert {:ok, [^value]} = V.lrange(id, 0, "replica-list", 0, -1)
+      assert {:ok, ^typed_value} = V.get(id, 0, typed_key)
     end
   end
 

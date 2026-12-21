@@ -48,7 +48,7 @@ Add `{:redix, "~> 1.5"}` if you use Sentinel or want to write to Valkey using Re
 
 Install `vdr_tuple` on the server if you want to send tuples from `redis-cli` or another client using `T.` commands. Standalone stores and clients that pack tuples with `Vdr.Tuple.pack/1` need no server module.
 
-From a Linux checkout, build the module and start a local Redis server:
+From a Linux checkout with Rust, Cargo, Make and a C compiler, build the module and start a local Redis server:
 
 ```sh
 make -C redis-module
@@ -295,7 +295,7 @@ Pass `nil`, binaries, nested tuples, integers and booleans directly. Tag other e
 
 Use `encoding: :tuple` with `prefix:` or use `Vdr.Tuple.range/1` for binary bounds. A raw byte prefix for `{"a"}` also matches `{<<97, 0>>}` because FoundationDB escapes zero bytes.
 
-The optional [Redis tuple module](redis-module/README.md) supports byte strings and nested tuples. For example, `T.SADD users { uk london alice }` stores one binary member and replicates an ordinary `SADD`.
+The optional [Redis tuple module](redis-module/README.md#tuple-elements) accepts the same types with separate markers. For example, `T.SADD users { uk :int 42 :true }` stores the bytes of `Vdr.Tuple.pack({"uk", 42, true})` and replicates an ordinary `SADD`.
 
 ```elixir
 alias Veidrodelis, as: V

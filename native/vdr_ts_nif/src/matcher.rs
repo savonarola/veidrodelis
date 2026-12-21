@@ -14,7 +14,7 @@ use std::ops::RangeBounds;
 
 mod codec;
 pub(crate) mod lua;
-use codec::Scalar;
+use vdr_tuple::{pack_field, Element, Scalar};
 
 type Limits = (Option<usize>, Option<usize>);
 
@@ -54,7 +54,7 @@ impl<'a> Pattern<'a> {
                 ops.push(Op::Close);
                 continue;
             };
-            let op = if let Some(Ok(value)) = Scalar::from_term(term) {
+            let op = if let Some(Ok(value)) = codec::from_term(term) {
                 Op::Scalar(value)
             } else if let Ok(fields) = tuple::get_tuple(term) {
                 pending.push(None);
@@ -128,9 +128,11 @@ impl<'a> Pattern<'a> {
         for (i, op) in self.ops[start + 1..].iter().enumerate() {
             match op {
                 Op::Binary(b) => pack_field(&mut prefix, b),
-                Op::Scalar(value) => value.pack(&mut prefix, depth != 0),
+                Op::Scalar(value) => value
+                    .pack(&mut prefix, depth != 0)
+                    .expect("validated literal"),
                 Op::Open => {
-                    prefix.push(5);
+                    prefix.push(vdr_tuple::OPEN);
                     depth += 1;
                 }
                 Op::Close if depth == 0 => {
@@ -138,7 +140,7 @@ impl<'a> Pattern<'a> {
                     break;
                 }
                 Op::Close => {
-                    prefix.push(0);
+                    prefix.push(vdr_tuple::CLOSE);
                     depth -= 1;
                 }
                 _ => break,
@@ -169,21 +171,6 @@ fn tuple_prefix(mut prefix: Vec<u8>) -> LexRange {
         min,
         max: std::ops::Bound::Excluded(Bytes::new(&prefix)),
     }
-}
-
-fn pack_field(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(1);
-    pack_string(out, bytes);
-}
-
-fn pack_string(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &byte in bytes {
-        out.push(byte);
-        if byte == 0 {
-            out.push(255);
-        }
-    }
-    out.push(0);
 }
 
 fn exact(bytes: &[u8]) -> LexRange {
@@ -220,32 +207,20 @@ impl<'a> Row<'a> {
         self.0[start] = Node::Open(self.0.len() - start);
     }
 
-    fn column(&mut self, mut bytes: &'a [u8], packed: bool) -> Result<(), ()> {
+    fn column(&mut self, bytes: &'a [u8], packed: bool) -> Result<(), ()> {
         if !packed {
             self.0.push(Node::Binary(Cow::Borrowed(bytes)));
             return Ok(());
         }
         let root = self.open();
         let mut parents = SmallVec::<[usize; 8]>::new();
-        while let Some((&tag, rest)) = bytes.split_first() {
-            bytes = rest;
-            match tag {
-                1 => self.0.push(Node::Binary(field(&mut bytes)?)),
-                5 => parents.push(self.open()),
-                0 if !parents.is_empty() => {
-                    if let Some(rest) = bytes.strip_prefix(&[255]) {
-                        bytes = rest;
-                        self.0.push(Node::Scalar(Scalar::Null));
-                    } else {
-                        self.close(parents.pop().ok_or(())?);
-                    }
-                }
-                _ => self.0.push(Node::Scalar(Scalar::read(tag, &mut bytes)?)),
-            }
-        }
-        if !parents.is_empty() {
-            return Err(());
-        }
+        vdr_tuple::decode(bytes, |element| match element {
+            Element::Binary(b) => self.0.push(Node::Binary(b)),
+            Element::Open => parents.push(self.open()),
+            Element::Close => self.close(parents.pop().expect("balanced tuple")),
+            Element::Scalar(value) => self.0.push(Node::Scalar(value)),
+        })
+        .map_err(|_| ())?;
         self.close(root);
         Ok(())
     }
@@ -289,30 +264,6 @@ impl<'a> Row<'a> {
     }
 }
 
-fn field<'a>(input: &mut &'a [u8]) -> Result<Cow<'a, [u8]>, ()> {
-    let mut decoded = Vec::new();
-    loop {
-        let i = input.iter().position(|&b| b == 0).ok_or(())?;
-        let (part, tail) = input.split_at(i);
-        match tail {
-            [0, 255, rest @ ..] => {
-                decoded.extend_from_slice(part);
-                decoded.push(0);
-                *input = rest;
-            }
-            [0, rest @ ..] => {
-                *input = rest;
-                if decoded.is_empty() {
-                    return Ok(Cow::Borrowed(part));
-                }
-                decoded.extend_from_slice(part);
-                return Ok(Cow::Owned(decoded));
-            }
-            _ => return Err(()),
-        }
-    }
-}
-
 enum ScanError {
     InvalidTuple,
     WrongType,
@@ -350,7 +301,7 @@ impl<'e> Output for Beam<'e> {
         Ok(field_binary(self.env, bytes))
     }
     fn scalar(&self, value: &Scalar) -> Result<Term<'e>, ScanError> {
-        value.to_term(self)
+        codec::to_term(value, self)
     }
     fn score(&self, score: Score) -> Term<'e> {
         encode_score(self.env, score.into_inner())

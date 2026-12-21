@@ -206,14 +206,7 @@ fn scalar(value: &Value, budget: &mut usize) -> Result<Option<Scalar>> {
                     "versionstamp" => {
                         Scalar::Versionstamp(bytes.as_ref().try_into().map_err(|_| badarg())?)
                     }
-                    "integer" if bytes.len() <= 616 => {
-                        let text = std::str::from_utf8(&bytes).map_err(|_| badarg())?;
-                        let n = text.parse::<rustler::BigInt>().map_err(|_| badarg())?;
-                        if n.to_string() != text {
-                            return Err(badarg());
-                        }
-                        Scalar::integer(n).map_err(|_| badarg())?
-                    }
+                    "integer" => Scalar::decimal(&bytes).map_err(|_| badarg())?,
                     _ => return Err(badarg()),
                 }
             }
@@ -235,7 +228,7 @@ fn pack(value: &Value, out: &mut Vec<u8>, depth: usize, budget: &mut usize) -> R
         let value = t.raw_get::<Value>(i)?;
         if let Some(s) = scalar(&value, budget)? {
             let start = out.len();
-            s.pack(out, depth != 0);
+            s.pack(out, depth != 0).map_err(|_| badarg())?;
             charge(budget, out.len() - start)?;
             continue;
         }
@@ -246,9 +239,9 @@ fn pack(value: &Value, out: &mut Vec<u8>, depth: usize, budget: &mut usize) -> R
             }
             child @ Value::Table(_) => {
                 charge(budget, 2)?;
-                out.push(5);
+                out.push(vdr_tuple::OPEN);
                 pack(&child, out, depth + 1, budget)?;
-                out.push(0);
+                out.push(vdr_tuple::CLOSE);
             }
             _ => return Err(badarg()),
         }
