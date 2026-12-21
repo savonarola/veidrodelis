@@ -22,7 +22,7 @@ static void append_field(RedisModuleCtx *ctx, RedisModuleString *tuple,
         n -= chunk;
     }
     RedisModule_StringAppendBuffer(ctx, tuple, s, n);
-    RedisModule_StringAppendBuffer(ctx, tuple, "\0\0", 2);
+    RedisModule_StringAppendBuffer(ctx, tuple, "\0", 1);
 }
 
 /* The outer braces group one argument. Only nested tuples have delimiters
@@ -122,12 +122,8 @@ static int decode(RedisModuleCtx *ctx, const unsigned char *p, size_t len,
                 if (p == end) return -1;
                 unsigned char byte = *p++;
                 if (byte == 0) {
-                    if (p == end) return -1;
-                    if (*p == 0) {
-                        p++;
-                        break;
-                    }
-                    if (*p++ != 255) return -1;
+                    if (p == end || *p != 255) break;
+                    p++;
                 }
                 if (ctx) scratch[n++] = (char)byte;
             }

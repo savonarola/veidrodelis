@@ -15,14 +15,14 @@ defmodule Vdr.Tuple do
 
       tuple   = element*
       element = binary | nested
-      binary  = 01 (nonzero | 00 FF)* 00 00
+      binary  = 01 (nonzero | 00 FF)* 00
       nonzero = 01..FF
       nested  = 05 element* 00
 
   `*` means zero or more repetitions. Encode elements from left to right:
 
   * **Binary:** Write `01`. Copy each nonzero byte unchanged and replace each
-    zero byte with `00 FF`. Write `00 00` to end the binary. The payload can
+    zero byte with `00 FF`. Write `00` to end the binary. The payload can
     contain any bytes. No character encoding or normalization applies.
   * **Nested tuple:** Write `05`, encode its elements recursively, then write
     a single `00` to close it. Only interpret `00` as a tuple terminator
@@ -31,16 +31,16 @@ defmodule Vdr.Tuple do
   | Elixir tuple | Packed bytes (hex) |
   | --- | --- |
   | `{}` | Empty binary |
-  | `{""}` | `01 00 00` |
+  | `{""}` | `01 00` |
   | `{{}}` | `05 00` |
-  | `{"a", "b"}` | `01 61 00 00 01 62 00 00` |
-  | `{<<0, 255>>}` | `01 00 FF FF 00 00` |
-  | `{"a", {"b"}}` | `01 61 00 00 05 01 62 00 00 00` |
+  | `{"a", "b"}` | `01 61 00 01 62 00` |
+  | `{<<0, 255>>}` | `01 00 FF FF 00` |
+  | `{"a", {"b"}}` | `01 61 00 05 01 62 00 00` |
 
   Lua's `ts.pack` and `ts.unpack` use this format with arrays of strings
   and nested arrays. External clients must use the same byte rules.
-  FoundationDB's tuple layer uses a different binary terminator (`00`
-  instead of `00 00`). The formats are not interchangeable.
+  This is the FoundationDB tuple layer encoding for byte strings and nested
+  tuples. Other FoundationDB types, including Unicode strings, are unsupported.
 
   ## Ordering
 
@@ -52,9 +52,9 @@ defmodule Vdr.Tuple do
   which compares tuple sizes first.
 
   Binaries retain their byte order. At the first difference, an escaped
-  zero (`00 FF`) sorts before any nonzero byte. The binary terminator
-  (`00 00`) sorts before even an escaped zero, so a binary sorts before
-  every longer binary that starts with the same bytes.
+  zero (`00 FF`) sorts before any nonzero byte. After a binary terminator
+  (`00`), the input ends or the next byte is `00`, `01` or `05`. Each
+  possibility sorts before the `FF` in an escaped zero.
 
       iex> Vdr.Tuple.pack({"a"}) < Vdr.Tuple.pack({"a", "b"})
       true
@@ -77,7 +77,7 @@ defmodule Vdr.Tuple do
   The matcher can seek through `"c"` because every byte before the binding
   is known. The index prefix ends **inside** the second nested tuple:
 
-      05 01 61 00 00 01 62 00 00 00   05 01 63 00 00
+      05 01 61 00 01 62 00 00   05 01 63 00
 
   In contrast, `prefix: {{"a", "b"}, {"c"}}` appends a closing `00` after
   `"c"`. It excludes `{{"a", "b"}, {"c", "d"}}`, which the pattern matches
@@ -90,10 +90,10 @@ defmodule Vdr.Tuple do
   Raises `ArgumentError` if an element is neither a binary nor a tuple.
 
       iex> Vdr.Tuple.pack({"a", {""}})
-      <<1, 97, 0, 0, 5, 1, 0, 0, 0>>
+      <<1, 97, 0, 5, 1, 0, 0>>
 
       iex> Base.encode16(Vdr.Tuple.pack({<<0, 255>>}))
-      "0100FFFF0000"
+      "0100FFFF00"
   """
   @spec pack(tuple()) :: binary()
   def pack(tuple), do: IO.iodata_to_binary(elements(tuple))
@@ -102,19 +102,19 @@ defmodule Vdr.Tuple do
   defp encode(t) when is_tuple(t), do: [5, elements(t), 0]
 
   defp encode(b) when is_binary(b),
-    do: [1, :binary.replace(b, <<0>>, <<0, 255>>, [:global]), 0, 0]
+    do: [1, :binary.replace(b, <<0>>, <<0, 255>>, [:global]), 0]
 
   defp encode(_), do: raise(ArgumentError, "expected a binary or nested tuple")
 
   @doc """
   Decodes the entire binary as one tuple.
 
-  Raises `ArgumentError` for an unknown element tag, an invalid zero escape,
+  Raises `ArgumentError` for an unknown element tag,
   an unterminated binary or nested tuple, or a stray top-level terminator.
 
       iex> Vdr.Tuple.unpack(<<>>)
       {}
-      iex> Vdr.Tuple.unpack(<<5, 1, 0, 255, 0, 0, 0>>)
+      iex> Vdr.Tuple.unpack(<<5, 1, 0, 255, 0, 0>>)
       {{<<0>>}}
       iex> Vdr.Tuple.unpack(<<1, 0, 42>>)
       ** (ArgumentError) invalid packed tuple
@@ -134,12 +134,12 @@ defmodule Vdr.Tuple do
 
   defp field(bytes, parts, acc, stack) do
     case :binary.split(bytes, <<0>>) do
-      [part, <<0, rest::binary>>] ->
-        value = if parts == [], do: part, else: IO.iodata_to_binary([parts, part])
-        decode(rest, [value | acc], stack)
-
       [part, <<255, rest::binary>>] ->
         field(rest, [parts, part, 0], acc, stack)
+
+      [part, rest] ->
+        value = if parts == [], do: part, else: IO.iodata_to_binary([parts, part])
+        decode(rest, [value | acc], stack)
 
       _ ->
         invalid()
@@ -151,13 +151,14 @@ defmodule Vdr.Tuple do
   @doc """
   Returns binary bounds for a tuple and all its top-level extensions.
 
-  The inclusive lower bound is the packed prefix. Every nonempty packed
-  tuple ends in `00`. Replace that last byte with `01` to obtain the
-  exclusive upper bound. This bound is a comparison key and need not be
-  a valid packed tuple. The empty tuple matches every tuple.
+  The inclusive lower bound includes the packed prefix itself. Append `FF`
+  to obtain the exclusive upper bound. This excludes escaped zeros that
+  continue the last binary. For example, `{"a"}` and `{<<97, 0>>}` both
+  start with `01 61 00`, but only the first falls in `range({"a"})`.
+  The empty tuple matches every tuple.
 
       iex> Vdr.Tuple.range({"a"})
-      [min: {:included, <<1, 97, 0, 0>>}, max: {:excluded, <<1, 97, 0, 1>>}]
+      [min: {:included, <<1, 97, 0>>}, max: {:excluded, <<1, 97, 0, 255>>}]
 
       iex> Vdr.Tuple.range({})
       [min: :unbounded, max: :unbounded]
@@ -169,8 +170,7 @@ defmodule Vdr.Tuple do
         [min: :unbounded, max: :unbounded]
 
       lower ->
-        stem = binary_part(lower, 0, byte_size(lower) - 1)
-        [min: {:included, lower}, max: {:excluded, stem <> <<1>>}]
+        [min: {:included, lower}, max: {:excluded, lower <> <<255>>}]
     end
   end
 end

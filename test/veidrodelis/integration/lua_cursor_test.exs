@@ -26,6 +26,23 @@ defmodule Vdr.LuaCursorTest do
     assert {:ok, %{}} = V.read_tx(s, 0, "return {}")
   end
 
+  test "tuple prefixes exclude escaped zeros in reverse scans and matches", %{s: s} do
+    terms = [{"a"}, {"a", "b"}, {"a\0", "c"}]
+    packed = Enum.map(terms, &T.pack/1)
+    V.sadd(s, 0, "s", packed)
+    assert {:ok, ^packed} = V.all(V.sscan(s, 0, "s", prefix: T.pack({"a"})))
+    cursor = V.sscan(s, 0, "s", encoding: :tuple, prefix: {"a"}, direction: :desc)
+    assert {:ok, [{"a", "b"}], rest} = V.next(cursor, 1)
+    assert {:ok, [{"a"}]} = V.all(rest)
+
+    assert {:ok, [[["a", "b"], ["a"]], [["b"]]]} =
+             V.read_tx(s, 0, """
+             local p = ts.sscan('s', {encoding='tuple', prefix={'a'}, direction='desc'})
+             local m = ts.sscan('s', {encoding='tuple', match={'a', ts.var(1)}})
+             return {ts.all(p), ts.all(m)}
+             """)
+  end
+
   test "lazy immutable cursors run under the current write transaction", %{s: s} do
     assert {:ok, [[["uk", "bob"]], [["uk", "alice"]], [["uk", "bob"], ["uk", "alice"]], true, []]} =
              V.write_tx(s, 2, """

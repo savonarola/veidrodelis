@@ -299,7 +299,12 @@ fn cursor(kind: Kind, key: Option<mlua::String>, opts: Table, mut budget: usize)
                 if matches!(kind, Kind::List) {
                     return Err(Error::runtime("list scans do not support prefixes"));
                 }
-                pattern.range = LexRange::prefix(&encode(&v, packed, budget)?);
+                let prefix = encode(&v, packed, budget)?;
+                pattern.range = if packed {
+                    tuple_prefix(prefix)
+                } else {
+                    LexRange::prefix(&prefix)
+                };
             }
             "from" => {
                 let (mode, start) = pair(&v)?;

@@ -83,7 +83,7 @@ For Valkey, replace `redis:7.2-alpine redis-server` with
 
 In another terminal, run the following against the server. Use `valkey-cli`
 for Valkey. The first command lists `vdr_tuple`. The second prints
-`01 61 00 00 05 01 62 00 00 00`, the encoding of `{"a", {"b"}}`. Neither command
+`01 61 00 05 01 62 00 00`, the encoding of `{"a", {"b"}}`. Neither command
 writes data.
 
 ```sh
@@ -141,10 +141,11 @@ underlying command on the packed keys.
 
 ## Encoding
 
+The module supports FoundationDB tuple layer byte strings and nested tuples.
 Concatenate the encoded fields of the outer tuple. Start each binary with
-`01`, replace each `00` byte with `00 FF`, and end the binary with `00 00`.
+`01`, replace each `00` byte with `00 FF`, and end the binary with `00`.
 Enclose a nested tuple in `05` and `00`. All byte values here are hexadecimal.
-For example, `{ a { b } }` encodes to `01 61 00 00 05 01 62 00 00 00`.
+For example, `{ a { b } }` encodes to `01 61 00 05 01 62 00 00`.
 
 ## Tests
 

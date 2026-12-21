@@ -146,9 +146,22 @@ impl<'a> Pattern<'a> {
         self.range = if complete {
             exact(&prefix)
         } else {
-            LexRange::prefix(&prefix)
+            tuple_prefix(prefix)
         };
         self.ops.drain(start + 1..start + 1 + consumed);
+    }
+}
+
+fn tuple_prefix(mut prefix: Vec<u8>) -> LexRange {
+    if prefix.is_empty() {
+        return LexRange::default();
+    }
+    let min = Included(Bytes::new(&prefix));
+    // FF continues an escaped zero and cannot start another element.
+    prefix.push(255);
+    LexRange {
+        min,
+        max: std::ops::Bound::Excluded(Bytes::new(&prefix)),
     }
 }
 
@@ -160,7 +173,7 @@ fn pack_field(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(255);
         }
     }
-    out.extend([0, 0]);
+    out.push(0);
 }
 
 fn exact(bytes: &[u8]) -> LexRange {
@@ -263,18 +276,18 @@ fn field<'a>(input: &mut &'a [u8]) -> Result<Cow<'a, [u8]>, ()> {
         let i = input.iter().position(|&b| b == 0).ok_or(())?;
         let (part, tail) = input.split_at(i);
         match tail {
-            [0, 0, rest @ ..] => {
+            [0, 255, rest @ ..] => {
+                decoded.extend_from_slice(part);
+                decoded.push(0);
+                *input = rest;
+            }
+            [0, rest @ ..] => {
                 *input = rest;
                 if decoded.is_empty() {
                     return Ok(Cow::Borrowed(part));
                 }
                 decoded.extend_from_slice(part);
                 return Ok(Cow::Owned(decoded));
-            }
-            [0, 255, rest @ ..] => {
-                decoded.extend_from_slice(part);
-                decoded.push(0);
-                *input = rest;
             }
             _ => return Err(()),
         }
@@ -757,16 +770,16 @@ fn nested_match_seeks_through_literals_inside_the_second_tuple() {
     ]);
     pattern.seek(Kind::Set, true, false);
 
-    let first = b"\x05\x01a\0\0\x01b\0\0\0";
-    let lower = [first.as_slice(), b"\x05\x01c\0\0"].concat();
-    let upper = [first.as_slice(), b"\x05\x01c\0\x01"].concat();
+    let first = b"\x05\x01a\0\x01b\0\0";
+    let lower = [first.as_slice(), b"\x05\x01c\0"].concat();
+    let upper = [lower.as_slice(), b"\xff"].concat();
     assert_eq!(
         pattern.range.bounds(None, false),
         (Included(lower.as_slice()), Excluded(upper.as_slice()))
     );
     assert_eq!(pattern.skip, first.len());
 
-    let member = [lower.as_slice(), b"\x01value\0\0\0"].concat();
+    let member = [lower.as_slice(), b"\x01value\0\0"].concat();
     let mut row = Row::default();
     row.column(&member[pattern.skip..], true).unwrap();
     let bindings = row.matches(&pattern).unwrap();

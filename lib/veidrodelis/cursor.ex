@@ -40,6 +40,9 @@ defmodule Vdr.Cursor do
         [] ->
           {:_, true, [], nil}
 
+        [prefix: prefix] when kind != :list and encoding == :tuple and is_tuple(prefix) ->
+          {:_, true, T.range(prefix), nil}
+
         [prefix: prefix] when kind != :list ->
           {:_, true, [prefix: encode!(prefix, encoding, :prefix)], nil}
 

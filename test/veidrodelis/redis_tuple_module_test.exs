@@ -23,8 +23,7 @@ defmodule Vdr.RedisTupleModuleTest do
     packed = command!(r, ["T.PACK", "{", "", "{", bytes, "{", "}", "}", "a", "}"])
 
     assert packed ==
-             <<1, 0, 0, 5, 1, 0, 255, binary_part(bytes, 1, 255)::binary, 0, 0, 5, 0, 0, 1, ?a, 0,
-               0>>
+             <<1, 0, 5, 1, 0, 255, binary_part(bytes, 1, 255)::binary, 0, 5, 0, 0, 1, ?a, 0>>
 
     assert ["", [^bytes, []], "a"] = command!(r, ["T.UNPACK", packed])
   end
@@ -46,7 +45,7 @@ defmodule Vdr.RedisTupleModuleTest do
     assert nil == command!(r, ~w(T.SET { user 123 } other NX))
     assert command!(r, ~w(T.GET { user 123 })) == command!(r, ~w(T.PACK { alice london }))
     assert 2 == command!(r, ~w(T.HSET orders { alice 1 } { open } { bob 2 } paid))
-    assert [<<1, "open", 0, 0>>, "paid"] == command!(r, ~w(T.HMGET orders { alice 1 } { bob 2 }))
+    assert [<<1, "open", 0>>, "paid"] == command!(r, ~w(T.HMGET orders { alice 1 } { bob 2 }))
     assert 3 == command!(r, ~w(T.SADD users { uk { london alice } } { uk bob } raw))
     assert [1, 0, 1] == command!(r, ~w(T.SMISMEMBER users { uk bob } { uk } raw))
     assert 2 == command!(r, ~w(T.ZADD scores NX 101 { uk bob } 102 { uk alice }))
@@ -64,7 +63,7 @@ defmodule Vdr.RedisTupleModuleTest do
 
     assert 0 == command!(r, ~w(EXISTS bad))
 
-    for bytes <- [<<0>>, <<1>>, <<1, 0>>, <<1, 0, 255>>, <<5>>, <<1, 0, 2>>, <<6>>] do
+    for bytes <- [<<0>>, <<1>>, <<1, 0, 0>>, <<1, 0, 255>>, <<5>>, <<1, 0, 2>>, <<6>>] do
       assert {:error, %Redix.Error{message: "ERR invalid packed tuple"}} =
                Redix.command(r, ["T.UNPACK", bytes])
     end
@@ -97,8 +96,8 @@ defmodule Vdr.RedisTupleModuleTest do
       assert :streaming == V.get_replication_state(replica)
     end
 
-    key = <<1, "group", 0, 0>>
-    value = <<1, "uk", 0, 0, 5, 1, "alice", 0, 0, 0>>
+    key = <<1, "group", 0>>
+    value = <<1, "uk", 0, 5, 1, "alice", 0, 0>>
     command!(r, ~w(T.SET { group } { uk { alice } }))
     command!(r, ~w(T.SADD replica-set { uk { alice } }))
     command!(r, ~w(T.HSET replica-hash { group } { uk { alice } }))

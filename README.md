@@ -289,7 +289,9 @@ V.zscan(store, 0, "country_scores", encoding: :tuple,
 
 ### Ordered tuples and matching
 
-Use `Vdr.Tuple.pack/1` to store nested tuples of binaries. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+Use `Vdr.Tuple.pack/1` to store nested tuples of binaries. It uses the FoundationDB tuple layer encoding for byte strings and nested tuples. The encoded bytes sort by element, with shorter prefixes first. Put the fields you search most often at the start of the tuple.
+
+Use `encoding: :tuple` with `prefix:` or use `Vdr.Tuple.range/1` for binary bounds. A raw byte prefix for `{"a"}` also matches `{<<97, 0>>}` because FoundationDB escapes zero bytes.
 
 The optional [Redis tuple module](redis-module/README.md) packs the same bytes on Redis or Valkey. For example, `T.SADD users { uk london alice }` stores one binary member and replicates an ordinary `SADD`.
 
