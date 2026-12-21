@@ -297,6 +297,8 @@ Use `encoding: :tuple` with `prefix:` or use `Vdr.Tuple.range/1` for binary boun
 
 The optional [Redis tuple module](redis-module/README.md#tuple-elements) accepts the same types with separate markers. For example, `T.SADD users { uk :int 42 :true }` stores the bytes of `Vdr.Tuple.pack({"uk", 42, true})` and replicates an ordinary `SADD`.
 
+Append `UNPACK` to [commands that return tuples](redis-module/README.md#unpacking-command-replies), for example `T.SMEMBERS users UNPACK`. Use `UNPACK TYPED` to keep the type markers. Replies default to raw bytes.
+
 ```elixir
 alias Veidrodelis, as: V
 alias Vdr.Tuple, as: T

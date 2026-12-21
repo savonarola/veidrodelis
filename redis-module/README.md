@@ -169,9 +169,39 @@ args = Redix.command!(redis, ["T.UNPACK", bytes, "TYPED"])
 ^bytes = Redix.command!(redis, ["T.PACK" | args])
 ```
 
-Wrappers preserve the native command's reply, including raw
-binary values. Redis cannot distinguish a packed tuple from a raw binary
-with the same bytes. Decode only fields you know contain tuples:
+### Unpacking command replies
+
+Wrappers return raw bytes by default. Append `UNPACK` after the native
+arguments to decode each packed tuple as a nested array. Append `UNPACK TYPED`
+to return each tuple as arguments for `T.PACK`.
+
+```redis
+T.SET { user :int 42 } { :utf8 Alice :int 30 :true }
+T.GET { user :int 42 } UNPACK
+T.MGET { user :int 42 } missing UNPACK TYPED
+T.HGETALL orders UNPACK
+T.ZRANGE scores 0 -1 WITHSCORES UNPACK
+T.RPOP events 3 UNPACK
+```
+
+| Commands | Decoded parts |
+|---|---|
+| `T.GET`, `T.MGET`, `T.SET … GET` | Values, including the previous value for `SET … GET` |
+| `T.HGET`, `T.HMGET`, `T.HVALS` | Hash values |
+| `T.HKEYS`, `T.HGETALL` | Fields and, for `HGETALL`, values |
+| `T.SMEMBERS`, `T.ZRANGE` | Members. Scores stay unchanged. |
+| `T.LINDEX`, `T.LRANGE`, `T.LPOP`, `T.RPOP` | List elements |
+
+Missing entries stay null. Invalid tuple bytes pass through unchanged.
+Any valid encoding decodes, including an empty string, which becomes an
+empty tuple. Redis stores no type information to distinguish ordinary
+strings from packed tuples. Use raw replies when that distinction matters.
+
+For `T.MGET` and `T.HMGET`, a final `UNPACK` or `UNPACK TYPED` can also
+name keys or fields. Quote a literal `UNPACK` with a separate backslash
+argument, for example `T.MGET first \ UNPACK`.
+
+To decode individual raw values in Elixir:
 
 ```elixir
 {:ok, redis} = Redix.start_link()

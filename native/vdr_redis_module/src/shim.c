@@ -33,10 +33,8 @@ int vdr_init(RedisModuleCtx *ctx, RedisModuleCmdFunc pack, RedisModuleCmdFunc un
     return REDISMODULE_OK;
 }
 
-int vdr_call(RedisModuleCtx *ctx, RedisModuleString **args, size_t count, int write) {
+RedisModuleCallReply *vdr_call(RedisModuleCtx *ctx, RedisModuleString **args, size_t count, int write) {
     /* Check ACLs on the packed keys. Propagate the native write to AOF and replicas. */
     const char *name = RedisModule_GetCurrentCommandName(ctx) + 2;
-    RedisModuleCallReply *reply = RedisModule_Call(ctx, name, write ? "v0CEM!" : "v0CEW", args, count);
-    if (!reply) return RedisModule_ReplyWithError(ctx, "ERR Redis command failed");
-    return RedisModule_ReplyWithCallReply(ctx, reply);
+    return RedisModule_Call(ctx, name, write ? "v0CEM!" : "v0CEW", args, count);
 }

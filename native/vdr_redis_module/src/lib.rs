@@ -14,7 +14,38 @@ enum Mode {
 
 enum Argument {
     Original(usize),
+    Escaped(usize),
     Packed(Vec<u8>),
+}
+
+struct Unpack {
+    typed: bool,
+    scores: bool,
+}
+
+fn reply_option(name: &[u8], args: &[&[u8]], words: &mut Vec<Argument>) -> Option<Unpack> {
+    let keyword = |word: &Argument, token: &[u8]| matches!(word, Argument::Original(i) if args[*i].eq_ignore_ascii_case(token));
+    let typed = keyword(words.last()?, b"TYPED");
+    let end = words.len().checked_sub(1 + usize::from(typed))?;
+    if !keyword(&words[end], b"UNPACK") {
+        return None;
+    }
+    // Test the suffix after grouping tuples so a literal key or field can be UNPACK.
+    let minimum = match name.to_ascii_lowercase().as_slice() {
+        b"t.get" | b"t.mget" | b"t.hgetall" | b"t.hkeys" | b"t.hvals" | b"t.smembers"
+        | b"t.lpop" | b"t.rpop" => 1,
+        b"t.hget" | b"t.hmget" | b"t.lindex" => 2,
+        b"t.zrange" | b"t.lrange" => 3,
+        b"t.set" if words.get(2..end)?.iter().any(|w| keyword(w, b"GET")) => 3,
+        _ => return None,
+    };
+    if end < minimum {
+        return None;
+    }
+    words.truncate(end);
+    let scores = name.eq_ignore_ascii_case(b"T.ZRANGE")
+        && words[3..].iter().any(|w| keyword(w, b"WITHSCORES"));
+    Some(Unpack { typed, scores })
 }
 
 fn execute(request: &mut Request, mode: Mode) -> Result<i32> {
@@ -32,7 +63,7 @@ fn execute(request: &mut Request, mode: Mode) -> Result<i32> {
         unpack(request, args[0], typed)?;
         return Ok(0);
     }
-    let transformed = transform(&args)?;
+    let mut transformed = transform(&args)?;
     if matches!(mode, Mode::Pack) {
         let [Argument::Packed(bytes)] = transformed.as_slice() else {
             return Err(c"ERR T.PACK expects one braced tuple");
@@ -40,7 +71,8 @@ fn execute(request: &mut Request, mode: Mode) -> Result<i32> {
         request.reply(Reply::Bytes(bytes));
         return Ok(0);
     }
-    Ok(request.forward(transformed, matches!(mode, Mode::Write)))
+    let option = reply_option(request.command(), &args, &mut transformed);
+    request.forward(transformed, matches!(mode, Mode::Write), option)
 }
 
 fn transform(args: &[&[u8]]) -> Result<Vec<Argument>> {
@@ -69,7 +101,7 @@ fn transform(args: &[&[u8]]) -> Result<Vec<Argument>> {
             b"\\" => {
                 let (i, literal) = iter.next().ok_or(c"ERR missing argument after escape")?;
                 if depth == 0 {
-                    output.push(Argument::Original(i));
+                    output.push(Argument::Escaped(i));
                 } else {
                     pack_field(&mut bytes, literal);
                 }

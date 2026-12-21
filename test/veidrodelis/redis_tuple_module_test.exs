@@ -74,6 +74,64 @@ defmodule Vdr.RedisTupleModuleTest do
     assert bytes == command!(r, ["T.PACK" | typed])
   end
 
+  test "UNPACK decodes strings and old SET values and preserves misses and errors", %{redis: r} do
+    assert "OK" == command!(r, ~w(T.SET { user :int 42 } { Alice :int 30 { :null } }))
+    assert ["Alice", 30, [nil]] == command!(r, ~w(T.GET { user :int 42 } unpack))
+    assert Vdr.Tuple.pack({"Alice", 30, {nil}}) == command!(r, ~w(T.GET { user :int 42 }))
+    assert "OK" == command!(r, ~w(T.SET plain raw))
+
+    assert [["Alice", 30, [nil]], nil, "raw"] ==
+             command!(r, ~w(T.MGET { user :int 42 } missing plain UNPACK))
+
+    assert ~w({ Alice :int 30 { :null } }) ==
+             command!(r, ~w(T.SET { user :int 42 } { } GET UNPACK TYPED))
+
+    assert [] == command!(r, ~w(T.GET { user :int 42 } UNPACK))
+    assert nil == command!(r, ~w(T.GET missing UNPACK))
+
+    assert {:error, %Redix.Error{message: "WRONGTYPE" <> _}} =
+             Redix.command(r, ~w(T.SMEMBERS plain UNPACK))
+  end
+
+  test "UNPACK handles literal option names and native non-tuple arguments", %{redis: r} do
+    assert "OK" == command!(r, ~w(T.SET UNPACK UNPACK))
+    assert "UNPACK" == command!(r, ~w(T.GET UNPACK))
+    assert 1 == command!(r, ~w(T.EXISTS UNPACK))
+    assert [nil, "UNPACK"] == command!(r, ["T.MGET", "missing", "\\", "UNPACK"])
+    assert 1 == command!(r, ~w(T.HSET h UNPACK { :int 1 }))
+    assert [[1]] == command!(r, ~w(T.HMGET h UNPACK UNPACK))
+    assert [nil, Vdr.Tuple.pack({1})] == command!(r, ["T.HMGET", "h", "x", "\\", "UNPACK"])
+  end
+
+  test "UNPACK decodes hash fields, values and set members", %{redis: r} do
+    assert 1 == command!(r, ~w(T.HSET h { field } { :int 7 }))
+    assert [7] == command!(r, ~w(T.HGET h { field } UNPACK))
+    assert [[7], nil] == command!(r, ~w(T.HMGET h { field } missing UNPACK))
+    assert [["field"], [7]] == command!(r, ~w(T.HGETALL h UNPACK))
+    assert [["field"]] == command!(r, ~w(T.HKEYS h UNPACK))
+    assert [[7]] == command!(r, ~w(T.HVALS h UNPACK))
+    assert 2 == command!(r, ~w(T.SADD s { x :int 42 } raw))
+    assert Enum.sort(command!(r, ~w(T.SMEMBERS s UNPACK))) == [["x", 42], "raw"]
+  end
+
+  test "UNPACK keeps sorted set scores even when they are valid tuple bytes", %{redis: r} do
+    assert 2 == command!(r, ~w(T.ZADD z 10 { a } 3000000000000 { b }))
+    assert [["a"], ["b"]] == command!(r, ~w(T.ZRANGE z 0 -1 UNPACK))
+
+    assert [["a"], "10", ["b"], "3000000000000"] ==
+             command!(r, ~w(T.ZRANGE z 0 -1 WITHSCORES UNPACK))
+  end
+
+  test "UNPACK preserves list order and the scalar and counted pop shapes", %{redis: r} do
+    assert 4 == command!(r, ~w(T.RPUSH l { a } raw { b } { c }))
+    assert ["a"] == command!(r, ~w(T.LINDEX l 0 UNPACK))
+    assert [["a"], "raw", ["b"], ["c"]] == command!(r, ~w(T.LRANGE l 0 -1 UNPACK))
+    assert ["a"] == command!(r, ~w(T.LPOP l UNPACK))
+    assert [["c"], ["b"]] == command!(r, ~w(T.RPOP l 2 UNPACK))
+    assert ["raw"] == command!(r, ~w(T.LPOP l 1 UNPACK))
+    assert nil == command!(r, ~w(T.RPOP l UNPACK))
+  end
+
   test "integer and floating point boundaries survive typed replies", %{redis: r} do
     max = Integer.pow(256, 255) - 1
 
