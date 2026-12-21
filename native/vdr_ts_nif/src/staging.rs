@@ -21,6 +21,13 @@ pub(crate) struct Staging {
 }
 
 impl Staging {
+    fn idle(&self) -> bool {
+        // The last submitted epoch includes batches detached by the committer.
+        self.queue
+            .try_lock()
+            .is_some_and(|q| q.epoch == self.committed.load(Ordering::Acquire))
+    }
+
     pub fn close(&self, env: Env) {
         if let Some(pid) = self.owner.get() {
             let _ = env.send(pid, close_store());
@@ -96,6 +103,27 @@ fn committed_epoch(store: &TStorage) -> u64 {
 }
 
 #[rustler::nif]
+fn try_write<'a>(env: Env<'a>, store: &TStorage, db: u64, input: Term<'a>) -> Term<'a> {
+    if !store
+        .staging
+        .owner
+        .get()
+        .is_some_and(|pid| pid.is_alive(env))
+    {
+        return (atoms::error(), committer_down()).encode(env);
+    }
+    // Take the storage lock first, as commit does. Once admitted, we can
+    // release the queue because later submissions cannot commit past us.
+    let Some(mut inner) = store.data.try_write() else {
+        return atoms::busy().encode(env);
+    };
+    if !store.staging.idle() {
+        return atoms::busy().encode(env);
+    }
+    standalone::try_run(env, &mut inner, db, input).unwrap_or_else(|| atoms::busy().encode(env))
+}
+
+#[rustler::nif]
 fn take_commit_stats(store: &TStorage) -> (u64, u64, usize) {
     let mut q = store.staging.queue.lock();
     (
@@ -131,7 +159,7 @@ fn stage_large<'a>(
     input: Term<'a>,
     replica: Option<bool>,
 ) -> Term<'a> {
-    enqueue(env, store, db, input, replica)
+    enqueue(env, store, db, input, replica, true)
 }
 
 #[rustler::nif]
@@ -142,7 +170,7 @@ fn stage_small<'a>(
     input: Term<'a>,
     replica: Option<bool>,
 ) -> Term<'a> {
-    enqueue(env, store, db, input, replica)
+    enqueue(env, store, db, input, replica, false)
 }
 
 fn enqueue<'a>(
@@ -151,6 +179,7 @@ fn enqueue<'a>(
     db: u64,
     input: Term<'a>,
     replica: Option<bool>,
+    wait: bool,
 ) -> Term<'a> {
     let staging = &store.staging;
     let owner = staging.owner.get();
@@ -168,7 +197,13 @@ fn enqueue<'a>(
         1
     };
     let input = Input::new(input, replica);
-    let mut q = staging.queue.lock();
+    let mut q = if wait {
+        staging.queue.lock()
+    } else if let Some(q) = staging.queue.try_lock() {
+        q
+    } else {
+        return atoms::busy().encode(env);
+    };
     if q.weight > 0 && q.weight + weight > CAPACITY {
         let epoch = q.epoch;
         drop(q);
@@ -265,4 +300,21 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     drop(lua);
     staging.committed.store(epoch, Ordering::Release);
     epoch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_requires_publication_even_after_detachment() {
+        let staging = Staging::default();
+        let mut queue = staging.queue.lock();
+        assert!(!staging.idle());
+        queue.epoch = 1;
+        drop(queue);
+        assert!(!staging.idle());
+        staging.committed.store(1, Ordering::Release);
+        assert!(staging.idle());
+    }
 }

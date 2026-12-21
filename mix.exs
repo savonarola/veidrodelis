@@ -5,6 +5,7 @@ defmodule Veidrodelis.MixProject do
   @github_url "https://github.com/savonarola/veidrodelis"
   @doc_extras [
     "doc/about.md",
+    "doc/benchmarks.md",
     "LICENSE",
     "redis-module/README.md": [filename: "redis-tuple-module"]
   ]

@@ -2,6 +2,7 @@ defmodule Writes do
   @moduledoc """
   Run `mix do compile --force + run benchmark/writes.exs` to build a release NIF.
   KEYS, OPS, BATCH and BYTES control the single-writer workload.
+  INTERVAL defaults to 0. CORE_ONLY=1 skips Lua and extra scalar commands.
   Times are medians of five runs. Inputs and scripts are prepared before timing.
   """
   alias Veidrodelis, as: V
@@ -12,15 +13,21 @@ defmodule Writes do
     batch = integer("BATCH", 8)
     bytes = integer("BYTES", 16)
     true = keys >= batch and ops >= batch and batch > 0 and bytes > 0
-    {:ok, store} = V.standalone_storage(commit_interval: integer("INTERVAL", 0))
+    Code.ensure_loaded!(V)
+    interval = integer("INTERVAL", 0)
+    opts = if function_exported?(V, :write_async, 3), do: [commit_interval: interval], else: []
+    {:ok, store} = V.standalone_storage(opts)
     table = :ets.new(:writes, [:set, :public, write_concurrency: true])
     value = :binary.copy("x", bytes)
-    IO.puts("keys=#{keys} ops=#{ops} batch=#{batch} bytes=#{bytes} (ns/update)")
 
-    for i <- 1..keys do
-      k = "key:#{i}"
-      true = :ets.insert(table, {k, value})
-      {:ok, true} = V.set(store, 0, k, value)
+    IO.puts(
+      "keys=#{keys} ops=#{ops} batch=#{batch} bytes=#{bytes} opts=#{inspect(opts)} (ns/update)"
+    )
+
+    for chunk <- Enum.chunk_every(1..keys, 1000) do
+      pairs = for i <- chunk, do: {"key:#{i}", value}
+      true = :ets.insert(table, pairs)
+      {:ok, true} = V.mset(store, 0, pairs)
     end
 
     :rand.seed(:exsss, {1, 2, 3})
@@ -53,8 +60,6 @@ defmodule Writes do
 
     increments = List.duplicate({:incr, "n"}, batch)
     counters = List.duplicate({2, 1}, batch)
-    source = "local n; for i=1,#{batch} do n=ts.incr('n') end; return n"
-    {:ok, compiled} = V.lua_load(store, source)
 
     measure("ETS counter list", ops, batch, {counters}, fn items ->
       :ets.update_counter(table, "n", items)
@@ -68,13 +73,24 @@ defmodule Writes do
       {:ok, _} = V.write_tx(store, 0, items)
     end)
 
+    expected_count = :ets.lookup_element(table, "n", 2) - batch * calls(div(ops, batch))
+    {:ok, count} = V.get(store, 0, "n")
+    ^expected_count = String.to_integer(count)
+
+    unless System.get_env("CORE_ONLY") == "1", do: extra(store, batch, ops, value, expected_count)
+  end
+
+  defp extra(store, batch, ops, value, expected_count) do
+    source = "local n; for i=1,#{batch} do n=ts.incr('n') end; return n"
+    {:ok, compiled} = V.lua_load(store, source)
+
     for {label, script} <- [{"source", source}, {"compiled", compiled}] do
       measure("V Lua #{label}", ops, batch, {script}, fn script ->
         {:ok, _} = V.write_tx(store, 0, script)
       end)
     end
 
-    total = :ets.lookup_element(table, "n", 2) + batch * calls(div(ops, batch))
+    total = expected_count + 2 * batch * calls(div(ops, batch))
     {:ok, count} = V.get(store, 0, "n")
     ^total = String.to_integer(count)
 

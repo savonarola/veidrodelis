@@ -113,6 +113,15 @@ defmodule Vdr.TS do
   @spec write(storage(), non_neg_integer(), tuple() | [tuple()] | binary() | reference()) ::
           {:ok, term()} | {:error, term()}
   def write(store, db, commands) do
+    case try_write(store, db, commands) do
+      :busy -> buffered_write(store, db, commands)
+      result -> result
+    end
+  end
+
+  defp try_write(_store, _db, _commands), do: :erlang.nif_error(:nif_not_loaded)
+
+  defp buffered_write(store, db, commands) do
     with {:ok, ticket} <- submit(store, db, commands),
          :ok <- Veidrodelis.await(ticket),
          do: Veidrodelis.result(ticket)
@@ -134,7 +143,13 @@ defmodule Vdr.TS do
   def stage(store, db, input, replica) when is_list(input) and length(input) > 4096,
     do: stage_large(store, db, input, replica)
 
-  def stage(store, db, input, replica), do: stage_small(store, db, input, replica)
+  def stage(store, db, input, replica) do
+    case stage_small(store, db, input, replica) do
+      :busy -> stage_large(store, db, input, replica)
+      result -> result
+    end
+  end
+
   defp stage_small(_store, _db, _input, _replica), do: :erlang.nif_error(:nif_not_loaded)
   defp stage_large(_store, _db, _input, _replica), do: :erlang.nif_error(:nif_not_loaded)
   def take_commit_stats(_store), do: :erlang.nif_error(:nif_not_loaded)

@@ -23,6 +23,10 @@ impl<V> Default for IndexedMap<V> {
 }
 
 impl<V> IndexedMap<V> {
+    pub(crate) fn can_insert_without_large_resize(&self, count: usize) -> bool {
+        self.values.len() <= 1024 || self.values.capacity() - self.values.len() >= count
+    }
+
     pub fn keys(&self) -> &BTreeSet<Bytes> {
         &self.keys
     }

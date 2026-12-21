@@ -14,7 +14,10 @@ defmodule ConcurrentMatches do
   with read_concurrency. Set ETS_WRITE_CONCURRENCY=true to enable concurrent
   writes. The set baseline wraps each key in a one-element row.
   Hash and sorted set baselines store the value or score in the second column.
-  The writer alternately inserts and removes a nonmatching key in the same index.
+  WRITERS sets the number of producers for both engines (default 1).
+  Each alternately inserts and removes its own nonmatching key in the same index.
+  Veidrodelis submits both commands asynchronously and waits for the last
+  removal before stopping the clock. Set WRITER=sync for regression tests.
   Writes/s counts both operations. Ratios compare read throughput.
   """
   alias Veidrodelis, as: V
@@ -31,6 +34,9 @@ defmodule ConcurrentMatches do
     cases = select("CASES", ~w(prefix nested repeated full projection object miss))
     kinds = select("KINDS", ~w(set hash zset))
     loads = select("LOADS", ~w(hot random hot+writer random+writer))
+    writers = positive("WRITERS", 1)
+    mode = System.get_env("WRITER", "async")
+    unless mode in ["async", "sync"], do: raise("WRITER must be async or sync")
 
     concurrent =
       case System.get_env("ETS_WRITE_CONCURRENCY", "false") do
@@ -41,9 +47,10 @@ defmodule ConcurrentMatches do
 
     IO.puts("# #{groups * rows} rows, page=#{page}, #{div(duration, 1_000_000)} ms per run")
     IO.puts("# ETS ordered_set, read_concurrency=true, write_concurrency=#{concurrent}")
+    IO.puts("# writers=#{writers}, Veidrodelis writer=#{mode}")
 
     IO.puts(
-      "kind,case,load,readers,engine,reads_s,writes_s,p50_us,p95_us,p99_us,scale,vs_ets,samples"
+      "kind,case,load,readers,engine,reads_s,writes_s,p50_us,p95_us,p99_us,scale,vs_ets,samples,writers"
     )
 
     for kind <- kinds, {nested, scenarios} <- Enum.group_by(cases, &(&1 == "nested")) do
@@ -57,17 +64,18 @@ defmodule ConcurrentMatches do
 
       {:ok, store} = V.standalone_storage()
       load(store, table, kind, groups, rows, nested)
-      {insert, remove} = writer(store, kind)
+      keys = for id <- 1..writers, do: {"writer:#{id}"}
+      write = for key <- keys, do: writer(store, kind, mode, T.pack(key))
 
-      ets_write = fn ->
-        true = :ets.insert_new(table, entry(kind, {"writer"}))
-        true = :ets.delete(table, {"writer"})
-      end
+      ets_write =
+        for key <- keys do
+          row = entry(kind, key)
 
-      write = fn ->
-        {:ok, 1} = insert.()
-        {:ok, 1} = remove.()
-      end
+          fn ->
+            true = :ets.insert_new(table, row)
+            true = :ets.delete(table, key)
+          end
+        end
 
       for scenario <- scenarios do
         engines = [
@@ -80,13 +88,15 @@ defmodule ConcurrentMatches do
         verify(engines, kind, scenario, hot, groups, rows)
 
         for load <- loads, scenario != "projection" or not String.starts_with?(load, "random") do
+          writing = String.ends_with?(load, "+writer")
+
           for n <- readers, reduce: %{} do
             singles ->
               results =
                 for {name, read, update} <- engines do
-                  writer = if String.ends_with?(load, "+writer"), do: update
+                  producers = if writing, do: update, else: []
                   fixed = if String.starts_with?(load, "hot"), do: hot
-                  {name, measure(n, duration, read, writer, fixed, groups)}
+                  {name, measure(n, duration, read, producers, fixed, groups)}
                 end
 
               rates = Map.new(results, fn {name, stats} -> {name, stats.rate} end)
@@ -99,7 +109,8 @@ defmodule ConcurrentMatches do
                     [
                       Float.round(stats.rate / baseline[name], 3),
                       Float.round(stats.rate / rates["ets"], 3),
-                      stats.count
+                      stats.count,
+                      if(writing, do: writers, else: 0)
                     ]
 
                 IO.puts(Enum.join(fields, ","))
@@ -155,18 +166,38 @@ defmodule ConcurrentMatches do
     end
   end
 
-  defp writer(store, kind) do
-    key = T.pack({"writer"})
+  defp writer(store, kind, "async", key) do
+    {insert, remove} =
+      case kind do
+        "set" -> {{:sadd, kind, [key]}, {:srem, kind, [key]}}
+        "hash" -> {{:hset, kind, key, "v"}, {:hdel, kind, [key]}}
+        "zset" -> {{:zadd, kind, [{1, key}]}, {:zrem, kind, [key]}}
+      end
 
-    case kind do
-      "set" ->
-        {fn -> V.sadd(store, 0, kind, [key]) end, fn -> V.srem(store, 0, kind, [key]) end}
+    fn ->
+      {:ok, added} = V.write_async(store, 0, insert)
+      {:ok, removed} = V.write_async(store, 0, remove)
+      {added, removed}
+    end
+  end
 
-      "hash" ->
-        {fn -> V.hset(store, 0, kind, key, "v") end, fn -> V.hdel(store, 0, kind, [key]) end}
+  defp writer(store, kind, "sync", key) do
+    {insert, remove} =
+      case kind do
+        "set" ->
+          {fn -> V.sadd(store, 0, kind, [key]) end, fn -> V.srem(store, 0, kind, [key]) end}
 
-      "zset" ->
-        {fn -> V.zadd(store, 0, kind, [{1, key}]) end, fn -> V.zrem(store, 0, kind, [key]) end}
+        "hash" ->
+          {fn -> V.hset(store, 0, kind, key, "v") end, fn -> V.hdel(store, 0, kind, [key]) end}
+
+        "zset" ->
+          {fn -> V.zadd(store, 0, kind, [{1, key}]) end, fn -> V.zrem(store, 0, kind, [key]) end}
+      end
+
+    fn ->
+      {:ok, 1} = insert.()
+      {:ok, 1} = remove.()
+      true
     end
   end
 
@@ -218,7 +249,7 @@ defmodule ConcurrentMatches do
     for {_, read, _} <- scans, do: ^expected = read.(key)
   end
 
-  defp measure(n, duration, read, writer, fixed, groups) do
+  defp measure(n, duration, read, producers, fixed, groups) do
     parent = self()
 
     readers =
@@ -233,8 +264,8 @@ defmodule ConcurrentMatches do
         end)
       end
 
-    updater =
-      if writer do
+    updaters =
+      for writer <- producers do
         Task.async(fn ->
           send(parent, :ready)
 
@@ -244,7 +275,7 @@ defmodule ConcurrentMatches do
         end)
       end
 
-    tasks = readers ++ List.wrap(updater)
+    tasks = readers ++ updaters
 
     for _ <- tasks do
       receive do
@@ -257,7 +288,11 @@ defmodule ConcurrentMatches do
     results = Task.await_many(readers, :infinity)
 
     {writes, stopped} =
-      if updater, do: Task.await(updater, :infinity), else: {0, start + duration}
+      updaters
+      |> Task.await_many(:infinity)
+      |> Enum.reduce({0, start + duration}, fn {count, finish}, {total, last} ->
+        {total + count, max(last, finish)}
+      end)
 
     finish = results |> Enum.map(&elem(&1, 0)) |> Enum.max()
     samples = results |> Enum.flat_map(&elem(&1, 1)) |> Enum.sort() |> List.to_tuple()
@@ -285,9 +320,23 @@ defmodule ConcurrentMatches do
   end
 
   defp update(writer, deadline, count) do
-    writer.()
+    result = writer.()
     finish = System.monotonic_time(:nanosecond)
-    if finish < deadline, do: update(writer, deadline, count + 2), else: {count + 2, finish}
+
+    cond do
+      finish < deadline ->
+        update(writer, deadline, count + 2)
+
+      result == true ->
+        {count + 2, finish}
+
+      true ->
+        {added, removed} = result
+        :ok = V.await(removed)
+        {:ok, 1} = V.result(added)
+        {:ok, 1} = V.result(removed)
+        {count + 2, System.monotonic_time(:nanosecond)}
+    end
   end
 end
 

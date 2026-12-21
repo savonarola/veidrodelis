@@ -11,7 +11,9 @@
 
 Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
 
-It targets workloads with many concurrent readers and a few producers that submit ordered writes. Readers can query sorted sets, match nested tuples and read several keys atomically. The store groups pending writes into batches. A synchronous writer waits for each commit.
+It targets workloads with many concurrent readers and a few producers. Readers can query sorted sets, match nested tuples and read several keys atomically.
+
+**For sustained standalone writes, avoid tight loops of synchronous calls.** Under contention, each call can wait for the next commit. Use [`write_async/3`](#buffered-writes) for independent updates or `write_tx_async/3` for an atomic batch. Wait for the last ticket when you need the writes to be visible.
 
 There are two ways to use it:
 
@@ -26,7 +28,7 @@ In both cases you use the same [read functions](#read-operations). You can also 
 
 ### When to use ETS instead
 
-Choose ETS for independent key lookups, low-latency synchronous writes or arbitrary Erlang terms. In our [benchmarks](#benchmarks), ETS scaled better for single-key reads and completed synchronous writes much faster. Veidrodelis is useful when you need a consistent view across keys, built-in collection indexes or a local copy of Valkey data.
+Choose ETS for independent key lookups, low-latency synchronous writes or arbitrary Erlang terms. In our [benchmarks](#benchmarks), ETS scaled better for single-key reads. Veidrodelis is useful when you need a consistent view across keys, built-in collection indexes or a local copy of Valkey data.
 
 ## Installation
 
@@ -110,7 +112,7 @@ This works well when reads are much more frequent than writes. Each replica need
 
 ### Buffered writes
 
-Ordinary writes wait for a commit. To submit a stream of writes, keep the last ticket and wait once:
+Small synchronous writes such as `set` and `incr` can run immediately when the store is idle. If a reader holds the lock or an earlier write is pending, the caller queues the write and waits for its result. To submit a stream of writes, keep the last ticket and wait once:
 
 ```elixir
 {:ok, first} = V.write_async(store, 0, {:set, "visits", "1"})
@@ -122,7 +124,7 @@ Ordinary writes wait for a commit. To submit a stream of writes, keep the last t
 
 `V.await/1` covers all earlier submissions to the same store. Each ticket has its own result. Check `V.result/1` for individual errors. It returns `:pending` until completion. `V.committed?/1` checks completion without fetching the result. Dropping a ticket leaves the write queued. To submit a command list or Lua script as one transaction, use `V.write_tx_async/3`.
 
-The first queued write schedules a commit after `commit_interval` milliseconds (default `1`). Set `commit_interval: 0` in `V.standalone_storage/1` to schedule immediately. Scheduling and lock contention can add latency. A sequential writer waits for each commit, so use asynchronous submissions for throughput.
+The first queued write schedules a commit after `commit_interval` milliseconds (default `1`). Set `commit_interval: 0` in `V.standalone_storage/1` to schedule immediately. A synchronous caller can pay this delay on every queued write. Scheduling and lock contention can add latency. Asynchronous producers can submit more work during the wait.
 
 The queue holds up to 4,096 commands per store. A full queue triggers a commit. Submission waits for space when necessary. A larger transaction runs alone. Each script counts as one command. The limit counts commands, so large payloads can still use substantial memory. If the committer exits unexpectedly, waiting and submitting return `{:error, :committer_down}`. Create a new store before resuming writes.
 
@@ -532,113 +534,46 @@ With `role: :replica`, a few Valkey replicas can serve many application nodes, r
 
 ## Benchmarks
 
-We ran these benchmarks on Linux (AMD Ryzen 7 8745HS, Erlang/OTP 27, Elixir 1.18.3). The point read and synchronous write benchmarks use 100,000 keys and 16-byte values. They report the median of five runs. The ETS `:set` uses `read_concurrency: true` for the read benchmark and `write_concurrency: true` for the write benchmark.
+These medians come from one Linux host with 16 logical CPUs. See the [benchmark guide](doc/benchmarks.md) for latency percentiles, scaling, ETS settings and reproduction commands.
 
 ### Local reads
 
-Throughput in **millions of calls per second**, summed over all readers. A reader is an Elixir process. A batch of eight reads counts as one call.
+Millions of queries per second across all readers, with no writers. Each batch or match counts as one query.
 
-| Operation | Store | 1 reader | 4 readers | 8 readers |
-|---|---|---:|---:|---:|
-| `get` | ETS | 6.79 | 24.06 | 45.85 |
-| | Veidrodelis | 5.49 | 14.35 | 16.19 |
-| `hget` | ETS | 6.10 | 22.39 | 38.02 |
-| | Veidrodelis | 4.36 | 13.23 | 16.69 |
-| `hmget` (8 fields) | ETS | 0.60 | 2.89 | 5.06 |
-| | Veidrodelis | 1.36 | 4.68 | 7.87 |
-| `read_tx` (8 keys) | ETS | 0.69 | 3.76 | 6.42 |
-| | Veidrodelis | 1.10 | 3.25 | 5.68 |
+| Query | Readers | ETS | Veidrodelis |
+|---|---:|---:|---:|
+| `get` | 1 | 6.79 | 5.49 |
+| `get` | 8 | 45.85 | 16.19 |
+| `hget` | 8 | 38.02 | 16.69 |
+| `hmget` (8 fields) | 8 | 5.06 | 7.87 |
+| 8 keys (ETS loop vs. `read_tx`) | 8 | 6.42 | 5.68 |
+| Nested tuple match (100 results) | 32 | 0.64 | 0.70 |
 
-ETS scales better for single-key lookups in this test. For hashes we store each field under `{key, field}` in ETS. Reading eight fields takes eight `:ets.lookup_element/4` calls or one `Veidrodelis.hmget/4` call. The ETS loops for `hmget` and `read_tx` can observe changes between lookups. Veidrodelis holds a shared lock across each batch.
+For both eight-item rows, ETS calls `:ets.lookup_element/4` eight times and collects the results. The loop counts as one query. Each lookup is atomic, but a writer can change data between lookups. Veidrodelis holds one read lock across all eight reads.
 
-### Local writes
+### Concurrent reads and writes
 
-Time in **nanoseconds per update** with one synchronous writer and `commit_interval: 0`. `set` replaces existing values. All increments update the same counter.
+32 readers and four producers. Veidrodelis producers submit writes asynchronously. Write rates include the wait for the final commit.
 
-| Operation | ETS | Veidrodelis |
-|---|---:|---:|
-| `set` | 182 | 3,605 |
-| `incr` | 97 | 3,013 |
-| 8 × `set` | 89 (list) / 148 (loop) | 762 |
-| 8 × `incr` | 20 (list) / 88 (loop) | 550 |
-
-For batches, ETS accepts a list of objects in `:ets.insert/2` or a list of updates to one object in `:ets.update_counter/3`. Both were faster than `write_tx/3` here. With `write_tx/3` you can also mix operations on different keys. A loop of individual ETS calls does not make the batch atomic.
-
-### Nested tuple matching
-
-Each reader matched the same prefix in a set of 100,000 nested tuples. Each query returned 100 bindings. Both ETS `:ordered_set` configurations used `read_concurrency: true`. We varied `write_concurrency` to show how it affects this workload.
-
-The results fit in one page of 512 entries. For longer scans, paged reads release the lock between pages. Atomic reads hold it across the entire scan.
-
-Each measurement lasted 500 ms. We report medians of three runs per ETS configuration and six runs per Veidrodelis scan mode.
-
-#### Read-only throughput
-
-Completed queries per second across all readers:
-
-| Readers | ETS, concurrent writes off | ETS, concurrent writes on | Paged | Atomic |
-|---:|---:|---:|---:|---:|
-| 1 | 87,800 | 89,008 | 74,811 | 66,593 |
-| 8 | 499,598 | 605,302 | 523,866 | 386,571 |
-| 32 | 558,257 | 639,053 | 698,913 | 568,073 |
-
-#### 32 readers and one writer
-
-The writer repeatedly added and removed a member outside the matching prefix. Each addition and removal counted as one write. The writer waited for each operation to finish. Veidrodelis used the default 1 ms commit interval. Read the two columns together: a slower synchronous writer leaves more time for readers.
-
-| Store | Queries/s | Writes/s |
-|---|---:|---:|
-| ETS, concurrent writes off | 370,835 | 14,618 |
-| ETS, concurrent writes on | 634,002 | 358,764 |
-| Veidrodelis, paged | 652,483 | 149 |
-| Veidrodelis, atomic | 534,682 | 353 |
-
-With concurrent writes enabled, ETS sustained nearly its read-only throughput while completing far more writes. This workload lets ETS read and write different key ranges. Veidrodelis takes an exclusive lock on the whole store for each commit.
-
-### Pipelined counter updates
-
-One writer incremented a separate counter while 32 readers ran the same paged match. Each transaction contained 64 increments. The asynchronous writer waited only for the last ticket. Throughput includes that wait and verification of the final counter. These are medians of three one-second runs at the default 1 ms interval. The rates measure completed updates across the run. They do not measure the latency of an individual write.
-
-| API | Updates/s without readers | Updates/s with 32 readers | Queries/s | Read p99 |
+| Workload | ETS reads/s | Veidrodelis reads/s | ETS writes/s | Veidrodelis writes/s |
 |---|---:|---:|---:|---:|
-| `incr` | 499 | 139 | 661,626 | 1.06 ms |
-| `write_async` | 1,869,400 | 370,185 | 604,294 | 1.10 ms |
-| `write_tx` | 31,777 | 8,823 | 660,306 | 1.08 ms |
-| `write_tx_async` | 5,919,824 | 748,358 | 550,155 | 1.25 ms |
+| `get` / `set` | 33.94M | 24.73M | 1.85M | 602k |
+| `hget` / `hset` | 19.54M | 17.40M | 1.67M | 423k |
+| Nested tuple match / add and remove | 545k | 553k | 1.72M | 406k |
 
-With 32 readers, `write_async` averaged 2,701 updates per commit. `write_tx_async` averaged 4,074. Larger batches increased write throughput and read tail latency.
+ETS uses `:set` for key and field lookups and `:ordered_set` for matching. Both concurrency options were enabled in the mixed workloads. The ETS match workload varied widely, from 237k to 2.18M writes/s.
 
-### Replication throughput
+### Replication
 
-Buffering reduced end-to-end replication throughput in this test. A Redix client in the same VM sent pipelines of `INCR` commands to a local Redis 7.2 primary while 32 readers queried the replica. We timed each run through the final counter becoming visible locally. The table shows median updates/s over three one-second runs.
+Median and 99th-percentile latency for a single `GET` on the same host:
 
-| Commands per pipeline | Before buffering | Buffered, 1 ms |
-|---:|---:|---:|
-| 256 | 56,608 | 53,037 |
-| 4,096 | 127,845 | 108,807 |
+| Read path | p50 | p99 |
+|---|---:|---:|
+| Valkey primary over TCP | 41 µs | 84 µs |
+| Local Valkey replica over a Unix socket | 20 µs | 41 µs |
+| Veidrodelis replica | 1 µs | 3 µs |
 
-These rates include the client, primary and replica. They do not isolate the cost of applying writes to storage.
-
-### Running the benchmarks
-
-Run from the project directory. The first command builds the NIFs in release mode.
-
-```sh
-mix do compile --force + run benchmark/point_reads.exs
-OPS=30000 mix run benchmark/writes.exs
-READERS=0,32 mix run benchmark/staged_writes.exs
-for wc in false true; do
-  env ETS_WRITE_CONCURRENCY="$wc" GROUPS=1000 ROWS=100 READERS=1,8,32 \
-    CASES=nested KINDS=set LOADS=hot,hot+writer MS=500 \
-    mix run benchmark/concurrent_matches.exs
-done
-```
-
-The [read benchmark](benchmark/point_reads.exs) reports one run at a time. Use the `standalone` rows for the comparison above. The [write benchmark](benchmark/writes.exs) reports the median of five runs. Set `BATCH` to change the batch size in either benchmark.
-
-The [buffered write benchmark](benchmark/staged_writes.exs) checks the final counter after every run. Set `INTERVAL` to change the commit interval. Set `PORT` to include a local test Redis primary and `PIPELINE` to set the number of commands per pipeline. The benchmark writes temporary keys there.
-
-For replication, see [read latency compared with a local Valkey replica and a direct connection to the primary](doc/about.md#measurements).
+Replica reads can lag behind the primary. In a separate Redis test with 32 readers, the replica sustained 53k updates/s with 256 commands per pipeline and 109k with 4,096. After the last pipeline reply, the local counter took 42 ms and 86 ms respectively to catch up.
 
 ## Project name
 

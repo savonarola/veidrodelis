@@ -4,7 +4,7 @@ Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets an
 
 Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. If several VMs need a local copy of data stored in Valkey, start a replica in each VM with `Veidrodelis.start_link/1`. Both use the same read functions.
 
-Veidrodelis works best with many readers and a few producers that can batch writes. Prefer ETS when most operations access independent keys or each write needs a fast synchronous reply. Veidrodelis can simplify applications that maintain several indexes or need to read multiple keys atomically.
+Veidrodelis works best with many readers and a few producers that can batch writes. Prefer ETS when most operations access independent keys or each write needs a fast synchronous reply. See the [benchmarks](benchmarks.md) for examples of both workloads.
 
 ## Standalone storage
 
@@ -36,9 +36,13 @@ If a write depends on an earlier read, pass a Lua script instead of a command li
 
 ### Write visibility and completion
 
-Each store has one queue and one committer. Submitting a write takes the queue lock. Readers use a shared storage lock and see only committed data. The committer takes the exclusive storage lock and applies queued writes in order. A long read can delay a commit. A large commit can delay reads in any database in that store.
+Each store has one queue and one committer. Readers use a shared storage lock and see only committed data. The committer takes the exclusive storage lock and applies queued writes in order. A long read can delay a commit. A large commit can delay reads in any database in that store.
 
-Synchronous calls such as `V.incr/3` wait for the result. If later writes do not depend on earlier results, submit them asynchronously:
+Small synchronous writes can take the exclusive lock directly. The caller checks that the last submitted ticket has committed, including any batch already removed from the queue. If either lock is busy or a ticket is pending, the caller queues the entire request. A direct write creates no ticket.
+
+The direct path accepts up to eight simple commands with up to 4,096 bytes of binary arguments per command. Examples include `set`, `incr` and single-field `hset`. The caller checks the whole transaction before applying it. Operations that may free a large collection or resize a large hash table use the queue. Lua writes and asynchronous submissions always use the queue.
+
+**Avoid tight loops of synchronous writes in standalone stores.** Under contention, each call can wait for the commit timer. If later writes do not depend on earlier results, submit them asynchronously and wait once:
 
 ```elixir
 {:ok, first} = V.write_async(store, 0, {:set, "visits", "0"})
@@ -53,8 +57,6 @@ Each ticket identifies a position in the store's write order, called an epoch. W
 Separate submissions can become visible in separate commits. Use `V.write_tx_async/3` for a command list or Lua script that must run as one transaction.
 
 The first pending write starts a timer. `commit_interval` defaults to 1 ms. Set it to `0` to schedule a commit immediately. Scheduling and lock waits can extend the delay. The queue triggers a commit at 4,096 commands. When the next request does not fit, submission waits for space. A larger transaction runs alone. A script counts as one command regardless of how much work it performs.
-
-Run `mix do compile --force + run benchmark/writes.exs` to compare synchronous writes with ETS at `commit_interval: 0`. Run `mix run benchmark/staged_writes.exs` to measure completed updates and read latency with concurrent readers.
 
 ## Replication
 
@@ -87,29 +89,7 @@ Avoid replication when:
 
 ### Measurements
 
-Compare Redix and Veidrodelis reads on your own hardware:
-`mix run benchmark/read_latency.exs HOST PORT LOCAL_REPLICA_SOCKET STRING_KEY`.
-Use an existing, stable string in database 0. The script reports p50 and p99 for 10,000 sequential reads and checks each result.
-
-Results on one Linux host with Valkey 9.2.1 in Docker:
-
-| Read | p50 | p99 |
-| --- | --- | --- |
-| Redix over TCP to Valkey on the same host | 41 µs | 84 µs |
-| Redix over a Unix socket to a local Valkey replica | 20 µs | 41 µs |
-| `Veidrodelis.get/3` | 1 µs | 3 µs |
-
-The TCP numbers do not include a network hop between hosts.
-
-Run `mix do compile --force + run benchmark/point_reads.exs` in the development
-environment to compare local reads by ID and handle with ETS. Set `READERS=1,4,8`,
-`KEYS=100000`, `FIELDS=32`, `BYTES=16`, `BATCH=8` and `COMMAND=get` to change the
-workload. Use `COMMAND=hget` or `COMMAND=mixed` for other command lists.
-Set `HIT_PERCENT=50` to include misses. Set `SAMPLES=10000` to measure
-single-reader p50 and p99 separately. These samples include clock overhead.
-The benchmark reports elapsed nanoseconds divided by the total number of calls
-across all readers. A list counts as one call. The ETS loop does not provide
-an atomic snapshot across keys.
+The [replication benchmarks](benchmarks.md#replication) cover local read latency, update throughput and the time it takes a replica to catch up after a burst of writes.
 
 ### Consistency and deployment limits
 

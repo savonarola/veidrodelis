@@ -49,15 +49,22 @@ defmodule StagedWrites do
       if buffered, do: Vdr.TS.take_commit_stats(storage)
       counter = key <> ":n:" <> mode <> n
       write = writer(mode, store, counter, redis)
+      parent = self()
 
       tasks =
         for _ <- 1..String.to_integer(n)//1 do
           Task.async(fn ->
-            receive do
-              {:go, deadline} -> read(source, key, deadline, [])
-            end
+            query(source, key)
+            send(parent, :ready)
+            warmup(source, key)
           end)
         end
+
+      for _ <- tasks do
+        receive do
+          :ready -> :ok
+        end
+      end
 
       start = now()
       deadline = start + ms * 1000
@@ -141,11 +148,27 @@ defmodule StagedWrites do
       else: {total + count, ticket}
   end
 
-  defp read(source, key, deadline, samples) do
-    start = now()
+  # Keep readers active until timing starts so the producer cannot count
+  # uncontended writes while the reader tasks are still starting.
+  defp warmup(source, key) do
+    receive do
+      {:go, deadline} -> read(source, key, deadline, [])
+    after
+      0 ->
+        query(source, key)
+        warmup(source, key)
+    end
+  end
+
+  defp query(source, key) do
     cursor = V.sscan(source, 0, key, encoding: :tuple, match: {{"a", "b"}, {"500", :"$1"}})
     {:ok, rows} = V.all(cursor)
     100 = length(rows)
+  end
+
+  defp read(source, key, deadline, samples) do
+    start = now()
+    query(source, key)
     stop = now()
     samples = [stop - start | samples]
     if stop < deadline, do: read(source, key, deadline, samples), else: samples

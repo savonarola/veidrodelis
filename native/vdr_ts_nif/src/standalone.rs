@@ -1,5 +1,9 @@
-use crate::{atoms, mutations, read_commands, StorageInner};
+use crate::{atoms, mutations, read_commands, storage::StorageValue, StorageInner};
 use rustler::{types::list::ListIterator, Atom, Binary, Encoder, Env, Term};
+use smallvec::SmallVec;
+
+const MAX_COMMANDS: usize = 8;
+const MAX_BYTES: usize = 4096;
 
 enum Scalar<'a> {
     Set(&'a [u8], &'a [u8]),
@@ -15,6 +19,48 @@ enum Scalar<'a> {
 }
 
 impl Scalar<'_> {
+    fn bounded(&self, inner: &StorageInner, db: u64, count: usize) -> bool {
+        let (key, bytes) = match *self {
+            Self::Set(k, v)
+            | Self::SetNx(k, v)
+            | Self::HDel(k, v)
+            | Self::HIncr(k, v, _)
+            | Self::SAdd(k, v)
+            | Self::SRem(k, v) => (k, v.len()),
+            Self::HSet(k, f, v) | Self::HSetNx(k, f, v) => (k, f.len() + v.len()),
+            Self::Del(k) | Self::Incr(k, _) => (k, 0),
+        };
+        if key.len() + bytes > MAX_BYTES {
+            return false;
+        }
+        let Some(map) = inner.map.get(&db) else {
+            return true;
+        };
+        let room = map.can_insert_without_large_resize(count);
+        if !room && count > 1 {
+            return false;
+        }
+        // Replacing a collection can free arbitrarily many entries. Parsing
+        // a counter can scan its entire previous value.
+        match (self, map.get(key)) {
+            (_, None) => room,
+            (Self::Set(..) | Self::Del(..) | Self::Incr(..), Some(StorageValue::String(v))) => {
+                v.len() <= MAX_BYTES
+            }
+            (Self::Set(..) | Self::Del(..), _) => false,
+            (Self::HSet(..) | Self::HSetNx(..) | Self::HIncr(..), Some(StorageValue::Hash(h))) => {
+                room && h.can_insert_without_large_resize(count)
+                    && match *self {
+                        Self::HIncr(_, field, _) => {
+                            h.get(field).is_none_or(|v| v.as_slice().len() <= MAX_BYTES)
+                        }
+                        _ => true,
+                    }
+            }
+            _ => room,
+        }
+    }
+
     fn apply<'a>(
         &self,
         env: Env<'a>,
@@ -103,6 +149,42 @@ fn scalar<'a>(cmd: Term<'a>) -> Option<Scalar<'a>> {
         }
     }
     None
+}
+
+pub(crate) fn try_run<'a>(
+    env: Env<'a>,
+    inner: &mut StorageInner,
+    db: u64,
+    mut input: Term<'a>,
+) -> Option<Term<'a>> {
+    if input.is_tuple() {
+        let cmd = scalar(input)?;
+        return cmd
+            .bounded(inner, db, 1)
+            .then(|| cmd.apply(env, inner, db).encode(env));
+    }
+    // Check the whole list before mutating anything. A fallback replays it
+    // from the beginning, including commands that would return errors.
+    let mut commands = SmallVec::<[_; MAX_COMMANDS]>::new();
+    while !input.is_empty_list() {
+        if commands.len() == MAX_COMMANDS {
+            return None;
+        }
+        let (term, tail) = input.list_get_cell().ok()?;
+        commands.push(scalar(term)?);
+        input = tail;
+    }
+    if !commands
+        .iter()
+        .all(|cmd| cmd.bounded(inner, db, commands.len()))
+    {
+        return None;
+    }
+    let results = commands
+        .iter()
+        .map(|cmd| cmd.apply(env, inner, db).encode(env))
+        .collect();
+    Some((atoms::ok(), read_commands::list(env, &results)).encode(env))
 }
 
 pub(crate) fn run<'a>(

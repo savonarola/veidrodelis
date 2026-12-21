@@ -96,8 +96,9 @@ defmodule Veidrodelis do
   Pass the handle to any read or write function. Elixir processes in the same
   BEAM VM can share it. The VM releases the store when it collects the last reference.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
-  `:commit_interval` delays the first pending write by 1 ms by default.
-  Set it to `0` to schedule a commit immediately.
+  `:commit_interval` delays the first queued write by 1 ms by default.
+  Set it to `0` to schedule a commit immediately. Small synchronous writes
+  can run directly when the store is idle, regardless of the interval.
 
   Keys and hash fields do not expire. Use `del/3` or `hdel/4` to remove them.
   `msetex/3` and `hsetex/5` accept no expiration options.
