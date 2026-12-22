@@ -32,7 +32,7 @@ defmodule Vdr.Registry do
     end
   end
 
-  @spec read_source(term()) :: Vdr.TS.storage() | :not_connected | :diverged | :not_ready
+  @spec read_source(term()) :: reference() | :not_connected | :diverged | :not_ready
   def read_source(id) do
     case lookup(id) do
       {:ok, handle} -> source(handle)

@@ -6,8 +6,8 @@ defmodule Vdr.TS do
     crate: :vdr_ts_nif,
     mode: if(Mix.env() == :test, do: :debug, else: :release)
 
-  @opaque storage :: reference()
-  @opaque reader :: reference()
+  @type storage :: reference()
+  @type reader :: reference()
   @opaque publisher :: reference()
   @type source :: storage() | reader()
 

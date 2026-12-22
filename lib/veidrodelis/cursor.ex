@@ -17,6 +17,14 @@ defmodule Vdr.Cursor do
   @type page :: {:ok, list(), t() | :done} | {:error, term()}
 
   @doc false
+  @spec new(
+          V.instance_id(),
+          V.db(),
+          :keys | :set | :hash | :list | :zset,
+          V.key() | nil,
+          keyword()
+        ) ::
+          t()
   def new(source, db, kind, key, opts) do
     {order, opts} =
       if kind == :zset,
