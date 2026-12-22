@@ -13,8 +13,6 @@ Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets an
 
 It targets workloads with many concurrent readers and a few producers. Readers can query sorted sets, match nested tuples and read several keys atomically.
 
-**For sustained standalone writes, avoid tight loops of synchronous calls.** Under contention, each call can wait for the next commit. Use [`write_async/3`](#buffered-writes) for independent updates or `write_tx_async/3` for an atomic batch. Wait for the last ticket when you need the writes to be visible.
-
 There are two ways to use it:
 
 - [Standalone](#standalone-storage). Create a store and pass its handle to other Elixir processes in the same BEAM VM. They can read and write several keys in one transaction.
@@ -76,9 +74,12 @@ top_ten = Enum.reverse(highest_scores)
 
 The second argument (`0`) is the database number. Like an ETS table, a standalone store is local to one BEAM VM. Two VMs on the same host cannot share it.
 
+> [!WARNING]
+> `V.zincrby/5` waits for the updated score. Avoid calling it or other synchronous writes in a tight loop. Under contention, each iteration can wait for the next commit. For a stream of score updates, use [`V.write_async/3`](#buffered-writes) and wait for the last ticket. Use `V.write_tx_async/3` when the updates must become visible together.
+
 The VM releases the store when it collects the last reference to it. The data does not survive a VM restart.
 
-ETS can store arbitrary Erlang terms. Veidrodelis uses binary keys and values.
+Veidrodelis stores keys and values as binaries. Use [ordered tuples](#ordered-tuples-and-matching) to build composite keys, encode structured data and query it efficiently using prefix scans and structural pattern matching.
 
 ## Replication
 
