@@ -35,7 +35,7 @@ Add Veidrodelis to the dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:veidrodelis, "~> 0.2.0"}
+    {:veidrodelis, "~> 0.2.1"}
   ]
 end
 ```
