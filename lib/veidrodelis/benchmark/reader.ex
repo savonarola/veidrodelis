@@ -10,8 +10,6 @@ defmodule Vdr.Benchmark.Reader do
 
   use GenServer
 
-  require Logger
-
   defstruct [
     :vdr_id,
     :reader_count,
