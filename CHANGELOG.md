@@ -1,6 +1,20 @@
 # Release notes
 
-## Unreleased
+## 0.2.0
+
+### Standalone storage and writes
+
+- Create an in-memory store with `standalone_storage/1`. Share it across processes in one BEAM VM. Use the same read API as a replica.
+- Run atomic command batches and Lua updates with `write_tx/3`. Small synchronous writes run directly when the store is idle.
+- Submit writes with `write_async/3` or `write_tx_async/3`. Call `await/1` on the returned ticket to wait for commit. Standalone and replication writers can commit queued updates together.
+
+### Tuples and scans
+
+- Encode ordered composite keys and structured values with FoundationDB tuple encoding in Elixir and Lua.
+- Scan keys, sets, hashes, lists and sorted sets with immutable cursors. Use `next/2` or `all/2` to read results. Scans support tuple patterns and variable bindings. Cursors do not hold a snapshot.
+- Use the optional Redis and Valkey module to pack tuples and run commands with tuple arguments. Append `UNPACK` to decode replies or `UNPACK TYPED` to preserve type markers.
+
+### Replication and upgrade notes
 
 - Replicate `BITOP` and `BITFIELD` writes and hexadecimal `ZRANGESTORE` score bounds.
 - Configure Lua instruction and memory limits at startup. The memory limit must be at least 1 MiB. Compiled scripts reuse the current VM after a snapshot swap.

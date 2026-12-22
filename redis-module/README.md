@@ -184,6 +184,9 @@ T.ZRANGE scores 0 -1 WITHSCORES UNPACK
 T.RPOP events 3 UNPACK
 ```
 
+Start `redis-cli -3` to use RESP3. The `T.GET` example above then returns
+`true` for the third element. With RESP2 it returns the integer `1`.
+
 | Commands | Decoded parts |
 |---|---|
 | `T.GET`, `T.MGET`, `T.SET … GET` | Values, including the previous value for `SET … GET` |

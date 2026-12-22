@@ -1,7 +1,7 @@
 defmodule Veidrodelis.MixProject do
   use Mix.Project
 
-  @version "0.1.10"
+  @version "0.2.0"
   @github_url "https://github.com/savonarola/veidrodelis"
   @doc_extras [
     "doc/about.md",
@@ -29,8 +29,8 @@ defmodule Veidrodelis.MixProject do
       package: [
         files:
           ~w(lib mix.exs README.md CHANGELOG.md LICENSE) ++
-            ~w(native/vdr_redis_nif/Cargo.toml native/vdr_redis_nif/Cargo.lock native/vdr_redis_nif/src) ++
-            ~w(native/vdr_ts_nif/Cargo.toml native/vdr_ts_nif/Cargo.lock native/vdr_ts_nif/src) ++
+            ~w(native/vdr_redis_nif/Cargo.toml native/vdr_redis_nif/src) ++
+            ~w(native/vdr_ts_nif/Cargo.toml native/vdr_ts_nif/src) ++
             ~w(native/vdr_tuple/Cargo.toml native/vdr_tuple/src),
         licenses: ["Apache-2.0"],
         links: %{
