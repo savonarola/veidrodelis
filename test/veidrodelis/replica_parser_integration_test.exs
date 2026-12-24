@@ -402,8 +402,8 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   defmodule RecordingCallback do
     @behaviour Vdr.RedisStream.Callback
     def init(_), do: {:ok, []}
-    def begin_rebuild(_), do: {:ok, [:snapshot]}
-    def declare_ready(events), do: {:ok, [:streaming | events]}
+    def handle_snapshot_start(_), do: {:ok, [:snapshot]}
+    def handle_snapshot_end(events), do: {:ok, [:streaming | events]}
 
     def handle_commands(events, commands) do
       {:ok, Enum.reduce(commands, events, fn cmd, acc -> [{cmd.db, cmd.command} | acc] end)}
@@ -479,8 +479,8 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   defmodule FailingStreamingStartCallback do
     @behaviour Vdr.RedisStream.Callback
     def init(_), do: {:ok, nil}
-    def begin_rebuild(state), do: {:ok, state}
-    def declare_ready(_), do: {:error, :boom}
+    def handle_snapshot_start(state), do: {:ok, state}
+    def handle_snapshot_end(_), do: {:error, :boom}
     def handle_commands(state, _commands), do: {:ok, state}
     def handle_call(state, _), do: {:reply, :ok, state}
     def handle_info(state, _), do: {:noreply, state}
@@ -569,7 +569,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     assert {:ok, "two"} = Veidrodelis.get(instance, 1, "after")
   end
 
-  test "replica stops with declare_ready_failed when the callback fails" do
+  test "replica stops with handle_snapshot_end_failed when the callback fails" do
     Process.flag(:trap_exit, true)
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
@@ -587,7 +587,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     id = String.duplicate("a", 40)
     :ok = :gen_tcp.send(socket, ["+FULLRESYNC #{id} 0\r\n$#{byte_size(rdb)}\r\n", rdb])
 
-    assert_receive {:EXIT, ^replica, {:declare_ready_failed, :boom}}, 3000
+    assert_receive {:EXIT, ^replica, {:handle_snapshot_end_failed, :boom}}, 3000
   end
 
   defp accept_psync(listener, id, offset) do

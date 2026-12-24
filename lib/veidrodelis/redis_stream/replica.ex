@@ -35,13 +35,13 @@ defmodule Vdr.RedisStream.Replica do
     end
 
     @impl Vdr.RedisStream.Callback
-    def begin_rebuild(state) do
+    def handle_snapshot_start(state) do
       Logger.info("Replication started")
       {:ok, state}
     end
 
     @impl Vdr.RedisStream.Callback
-    def declare_ready(state) do
+    def handle_snapshot_end(state) do
       Logger.info("Command streaming started")
       {:ok, state}
     end
@@ -1072,9 +1072,9 @@ defmodule Vdr.RedisStream.Replica do
   defp handle_psync_completed({:fullresync, replication_id, offset, state}) do
     Logger.info("PSYNC: FULLRESYNC #{replication_id} #{offset}")
 
-    case state.callback_module.begin_rebuild(state.callback_state) do
+    case state.callback_module.handle_snapshot_start(state.callback_state) do
       {:ok, updated_callback_state} ->
-        Logger.info("begin_rebuild callback succeeded")
+        Logger.info("handle_snapshot_start callback succeeded")
         # Create replica parser (handles both RDB and command streaming)
 
         replica_parser = Parser.create()
@@ -1094,7 +1094,7 @@ defmodule Vdr.RedisStream.Replica do
         {:ok, new_state}
 
       {:error, reason} ->
-        {:error, {:begin_rebuild_failed, reason}}
+        {:error, {:handle_snapshot_start_failed, reason}}
     end
   end
 
@@ -1245,9 +1245,9 @@ defmodule Vdr.RedisStream.Replica do
 
   # Called once the snapshot is fully applied, before any live command.
   defp start_streaming(state) do
-    case state.callback_module.declare_ready(state.callback_state) do
+    case state.callback_module.handle_snapshot_end(state.callback_state) do
       {:ok, callback_state} ->
-        Logger.info("declare_ready callback succeeded")
+        Logger.info("handle_snapshot_end callback succeeded")
 
         {:ok,
          %{
@@ -1258,8 +1258,8 @@ defmodule Vdr.RedisStream.Replica do
          }}
 
       {:error, reason} ->
-        Logger.error("declare_ready callback failed: #{inspect(reason)}")
-        {:error, {:declare_ready_failed, reason}}
+        Logger.error("handle_snapshot_end callback failed: #{inspect(reason)}")
+        {:error, {:handle_snapshot_end_failed, reason}}
     end
   end
 

@@ -28,11 +28,11 @@ defmodule Vdr.RedisStream.Callback do
   """
   @callback init(opts()) :: {:ok, state()} | {:error, term()}
 
-  @doc "Prepare a replacement projection before applying a full snapshot."
-  @callback begin_rebuild(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Called before the first batch of a full Redis snapshot."
+  @callback handle_snapshot_start(state()) :: {:ok, state()} | {:error, term()}
 
-  @doc "Make the completed snapshot readable before applying live commands."
-  @callback declare_ready(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Called after the snapshot and before the first live command."
+  @callback handle_snapshot_end(state()) :: {:ok, state()} | {:error, term()}
 
   @doc """
   Called when the replica has received and handled a batch of commands from the Redis.

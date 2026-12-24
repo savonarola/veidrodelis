@@ -16,12 +16,12 @@ defmodule Veidrodelis.ReplicaTest do
     end
 
     @impl Vdr.RedisStream.Callback
-    def begin_rebuild(state) do
+    def handle_snapshot_start(state) do
       {:ok, state}
     end
 
     @impl Vdr.RedisStream.Callback
-    def declare_ready(state) do
+    def handle_snapshot_end(state) do
       {:ok, state}
     end
 
