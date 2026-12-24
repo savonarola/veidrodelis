@@ -24,35 +24,35 @@ defmodule Veidrodelis.IntegrationTest do
       %{backend: :valkey, conn_opts: @valkey}
     ]
 
-  alias Vdr.RedisStream.Replica
+  alias Vdr.Redis.Replica
   use CommandMatchers
   require Logger
 
   # Callback module that collects all commands with database info
   defmodule CollectorCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts) do
       {:ok, %{}}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_start(state) do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_end(state) do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, replica_commands) do
       commands = Map.get(state, :commands, [])
 
       new_commands =
-        Enum.reduce(replica_commands, commands, fn %Vdr.RedisStream.ReplicaCommand{
+        Enum.reduce(replica_commands, commands, fn %Vdr.Redis.ReplicaCommand{
                                                      db: db,
                                                      command: command
                                                    },
@@ -65,17 +65,17 @@ defmodule Veidrodelis.IntegrationTest do
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message) do
       {:reply, :ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message) do
       {:noreply, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state) do
       :ok
     end
@@ -1175,14 +1175,13 @@ defmodule Veidrodelis.IntegrationTest do
 
       opts = [
         id: @id,
-        host: conn_opts[:host],
-        port: conn_opts[:port]
+        backend: {:redis, [host: conn_opts[:host], port: conn_opts[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       Logger.info("=== [Veidrodelis] Phase 3: Verifying RDB data via query API ===")

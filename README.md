@@ -7,40 +7,45 @@
 
 # Veidrodelis
 
-**In-process storage for Elixir**
+**Local reads for Elixir applications**
 
-Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
+Keep a leaderboard, a device directory or a product index in each BEAM VM. Processes can read it without a network round trip. A single read transaction can check several keys against the same version of the data.
 
-It targets workloads with many concurrent readers and a few producers. Readers can query sorted sets, match nested tuples and read several keys atomically.
+Veidrodelis stores strings, hashes, lists, sets and sorted sets. Use ordered tuples for composite keys. Choose where updates come from:
 
-There are two ways to use it:
+| Source | How the local store gets its data |
+| --- | --- |
+| [Standalone](#standalone-storage) | Elixir processes share a handle and write directly. |
+| [Redis or Valkey](#replication) | Load a snapshot and follow the replication stream. |
+| [Kafka](doc/projections.md#kafka) | Replay every partition of a compacted topic. Map records and tombstones to writes. |
+| [MQTT](doc/projections.md#mqtt) | Subscribe to a topic filter. Map each publication to writes. |
+| [PostgreSQL](doc/projections.md#postgresql) | Copy the published tables from one snapshot. Apply subsequent changes one transaction at a time. |
 
-- [Standalone](#standalone-storage). Create a store and pass its handle to other Elixir processes in the same BEAM VM. They can read and write several keys in one transaction.
-- [As a replica](#replication). If the data already lives in Valkey, each BEAM VM can keep a local copy. You write to Valkey as usual and read from Veidrodelis without a network round trip.
+<img src="doc/veidrodelis.png" alt="Each store accepts local writes or follows one source. All reads run inside the BEAM." width="100%">
 
-<img src="doc/veidrodelis.png" alt="Standalone: the application reads and writes locally. Replica: the application writes to Valkey via Redix and reads from a local copy maintained by Veidrodelis." width="100%">
-
-In both cases you use the same [read functions](#read-operations). You can also pass a list of commands or a Lua script to `read_tx/3` to read several values atomically.
+Every store uses the same [read functions](#read-operations), scans and Lua scripts. A store that follows an external source is called a *projection*. Write to the source as usual. Local reads can lag behind it.
 
 [Live demo](https://veidrodelis-demo.rubybox.dev) · [API documentation](https://hexdocs.pm/veidrodelis/Veidrodelis.html)
 
 ### When to use ETS instead
 
-Choose ETS for independent key lookups, low-latency synchronous writes or arbitrary Erlang terms. In our [benchmarks](#benchmarks), ETS scaled better for single-key reads. Veidrodelis is useful when you need a consistent view across keys, built-in collection indexes or a local copy of Valkey data.
+Choose ETS for independent key lookups, low-latency synchronous writes or arbitrary Erlang terms. In our [benchmarks](#benchmarks), ETS scaled better for single-key reads.
 
 ## Installation
 
-Add Veidrodelis to the dependencies in `mix.exs`:
+The projection API below is on `main`. For the released 0.2.1 API, see the [tagged README](https://github.com/savonarola/veidrodelis/tree/v0.2.1). To try this branch, add the Git dependency to `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:veidrodelis, "~> 0.2.1"}
+    {:veidrodelis, github: "savonarola/veidrodelis", branch: "main"}
   ]
 end
 ```
 
-Add `{:redix, "~> 1.5"}` if you use Sentinel or want to write to Valkey using Redix.
+Add only the clients you need: `{:kafka_ex, "~> 1.2.0"}`, `{:emqtt, "~> 1.16"}` or `{:postgrex, "~> 0.23.1"}`. Direct Redis and Valkey replication needs no client. Add `{:redix, "~> 1.5"}` for Sentinel or to issue writes.
+
+The [projection guide](doc/projections.md) covers startup, callback examples, readiness, recovery and migration from flat Redis options.
 
 ### Optional Redis and Valkey tuple module
 
@@ -83,21 +88,51 @@ Veidrodelis stores keys and values as binaries. Use [ordered tuples](#ordered-tu
 
 ## Replication
 
+Each projection has an ID and an explicit backend. Check `Veidrodelis.ready?(id)` before serving reads. Use `Veidrodelis.backend(id)` to identify the source and `Veidrodelis.status(id)` to distinguish initialization from a failed projection.
+
+### Mapping scores from a stream
+
+Suppose a compacted Kafka topic stores the latest score as a decimal integer keyed by player name. Map each record to a sorted set update. In this example a tombstone removes a player.
+
+```elixir
+defmodule Scores do
+  @behaviour Vdr.Kafka.Projection
+  def init(_), do: {:ok, "scores"}
+
+  def handle_record(%{key: player, value: value}, _, key) do
+    score = String.to_integer(value)
+    {:ok, [{0, {:zadd, key, [{score, player}]}}], key}
+  end
+
+  def handle_tombstone(%{key: player}, _, key) do
+    {:ok, [{0, {:zrem, key, [player]}}], key}
+  end
+end
+
+Veidrodelis.start_link(id: :ranking, backend: {:kafka, [
+  brokers: [{"localhost", 9092}], topic: "scores", callback_module: Scores
+]})
+```
+
+By default the store becomes readable after replay. Call `Veidrodelis.zscore(:ranking, 0, "scores", "alice")` to read a score. The [MQTT](doc/projections.md#mqtt) and [PostgreSQL](doc/projections.md#postgresql) examples show how to map device messages and table rows.
+
+### Redis and Valkey
+
 Now suppose the game runs in several BEAM VMs and all players share the same ranking. We can keep the scores in Valkey and run a Veidrodelis replica in each VM.
 
-Veidrodelis connects to Valkey using the Redis replication protocol. It loads the initial snapshot (RDB) and applies subsequent writes in the order they arrive. We call this local copy a *projection*.
+Veidrodelis connects to Valkey using the Redis replication protocol. It loads the initial snapshot (RDB) and applies subsequent writes in the order they arrive.
 
 ```elixir
 alias Veidrodelis, as: V
 
-{:ok, vdr} = V.start_link(id: :my_vdr_id, host: "localhost", port: 6379)
+{:ok, vdr} = V.start_link(id: :my_vdr_id, backend: {:redis, [host: "localhost", port: 6379]})
 {:ok, rdx} = Redix.start_link(host: "localhost", port: 6379)
 
 # Write to the primary.
 Redix.command!(rdx, ["ZINCRBY", "scores", "30", "alice"])
 ```
 
-After the initial snapshot has loaded (`V.get_replication_state(vdr) == :streaming`), we can read the scores locally. We use the same functions as before, passing the replica id instead of the standalone store:
+After the initial snapshot has loaded (`V.ready?(vdr)`), pass the projection ID to the same read functions:
 
 ```elixir
 {:ok, score} = V.zscore(:my_vdr_id, 0, "scores", "alice")
@@ -484,14 +519,13 @@ If the connection to Valkey drops, Veidrodelis continues to serve reads from the
 # Start Veidrodelis with reconnection enabled (default)
 {:ok, vdr} = Veidrodelis.start_link(
   id: :my_vdr_id,
-  host: "localhost",
-  port: 6379,
+  backend: {:redis, [host: "localhost", port: 6379]},
   reconnect: true,
   reconnect_delay_ms: 1000,          # Initial delay: 1 second
   max_reconnect_delay_ms: 30_000     # Max delay: 30 seconds
 )
 
-state = Veidrodelis.get_replication_state(vdr)
+state = Veidrodelis.Redis.get_replication_state(vdr)
 ```
 
 During connection and initial sync the state can be `:init`, `:ping`, `:auth`, `:replconf_listening_port`, `:replconf_capa`, `:psync` or `:rdb_transfer`. Once the replica starts processing the command stream, the state is `:streaming`. A [failed replicated write](#unsupported-write-commands) can put the replica in the `:diverged` state.
@@ -513,9 +547,7 @@ Direct replication connections with `ssl: true` verify the server certificate an
 If you use Valkey Sentinel, Veidrodelis can ask the Sentinels for the address of the current primary or a replica.
 
 ```elixir
-{:ok, vdr} = Veidrodelis.start_link(
-  id: :my_vdr_id,
-  sentinel: [
+sentinel = [
     sentinels: [
       [host: "sentinel1.example.com", port: 26379],
       [host: "sentinel2.example.com", port: 26379],
@@ -523,10 +555,13 @@ If you use Valkey Sentinel, Veidrodelis can ask the Sentinels for the address of
     ],
     group: "myprimary",
     role: :primary,
-    timeout: 1000
-  ],
-  username: "my_user",
-  password: "secret"
+    connect_opts: [timeout: 1000],
+    replica_connect_opts: [username: "my_user", password: "secret"]
+]
+
+{:ok, vdr} = Veidrodelis.start_link(
+  id: :my_vdr_id,
+  backend: {:redis, [sentinel: sentinel]}
 )
 
 ```

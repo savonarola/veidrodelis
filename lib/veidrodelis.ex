@@ -2,7 +2,7 @@ defmodule Veidrodelis do
   @moduledoc """
   In-process storage for strings, hashes, lists, sets and sorted sets.
 
-  Use the same read functions and `read_tx/3` with a standalone store or a replica.
+  Use the same read functions and `read_tx/3` with a standalone store or a projection.
 
   ## Standalone storage
 
@@ -15,18 +15,17 @@ defmodule Veidrodelis do
   {:ok, "1"} = Veidrodelis.get(store, 0, "counter")
   ```
 
-  ## Replication
+  ## Projections
 
-  Use `start_link/1` to replicate data from Valkey. Write to the primary and
-  pass the replica id to the read functions. Reads access the local projection
+  Use `start_link/1` to follow Redis, Valkey, Kafka, MQTT or PostgreSQL. Write upstream and
+  pass the projection ID to the read functions. Reads access the local projection
   directly, without calling the replication GenServer.
 
   ```elixir
     # Start a Veidrodelis instance
     {:ok, pid} = Veidrodelis.start_link(
       id: :my_instance,
-      host: "localhost",
-      port: 6379
+      backend: {:redis, [host: "localhost", port: 6379]}
     )
 
     # Read locally once the initial snapshot has loaded
@@ -69,7 +68,8 @@ defmodule Veidrodelis do
   ```
   """
 
-  alias Vdr.RedisStream.Replica
+  @type backend :: :redis | :kafka | :mqtt | :postgres
+  @type status :: :initializing | :ready | :diverged
 
   @type instance_id :: term()
   @opaque read_handle :: {Vdr.ReadHandle, Vdr.TS.reader()}
@@ -416,9 +416,15 @@ defmodule Veidrodelis do
   def handle(id), do: Vdr.Registry.read_handle(id)
 
   @doc """
-  Starts a replica that connects to Valkey and processes the replication stream.
+  Starts a local projection. Supply `:id` and `backend: {name, options}`.
+  See `Veidrodelis.Redis`, `Veidrodelis.Kafka`, `Veidrodelis.MQTT` and
+  `Veidrodelis.Postgres` for source options and diagnostics.
 
-  ## Options
+  Keep `:commit_interval`, `:lua_instruction_limit`, `:lua_memory_limit`,
+  `:reconnect`, `:reconnect_delay_ms` and `:max_reconnect_delay_ms` at the
+  top level. Place Redis-specific options inside `{:redis, [...]}`.
+
+  ## Redis and Valkey options and shared limits
 
     * `:id` - Veidrodelis instance ID, required
     * `:host` - Valkey host (default: "localhost"). Cannot be used with `:sentinel`.
@@ -446,11 +452,11 @@ defmodule Veidrodelis do
     * `:max_reconnect_delay_ms` - Maximum delay between reconnection attempts in ms (default: 30000)
     * `:ack_interval_ms` - Interval for sending periodic REPLCONF ACK to the primary in ms (default: 1000).
 
-  For full documentation of sentinel options and advanced features, see `Vdr.RedisStream.Replica`.
+  For full documentation of sentinel options and advanced features, see `Vdr.Redis.Replica`.
 
   ## Returns
 
-    * `{:ok, pid}` - Successfully started (returns Replica GenServer PID)
+    * `{:ok, pid}` - Started the projection. Check `ready?/1` for availability.
     * `{:error, reason}` - Failed to start
 
   ## Examples
@@ -460,8 +466,7 @@ defmodule Veidrodelis do
   ```elixir
   opts = [
     id: :my_instance,
-    host: "localhost",
-    port: 6379
+    backend: {:redis, [host: "localhost", port: 6379]}
   ]
   {:ok, pid} = Veidrodelis.start_link(opts)
   ```
@@ -471,7 +476,7 @@ defmodule Veidrodelis do
   ```elixir
   opts = [
     id: :my_instance,
-    sentinel: [
+    backend: {:redis, [sentinel: [
       sentinels: [
         [host: "sentinel1", port: 26379],
         [host: "sentinel2", port: 26379]
@@ -482,84 +487,108 @@ defmodule Veidrodelis do
       connect_opts: [timeout: 1000],
       # Optional: Connection options for the Valkey server
       replica_connect_opts: [password: "redis_password", ssl: true]
-    ]
+    ]]}
   ]
   {:ok, pid} = Veidrodelis.start_link(opts)
   ```
   """
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(opts) do
-    Vdr.TSProj.start_link(opts)
+    {backend, options} =
+      case Keyword.fetch!(opts, :backend) do
+        {name, options} when is_list(options) -> {name, options}
+        _ -> raise ArgumentError, "expected backend: {name, options}"
+      end
+
+    Keyword.fetch!(opts, :id)
+
+    unless is_boolean(Keyword.get(opts, :reconnect, true)),
+      do: raise(ArgumentError, "expected boolean reconnect")
+
+    common =
+      Keyword.validate!(opts, [
+        :id,
+        :backend,
+        :commit_interval,
+        :lua_instruction_limit,
+        :lua_memory_limit,
+        :reconnect,
+        :reconnect_delay_ms,
+        :max_reconnect_delay_ms
+      ])
+
+    common = Keyword.delete(common, :backend)
+
+    case backend do
+      :redis ->
+        Keyword.validate!(options, [
+          :host,
+          :port,
+          :sentinel,
+          :username,
+          :password,
+          :ssl,
+          :ssl_opts,
+          :command_filter,
+          :ack_interval_ms,
+          :on_write_error,
+          :transaction_limit
+        ])
+
+        Vdr.TSProj.start_link(common ++ options)
+
+      :kafka ->
+        Vdr.Projection.Server.start_link(:kafka, Veidrodelis.Kafka, options, common)
+
+      :mqtt ->
+        Vdr.Projection.Server.start_link(:mqtt, Veidrodelis.MQTT, options, common)
+
+      :postgres ->
+        Vdr.Projection.Server.start_link(:postgres, Veidrodelis.Postgres, options, common)
+
+      _ ->
+        raise ArgumentError, "unknown projection backend"
+    end
   end
+
+  @doc "Supervise several projections under their instance IDs."
+  def child_spec(opts),
+    do: %{id: Keyword.fetch!(opts, :id), start: {__MODULE__, :start_link, [opts]}}
 
   @doc """
   Stops a Veidrodelis instance.
   """
   @spec stop(pid()) :: :ok
   def stop(pid) when is_pid(pid) do
-    Replica.stop(pid)
+    GenServer.stop(pid)
   end
 
-  @doc """
-  Gets the current replication state of a Veidrodelis instance.
-  Returns `:diverged` while a forced full resync is pending.
-  """
-  @spec get_replication_state(pid() | instance_id()) :: Replica.replica_state()
-  def get_replication_state(pid) when is_pid(pid) do
-    Replica.get_replication_state(pid)
-  end
-
-  def get_replication_state(id) do
-    case Vdr.Registry.lookup(id) do
-      {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.get_replication_state(pid)
-
-      :not_found ->
-        raise "Veidrodelis instance with id #{id} not found"
+  @doc "Return the configured backend by instance ID or projection PID."
+  @spec backend(instance_id()) :: backend() | {:error, :not_found}
+  def backend(id) do
+    case Vdr.Registry.resolve(id) do
+      {:ok, handle} -> handle.backend
+      :not_found -> {:error, :not_found}
     end
   end
 
-  @doc """
-  Gets the host and port of the currently connected Valkey server.
-
-  Returns the actual host and port that the Veidrodelis instance is connected to.
-  For sentinel-based connections, this returns the discovered server address.
-  For direct connections, this returns the configured host and port.
-
-  ## Parameters
-
-    * `pid_or_id` - Either the Replica GenServer PID or the Veidrodelis instance ID
-
-  ## Returns
-
-    * `{:ok, {host, port}}` - The connected host (string) and port (integer)
-    * `{:error, :not_connected}` - Replica is not currently connected
-
-  ## Examples
-
-  ```elixir
-  # Using instance ID
-  {:ok, {host, port}} = Veidrodelis.get_connected_to(:my_instance)
-
-  # Using PID directly
-  {:ok, pid} = Veidrodelis.start_link(id: :test, host: "localhost", port: 6379)
-  {:ok, {host, port}} = Veidrodelis.get_connected_to(pid)
-  ```
-  """
-  @spec get_connected_to(pid() | instance_id()) ::
-          {:ok, {String.t(), non_neg_integer()}} | {:error, :not_connected}
-  def get_connected_to(pid) when is_pid(pid) do
-    Replica.connected_to(pid)
+  @doc "Return local read availability. A disconnected projection can still be ready."
+  @spec status(instance_id()) :: status() | {:error, :not_found}
+  def status(id) do
+    case Vdr.Registry.resolve(id) do
+      {:ok, %{handle_state: %{diverged: true}}} -> :diverged
+      {:ok, %{handle_state: %{ready: true}}} -> :ready
+      {:ok, _} -> :initializing
+      :not_found -> {:error, :not_found}
+    end
   end
 
-  def get_connected_to(id) do
-    case Vdr.Registry.lookup(id) do
-      {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.connected_to(pid)
+  @doc "Return true if the instance has a readable local projection."
+  @spec ready?(instance_id()) :: boolean()
+  def ready?(id), do: status(id) == :ready
 
-      :not_found ->
-        raise "Veidrodelis instance with id #{id} not found"
-    end
+  defp projection_call(pid, message, timeout) do
+    GenServer.call(pid, {:callback_call, message}, timeout)
   end
 
   @doc """
@@ -605,7 +634,7 @@ defmodule Veidrodelis do
   def watch(id, db, key, ref, timeout \\ 5000) when is_integer(db) and is_binary(key) do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.call(pid, {:watch, self(), db, key, ref}, timeout)
+        projection_call(pid, {:watch, self(), db, key, ref}, timeout)
 
       :not_found ->
         {:error, :not_found}
@@ -651,7 +680,7 @@ defmodule Veidrodelis do
       when is_integer(db) and is_binary(prefix) do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
-        Replica.call(pid, {:watch_prefix, self(), db, prefix, ref}, timeout)
+        projection_call(pid, {:watch_prefix, self(), db, prefix, ref}, timeout)
 
       :not_found ->
         {:error, :not_found}
@@ -691,7 +720,7 @@ defmodule Veidrodelis do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
         pid
-        |> Replica.call({:unwatch, self(), db, key}, timeout)
+        |> projection_call({:unwatch, self(), db, key}, timeout)
         |> flush_watch_events()
 
       :not_found ->
@@ -732,7 +761,7 @@ defmodule Veidrodelis do
     case Vdr.Registry.lookup(id) do
       {:ok, %Vdr.Handle{pid: pid}} ->
         pid
-        |> Replica.call({:unwatch_prefix, self(), db, prefix}, timeout)
+        |> projection_call({:unwatch_prefix, self(), db, prefix}, timeout)
         |> flush_watch_events()
 
       :not_found ->
@@ -1042,7 +1071,7 @@ defmodule Veidrodelis do
   ## Examples
 
   ```elixir
-  {:ok, pid} = Veidrodelis.start_link(id: :my_instance)
+  {:ok, pid} = Veidrodelis.start_link(id: :my_instance, backend: {:redis, []})
   {:ok, members} = Veidrodelis.zrangebyscore(:my_instance, 0, "myzset", 1.0, 3.0, true)
   # Returns: [{"one", 1.0}, {"two", 2.0}, {"three", 3.0}]
 
@@ -1238,7 +1267,7 @@ defmodule Veidrodelis do
 
   ### Example
 
-      {:ok, pid} = Veidrodelis.start_link(id: :my_instance)
+      {:ok, pid} = Veidrodelis.start_link(id: :my_instance, backend: {:redis, []})
       script = "return ts.get('key1')"
       {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, script)
 
@@ -1275,7 +1304,7 @@ defmodule Veidrodelis do
 
   ## Examples
 
-      {:ok, pid} = Veidrodelis.start_link(id: :my_instance)
+      {:ok, pid} = Veidrodelis.start_link(id: :my_instance, backend: {:redis, []})
       script = "return ts.get('key1')"
       {:ok, compiled} = Veidrodelis.lua_load(:my_instance, script)
       {:ok, result} = Veidrodelis.read_tx(:my_instance, 0, compiled)

@@ -4,6 +4,10 @@
 the ordered binary format of `Vdr.Tuple.pack/1`. It stores ordinary Redis
 keys and values. Replicas and AOF replay receive native Redis commands.
 
+Use this module only when a Redis or Valkey client needs to pack tuples on
+the server. Kafka, MQTT and PostgreSQL callbacks can call `Vdr.Tuple.pack/1`
+directly. The same tuple patterns work in scans across all stores.
+
 Load the module on each server that receives `T.` commands. A replica that
 only replays writes needs no module. If a replica can become the primary,
 install the module there too. Elixir clients can also call `Vdr.Tuple.pack/1`

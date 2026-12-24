@@ -263,33 +263,32 @@ defmodule Veidrodelis.Integration.WatchTest do
       {:ok, vdr2} =
         Veidrodelis.start_link(
           id: :watch_init_test,
-          host: redis_host(),
-          port: redis_port()
+          backend: {:redis, [host: redis_host(), port: redis_port()]}
         )
 
       # Wait for replication to actually start (reach :replication internal state)
       # This is when the replica accepts callback calls
       # External states that indicate :replication are :rdb_transfer and :streaming
       assert_within 2000 do
-        state = Veidrodelis.get_replication_state(vdr2)
+        state = Veidrodelis.Redis.get_replication_state(vdr2)
         assert state in [:rdb_transfer, :streaming]
       end
 
       # Get current state to determine if Init was already sent
-      current_state = Veidrodelis.get_replication_state(vdr2)
+      current_state = Veidrodelis.Redis.get_replication_state(vdr2)
 
       # Subscribe to key
       :ok = Veidrodelis.watch(:watch_init_test, 0, "init:key", ref)
 
       # If we were already streaming when we subscribed, we should have
-      # received Init during handle_streaming_start callback execution.
+      # received Init during handle_snapshot_end callback execution.
       # If we subscribed during RDB/PSYNC, we'll receive Init when streaming starts.
       # Either way, an Init message should be sent.
 
       # Note: Due to timing, if streaming already started before our watch call,
       # the Init message was already sent to an empty watcher list, so we won't
       # receive it. This is expected behavior. The Init message is sent to watchers
-      # that exist when handle_streaming_start is called.
+      # that exist when handle_snapshot_end is called.
 
       # To make this test reliable, we just skip it if we're already streaming
       case current_state do

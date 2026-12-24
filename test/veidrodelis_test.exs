@@ -35,12 +35,11 @@ defmodule VeidrodelisTest do
       {:ok, _pid} =
         Veidrodelis.start_link(
           id: id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(id)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(id)
       end
 
       # Test basic script execution (returns proper type now)
@@ -79,12 +78,11 @@ defmodule VeidrodelisTest do
       {:ok, _pid} =
         Veidrodelis.start_link(
           id: id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(id)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(id)
       end
 
       # Wait for data to replicate
@@ -124,12 +122,11 @@ defmodule VeidrodelisTest do
       {:ok, _pid} =
         Veidrodelis.start_link(
           id: id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(id)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(id)
       end
 
       assert_within 500 do
@@ -155,12 +152,11 @@ defmodule VeidrodelisTest do
       {:ok, _pid} =
         Veidrodelis.start_link(
           id: id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(id)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(id)
       end
 
       # Empty command list should return empty results
@@ -176,7 +172,7 @@ defmodule VeidrodelisTest do
         acc
       else
         try do
-          status = Veidrodelis.get_replication_state(id)
+          status = Veidrodelis.Redis.get_replication_state(id)
           acc_status(id, deadline, Map.put(acc, status, true))
         catch
           _, _ ->
@@ -192,8 +188,7 @@ defmodule VeidrodelisTest do
         {:ok, _pid} =
           Veidrodelis.start_link(
             id: id,
-            host: @redis_host,
-            port: @redis_port
+            backend: {:redis, [host: @redis_host, port: @redis_port]}
           )
 
         Process.sleep(:infinity)
@@ -218,7 +213,7 @@ defmodule VeidrodelisTest do
       end)
 
       assert_raise RuntimeError, fn ->
-        Veidrodelis.get_replication_state(:invalid_id)
+        Veidrodelis.Redis.get_replication_state(:invalid_id)
       end
     end
   end
@@ -230,17 +225,16 @@ defmodule VeidrodelisTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 2000 do
-        assert {:ok, {@redis_host, @redis_port}} == Veidrodelis.get_connected_to(id)
-        assert {:ok, {@redis_host, @redis_port}} == Veidrodelis.get_connected_to(pid)
+        assert {:ok, {@redis_host, @redis_port}} == Veidrodelis.Redis.get_connected_to(id)
+        assert {:ok, {@redis_host, @redis_port}} == Veidrodelis.Redis.get_connected_to(pid)
       end
 
       assert_raise RuntimeError, fn ->
-        Veidrodelis.get_connected_to(:invalid_id)
+        Veidrodelis.Redis.get_connected_to(:invalid_id)
       end
     end
   end

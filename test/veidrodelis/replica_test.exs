@@ -1,37 +1,37 @@
 defmodule Veidrodelis.ReplicaTest do
   use ExUnit.Case, async: false
 
-  alias Vdr.RedisStream.Replica
-  alias Vdr.RedisStream.ReplicaCommand
+  alias Vdr.Redis.Replica
+  alias Vdr.Redis.ReplicaCommand
   use CommandMatchers
   require Logger
 
   # Callback module that collects all commands
   defmodule CollectorCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts) do
       {:ok, %{}}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_start(state) do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_end(state) do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, replica_commands) do
       # Add commands to the list with timestamp
       commands = Map.get(state, :commands, [])
 
       new_commands =
-        Enum.reduce(replica_commands, commands, fn %Vdr.RedisStream.ReplicaCommand{
+        Enum.reduce(replica_commands, commands, fn %Vdr.Redis.ReplicaCommand{
                                                      db: db,
                                                      command: command
                                                    },
@@ -44,17 +44,17 @@ defmodule Veidrodelis.ReplicaTest do
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message) do
       {:reply, :ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message) do
       {:noreply, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state) do
       :ok
     end
@@ -611,7 +611,7 @@ defmodule Veidrodelis.ReplicaTest do
 
       owner_pid = self()
 
-      filter1 = %Vdr.RedisStream.CommandFilter{
+      filter1 = %Vdr.Redis.CommandFilter{
         pre_handle: fn %ReplicaCommand{command: command, context: context} = replica_command ->
           case command do
             {:set, "b", _} ->
@@ -631,7 +631,7 @@ defmodule Veidrodelis.ReplicaTest do
         end
       }
 
-      filter2 = %Vdr.RedisStream.CommandFilter{
+      filter2 = %Vdr.Redis.CommandFilter{
         pre_handle: fn %ReplicaCommand{command: command, context: context} = replica_command ->
           case command do
             {:set, "d", _} ->
@@ -651,7 +651,7 @@ defmodule Veidrodelis.ReplicaTest do
         end
       }
 
-      command_filter = Vdr.RedisStream.CommandFilter.combine(filter1, filter2)
+      command_filter = Vdr.Redis.CommandFilter.combine(filter1, filter2)
 
       opts = [
         host: @redis_host,

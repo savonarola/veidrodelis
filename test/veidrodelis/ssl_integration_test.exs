@@ -23,10 +23,8 @@ defmodule Veidrodelis.SSLIntegrationTest do
     {:ok, pid} =
       Veidrodelis.start_link(
         id: :untrusted_tls,
-        host: "localhost",
-        port: @ssl_port,
-        ssl: true,
-        reconnect: false
+        reconnect: false,
+        backend: {:redis, [host: "localhost", port: @ssl_port, ssl: true]}
       )
 
     assert_receive {:EXIT, ^pid, {:connection_failed, {:tls_alert, {:unknown_ca, _}}}}, 5000
@@ -40,11 +38,15 @@ defmodule Veidrodelis.SSLIntegrationTest do
     {:ok, pid} =
       Veidrodelis.start_link(
         id: :ip_tls,
-        host: "127.0.0.1",
-        port: @ssl_port,
-        ssl: true,
         reconnect: false,
-        ssl_opts: [cacertfile: Path.join(@ssl_dir, "ca-cert.pem")]
+        backend:
+          {:redis,
+           [
+             host: "127.0.0.1",
+             port: @ssl_port,
+             ssl: true,
+             ssl_opts: [cacertfile: Path.join(@ssl_dir, "ca-cert.pem")]
+           ]}
       )
 
     assert_receive {:EXIT, ^pid, {:connection_failed, {:tls_alert, {_, details}}}}, 5000
@@ -100,17 +102,21 @@ defmodule Veidrodelis.SSLIntegrationTest do
 
     replica_opts = [
       id: id,
-      host: "localhost",
-      port: @ssl_port,
-      ssl: true,
-      ssl_opts: Keyword.take(ssl_opts, [:cacertfile, :certfile, :keyfile])
+      backend:
+        {:redis,
+         [
+           host: "localhost",
+           port: @ssl_port,
+           ssl: true,
+           ssl_opts: Keyword.take(ssl_opts, [:cacertfile, :certfile, :keyfile])
+         ]}
     ]
 
     {:ok, pid} = Veidrodelis.start_link(replica_opts)
 
     # Wait for replica to sync
     assert_within 5000 do
-      assert :streaming == Veidrodelis.get_replication_state(id)
+      assert :streaming == Veidrodelis.Redis.get_replication_state(id)
     end
 
     Logger.info("=== [SSL Test] Phase 3: Verifying replicated data ===")

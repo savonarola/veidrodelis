@@ -74,8 +74,8 @@ Veidrodelis uses a Rust-based storage backend (TSProj) for high-performance, thr
 ### Replication Flow
 
 ```
-Redis Primary or Replica → TCP/SSL → Vdr.RedisStream.Replica →
-  RDB/Command Stream → Vdr.RedisStream.Parser (Rust) →
+Redis Primary or Replica → TCP/SSL → Vdr.Redis.Replica →
+  RDB/Command Stream → Vdr.Redis.Parser (Rust) →
   Commands → Callback (TSProj) →
   Storage (TS Rust NIF)
 ```
@@ -113,7 +113,7 @@ Veidrodelis API → Registry Lookup →
 - Direct TS storage access for reads (no GenServer calls)
 - All Redis command types supported
 
-**Vdr.RedisStream.Replica - Replication Client ([lib/veidrodelis/redis_stream/replica.ex](lib/veidrodelis/redis_stream/replica.ex))**
+**Vdr.Redis.Replica - Replication Client ([lib/veidrodelis/redis/replica.ex](lib/veidrodelis/redis/replica.ex))**
 - GenServer implementing Redis replication protocol (PSYNC)
 - Full and partial resync support
 - Automatic reconnection with exponential backoff
@@ -121,24 +121,24 @@ Veidrodelis API → Registry Lookup →
 - SSL/TLS support
 - Periodic REPLCONF ACK
 - State machine: init → auth → ping → replconf → psync → replication
-- Callbacks: `init`, `handle_replication_start`, `handle_streaming_start`, `handle_commands`, `handle_call`, `handle_info`, `handle_destroy`
+- Callbacks: `init`, `handle_snapshot_start`, `handle_snapshot_end`, `handle_commands`, `handle_call`, `handle_info`, `handle_destroy`
 
-**Vdr.RedisStream.Parser - Rust-based Parser ([lib/veidrodelis/redis_stream/parser.ex](lib/veidrodelis/redis_stream/parser.ex))**
+**Vdr.Redis.Parser - Rust-based Parser ([lib/veidrodelis/redis/parser.ex](lib/veidrodelis/redis/parser.ex))**
 - Rust NIF wrapper for streaming parser
 - NIF implementation: [native/vdr_redis_nif/src/replica.rs](native/vdr_redis_nif/src/replica.rs)
 - Handles RDB + command stream parsing
 - States: WaitingRdb → ReadingRdb → Streaming
-- Returns parsed commands and flags to `Vdr.RedisStream.Replica`
+- Returns parsed commands and flags to `Vdr.Redis.Replica`
 
-**RDB Parser ([lib/veidrodelis/redis_stream/rdb.ex](lib/veidrodelis/redis_stream/rdb.ex))**
+**RDB Parser ([lib/veidrodelis/redis/rdb.ex](lib/veidrodelis/redis/rdb.ex))**
 - Rust-based RDB parser, used by the replica parser
 - NIF implementation: [native/vdr_redis_nif/src/rdb.rs](native/vdr_redis_nif/src/rdb.rs)
-- The Elixir wrapper `Vdr.RedisStream.RDB.create()` / `Vdr.RedisStream.RDB.data(parser, chunk)` is used only by tests
+- The Elixir wrapper `Vdr.Redis.RDB.create()` / `Vdr.Redis.RDB.data(parser, chunk)` is used only by tests
 - Stateful streaming parser that processes opcodes sequentially
 - Supports strings, lists, sets, sorted sets, hashes (including hashes with field TTLs)
 - Handles listpack, intset, quicklist v2 and LZF encodings; skips streams, module values and function libraries
 
-**RedisStream Callback Behavior ([lib/veidrodelis/redis_stream/callback.ex](lib/veidrodelis/redis_stream/callback.ex))**
+**Redis Callback Behavior ([lib/veidrodelis/redis/callback.ex](lib/veidrodelis/redis/callback.ex))**
 - Defines callbacks for replication lifecycle events
 - Main callback: `handle_commands/2` - called with each batch of parsed commands
 - Returns: `{:ok, new_state}` or `{:error, reason}`

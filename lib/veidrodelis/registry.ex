@@ -32,6 +32,10 @@ defmodule Vdr.Registry do
     end
   end
 
+  @doc false
+  def resolve(pid) when is_pid(pid), do: GenServer.call(__MODULE__, {:resolve, pid})
+  def resolve(id), do: lookup(id)
+
   @spec read_source(term()) :: reference() | :not_connected | :diverged | :not_ready
   def read_source(id) do
     case lookup(id) do
@@ -48,9 +52,19 @@ defmodule Vdr.Registry do
     {:ok, %State{instances: %{}}}
   end
 
+  def handle_call({:resolve, pid}, _from, state) do
+    result =
+      case state.instances[pid] do
+        {id, _} -> lookup(id)
+        nil -> :not_found
+      end
+
+    {:reply, result, state}
+  end
+
   def handle_call({:read_handle, id}, _from, state) do
     case lookup(id) do
-      {:ok, %Vdr.Handle{callback_module: Vdr.TSProj}} ->
+      {:ok, %Vdr.Handle{handle_state: %{ts_storage: _}}} ->
         reader = Vdr.TS.read_handle(Map.fetch!(state.publishers, id))
         {:reply, {:ok, {Vdr.ReadHandle, reader}}, state}
 
@@ -129,7 +143,7 @@ defmodule Vdr.Registry do
   defp source(%Vdr.Handle{handle_state: %{ready: false}}), do: :not_ready
   defp source(_), do: :not_connected
 
-  defp publish(state, pid, id, %Vdr.Handle{callback_module: Vdr.TSProj} = handle) do
+  defp publish(state, pid, id, %Vdr.Handle{handle_state: %{ts_storage: _}} = handle) do
     publishers = Map.put_new_lazy(state.publishers, id, &Vdr.TS.new_publisher/0)
     :ok = Vdr.TS.publish(Map.fetch!(publishers, id), pid, source(handle))
     %{state | publishers: publishers}

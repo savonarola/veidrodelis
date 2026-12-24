@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.ReplicaCommand do
+defmodule Vdr.Redis.ReplicaCommand do
   @moduledoc """
   Represents a Redis command in a replication stream context.
 

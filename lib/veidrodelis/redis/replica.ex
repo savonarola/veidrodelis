@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.Replica do
+defmodule Vdr.Redis.Replica do
   @moduledoc """
   Redis replication client that connects to a Redis and receives
   replication stream via PSYNC.
@@ -11,7 +11,7 @@ defmodule Vdr.RedisStream.Replica do
   5. Receive and parse RDB snapshot
   6. Receive stream of commands
 
-  Replica is parametrized by a callback module that implements the `Vdr.RedisStream.Callback` behaviour.
+  The replica uses an internal callback to apply snapshots and live commands.
 
   This module is a part of public API to allow users to implement their own replication handlers.
   However, be aware that the RDB snapshot parser currently skips data entries that are not
@@ -26,27 +26,27 @@ defmodule Vdr.RedisStream.Replica do
 
   ```elixir
   defmodule LoggingCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
     require Logger
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts) do
       {:ok, %{}}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_start(state) do
       Logger.info("Replication started")
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_end(state) do
       Logger.info("Command streaming started")
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, replica_commands) do
       # Log each command as it arrives
       Enum.each(replica_commands, fn cmd ->
@@ -56,17 +56,17 @@ defmodule Vdr.RedisStream.Replica do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message) do
       {:reply, :ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message) do
       {:noreply, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state) do
       Logger.info("Replica shutting down")
       :ok
@@ -74,7 +74,7 @@ defmodule Vdr.RedisStream.Replica do
   end
 
   # Start the logging replica
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(
+  {:ok, replica} = Vdr.Redis.Replica.start_link(
     host: "localhost",
     port: 6379,
     callback_module: LoggingCallback,
@@ -87,8 +87,8 @@ defmodule Vdr.RedisStream.Replica do
   use GenServer
   require Logger
 
-  alias Vdr.RedisStream.Parser
-  alias Vdr.RedisStream.CommandFilter
+  alias Vdr.Redis.Parser
+  alias Vdr.Redis.CommandFilter
 
   @default_port 6379
   @default_timeout 5000
@@ -150,7 +150,7 @@ defmodule Vdr.RedisStream.Replica do
 
   ### Callback Options
 
-    * `:callback_module` - Module implementing `Vdr.RedisStream.Callback` (required)
+    * `:callback_module` - Internal replication callback module (required)
     * `:callback_opts` - Options for the callback module (required)
 
   ### Other Options
@@ -203,7 +203,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   With ACL authentication
@@ -216,7 +216,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   ### Sentinel Connection
@@ -240,7 +240,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   Connect to replica via sentinel
@@ -259,7 +259,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   ## Returns
@@ -380,13 +380,6 @@ defmodule Vdr.RedisStream.Replica do
     sentinel_opts = Keyword.get(opts, :sentinel)
 
     if sentinel_opts do
-      unless Code.ensure_loaded?(Redix) do
-        raise RuntimeError, """
-        Sentinel support requires :redix dependency.
-        Add to mix.exs: {:redix, "~> 1.5"}
-        """
-      end
-
       validate_sentinel_opts!(sentinel_opts)
 
       if Keyword.has_key?(opts, :host) or Keyword.has_key?(opts, :port) do
@@ -644,7 +637,7 @@ defmodule Vdr.RedisStream.Replica do
   defp replication_state(state) do
     if state.state == :replication && state.replica_parser do
       # Query the actual replication parser's state
-      case Vdr.RedisStream.Nif.replica_state(state.replica_parser) do
+      case Vdr.Redis.Nif.replica_state(state.replica_parser) do
         :streaming -> :streaming
         :reading_rdb -> :rdb_transfer
         :waiting_rdb -> :rdb_transfer
@@ -737,7 +730,7 @@ defmodule Vdr.RedisStream.Replica do
     group = state.sentinel[:group]
     Logger.info("Starting sentinel discovery for group: #{group}")
 
-    case Vdr.RedisStream.SentinelConnector.discover_server(state.sentinel) do
+    case Vdr.Redis.SentinelConnector.discover_server(state.sentinel) do
       {:ok, {host, port}} ->
         Logger.info("Sentinel discovered server at #{host}:#{port}")
         state = %{state | discovered_host: host, discovered_port: port}
@@ -1070,8 +1063,8 @@ defmodule Vdr.RedisStream.Replica do
             end
 
           {:error, reason} ->
-            Logger.error("handle_replication_start callback failed: #{inspect(reason)}")
-            {:stop, {:handle_replication_start_failed, reason}, state}
+            Logger.error("PSYNC failed: #{inspect(reason)}")
+            {:stop, reason, state}
         end
     end
   end
@@ -1079,9 +1072,9 @@ defmodule Vdr.RedisStream.Replica do
   defp handle_psync_completed({:fullresync, replication_id, offset, state}) do
     Logger.info("PSYNC: FULLRESYNC #{replication_id} #{offset}")
 
-    case state.callback_module.handle_replication_start(state.callback_state) do
+    case state.callback_module.handle_snapshot_start(state.callback_state) do
       {:ok, updated_callback_state} ->
-        Logger.info("handle_replication_start callback succeeded")
+        Logger.info("handle_snapshot_start callback succeeded")
         # Create replica parser (handles both RDB and command streaming)
 
         replica_parser = Parser.create()
@@ -1101,7 +1094,7 @@ defmodule Vdr.RedisStream.Replica do
         {:ok, new_state}
 
       {:error, reason} ->
-        {:error, {:handle_replication_start_failed, reason}}
+        {:error, {:handle_snapshot_start_failed, reason}}
     end
   end
 
@@ -1155,7 +1148,7 @@ defmodule Vdr.RedisStream.Replica do
 
       {:error, reason} ->
         Logger.error(
-          "Replica parser error: #{inspect(reason)}, parser_state: #{inspect(Vdr.RedisStream.Nif.replica_state(state.replica_parser))}"
+          "Replica parser error: #{inspect(reason)}, parser_state: #{inspect(Vdr.Redis.Nif.replica_state(state.replica_parser))}"
         )
 
         {:reconnect, {:parse_failed, reason}, state}
@@ -1252,9 +1245,9 @@ defmodule Vdr.RedisStream.Replica do
 
   # Called once the snapshot is fully applied, before any live command.
   defp start_streaming(state) do
-    case state.callback_module.handle_streaming_start(state.callback_state) do
+    case state.callback_module.handle_snapshot_end(state.callback_state) do
       {:ok, callback_state} ->
-        Logger.info("handle_streaming_start callback succeeded")
+        Logger.info("handle_snapshot_end callback succeeded")
 
         {:ok,
          %{
@@ -1265,8 +1258,8 @@ defmodule Vdr.RedisStream.Replica do
          }}
 
       {:error, reason} ->
-        Logger.error("handle_streaming_start callback failed: #{inspect(reason)}")
-        {:error, {:handle_streaming_start_failed, reason}}
+        Logger.error("handle_snapshot_end callback failed: #{inspect(reason)}")
+        {:error, {:handle_snapshot_end_failed, reason}}
     end
   end
 
@@ -1275,7 +1268,7 @@ defmodule Vdr.RedisStream.Replica do
   defp process_commands(commands, state) do
     replica_commands =
       for {db, command, raw_command, affected_keys} <- commands do
-        %Vdr.RedisStream.ReplicaCommand{
+        %Vdr.Redis.ReplicaCommand{
           db: db,
           command: command,
           raw_command: raw_command,

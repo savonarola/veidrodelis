@@ -12,7 +12,7 @@ defmodule Vdr.WatchEvent do
 
     ## Fields
 
-      * `command` - The Redis command struct that modified the key (from `Vdr.RedisStream.Command`)
+      * `command` - The storage command tuple that modified the key
       * `db` - The database number where the modification occurred
 
     ## Example

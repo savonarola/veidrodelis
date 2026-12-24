@@ -1,12 +1,7 @@
-defmodule Vdr.RedisStream.Callback do
-  @moduledoc """
-  Callback module for the Redis stream replica.
+defmodule Vdr.Redis.Callback do
+  @moduledoc false
 
-  You may implement this callback module to make your own handling of commands
-  replicated from a Redis/Valkey instance.
-  """
-
-  alias Vdr.RedisStream.ReplicaCommand
+  alias Vdr.Redis.ReplicaCommand
 
   @typedoc """
   The state of the callback module.
@@ -33,17 +28,11 @@ defmodule Vdr.RedisStream.Callback do
   """
   @callback init(opts()) :: {:ok, state()} | {:error, term()}
 
-  @doc """
-  Called when the replica has established a connection to the Redis
-  and is about to start replicating.
-  """
-  @callback handle_replication_start(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Called before the first batch of a full Redis snapshot."
+  @callback handle_snapshot_start(state()) :: {:ok, state()} | {:error, term()}
 
-  @doc """
-  Called when the replica has read and handle the RDB snapshot from the Redis
-  and starts to stream online commands.
-  """
-  @callback handle_streaming_start(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Called after the snapshot and before the first live command."
+  @callback handle_snapshot_end(state()) :: {:ok, state()} | {:error, term()}
 
   @doc """
   Called when the replica has received and handled a batch of commands from the Redis.
@@ -54,7 +43,7 @@ defmodule Vdr.RedisStream.Callback do
   For example, if the RDB snapshot contains a list of ["a", "b", "c"] under "l" in database 0,
   it will be passed as RPUSH command to the callback:
   ```elixir
-  %Vdr.RedisStream.ReplicaCommand{
+  %Vdr.Redis.ReplicaCommand{
     db: 0,
     command: {:rpush, "l", ["a", "b", "c"]},
     ...
@@ -68,7 +57,7 @@ defmodule Vdr.RedisStream.Callback do
               {:ok, state()} | {:error, term()} | {:resync, term(), state()}
 
   @doc """
-  Handles `&Vdr.RedisStream.Replica.call/2` calls.
+  Handles `&Vdr.Redis.Replica.call/2` calls.
   """
   @callback handle_call(state(), message()) ::
               {:reply, reply(), state()} | {:noreply, state()} | {:error, term()}
@@ -81,7 +70,7 @@ defmodule Vdr.RedisStream.Callback do
               {:noreply, state()} | {:error, term()}
 
   @doc """
-  Called when the replica is about to shutdown (in `&Vdr.RedisStream.Replica.terminate/2`).
+  Called when the replica is about to shutdown (in `&Vdr.Redis.Replica.terminate/2`).
   """
   @callback handle_destroy(state()) :: :ok | {:error, term()}
 end

@@ -3,7 +3,7 @@ defmodule Veidrodelis.ReplicaReconnectionTest do
 
   @moduletag :slow
 
-  alias Vdr.RedisStream.Replica
+  alias Vdr.Redis.Replica
   alias Veidrodelis.Test.Toxiproxy
   use CommandMatchers
 
@@ -11,20 +11,20 @@ defmodule Veidrodelis.ReplicaReconnectionTest do
 
   # Callback module that collects all commands
   defmodule CollectorCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts) do
       {:ok, %{}}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, replica_commands) do
       # Add commands to the list with timestamp
       commands = Map.get(state, :commands, [])
 
       new_commands =
-        Enum.reduce(replica_commands, commands, fn %Vdr.RedisStream.ReplicaCommand{
+        Enum.reduce(replica_commands, commands, fn %Vdr.Redis.ReplicaCommand{
                                                      db: db,
                                                      command: command
                                                    },
@@ -37,30 +37,30 @@ defmodule Veidrodelis.ReplicaReconnectionTest do
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_start(state) do
       # Mark that replication has started
       replication_starts = Map.get(state, :replication_starts, 0)
       new_state = Map.put(state, :replication_starts, replication_starts + 1)
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_end(state) do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message) do
       {:reply, :ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message) do
       {:noreply, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state) do
       :ok
     end

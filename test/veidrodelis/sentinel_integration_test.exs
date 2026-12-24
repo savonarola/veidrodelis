@@ -6,7 +6,7 @@ defmodule Vdr.SentinelIntegrationTest do
   @moduletag :sentinel
   @moduletag :slow
 
-  alias Vdr.RedisStream.Replica
+  alias Vdr.Redis.Replica
 
   @sentinel_host "localhost"
   @sentinel_ports [27379, 27380, 27381]
@@ -15,43 +15,43 @@ defmodule Vdr.SentinelIntegrationTest do
   @primary_port 16390
 
   defmodule CollectorCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts), do: {:ok, %{commands: [], replication_starts: 0, streaming_starts: 0}}
 
-    @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_start(state) do
       new_state = Map.update!(state, :replication_starts, &(&1 + 1))
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    @impl Vdr.Redis.Callback
+    def handle_snapshot_end(state) do
       new_state = Map.update!(state, :streaming_starts, &(&1 + 1))
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, commands) do
       new_state = Map.update!(state, :commands, &(commands ++ &1))
       {:ok, new_state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, {:get_test_state}), do: {:reply, {:ok, state}, state}
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message), do: {:reply, :ok, state}
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message), do: {:noreply, state}
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state), do: :ok
 
     def get_state(pid) do
-      Vdr.RedisStream.Replica.call(pid, {:get_test_state})
+      Vdr.Redis.Replica.call(pid, {:get_test_state})
     end
   end
 
@@ -112,7 +112,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{
+                 %Vdr.Redis.ReplicaCommand{
                    command: {:set, "streaming_key", "streaming_value"}
                  },
                  state.commands
@@ -193,12 +193,12 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "stream1", "value1"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "stream1", "value1"}},
                  state.commands
                )
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "stream2", "value2"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "stream2", "value2"}},
                  state.commands
                )
       end
@@ -245,7 +245,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "pre_replica_failure", "test"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "pre_replica_failure", "test"}},
                  state.commands
                )
       end
@@ -282,7 +282,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{
+                 %Vdr.Redis.ReplicaCommand{
                    command: {:set, "after_replica_failure", "value2"}
                  },
                  state.commands
@@ -300,7 +300,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{
+                 %Vdr.Redis.ReplicaCommand{
                    command: {:set, "final_replica_test", "success"}
                  },
                  state.commands
@@ -349,7 +349,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "pre_failover", "test"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "pre_failover", "test"}},
                  state.commands
                )
       end
@@ -458,7 +458,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "after_failover", "value2"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "after_failover", "value2"}},
                  state.commands
                )
       end
@@ -470,7 +470,7 @@ defmodule Vdr.SentinelIntegrationTest do
         assert {:ok, state} = CollectorCallback.get_state(replica)
 
         assert command_in_list(
-                 %Vdr.RedisStream.ReplicaCommand{command: {:set, "final_test", "success"}},
+                 %Vdr.Redis.ReplicaCommand{command: {:set, "final_test", "success"}},
                  state.commands
                )
       end

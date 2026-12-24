@@ -417,7 +417,7 @@ impl StorageInner {
         let index = (offset / 8) as usize;
         let old = self
             .get(db, key)?
-            .and_then(|bytes| bytes.as_slice().get(index).copied())
+            .and_then(|bytes| bytes.get(index).copied())
             .unwrap_or(0);
         let mask = 1 << (7 - offset % 8);
         let byte = match bit {

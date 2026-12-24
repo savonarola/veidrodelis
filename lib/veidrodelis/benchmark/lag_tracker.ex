@@ -1,4 +1,5 @@
 defmodule Vdr.Benchmark.LagTracker do
+  @compile {:no_warn_undefined, Redix}
   @moduledoc false
 
   # Tracks replication lag by monitoring timestamp markers in the data stream.
@@ -10,7 +11,7 @@ defmodule Vdr.Benchmark.LagTracker do
 
   use GenServer
 
-  alias Vdr.RedisStream.CommandFilter
+  alias Vdr.Redis.CommandFilter
 
   require Logger
 

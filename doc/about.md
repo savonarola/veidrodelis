@@ -2,7 +2,7 @@
 
 Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
 
-Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. If several VMs need a local copy of data stored in Valkey, start a replica in each VM with `Veidrodelis.start_link/1`. Both use the same read functions.
+Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. To follow Redis, Valkey, Kafka, MQTT or PostgreSQL, start a projection in each VM with `Veidrodelis.start_link/1`. All stores use the same read functions. See [Local projections](projections.md) for examples and recovery rules.
 
 Veidrodelis works best with many readers and a few producers that can batch writes. Prefer ETS when most operations access independent keys or each write needs a fast synchronous reply. See the [benchmarks](benchmarks.md) for examples of both workloads.
 
@@ -58,7 +58,7 @@ Separate submissions can become visible in separate commits. Use `V.write_tx_asy
 
 The first pending write starts a timer. `commit_interval` defaults to 1 ms. Set it to `0` to schedule a commit immediately. Scheduling and lock waits can extend the delay. The queue triggers a commit at 4,096 commands. When the next request does not fit, submission waits for space. A larger transaction runs alone. A script counts as one command regardless of how much work it performs.
 
-## Replication
+## Redis and Valkey replication
 
 ### When to use Veidrodelis
 
@@ -103,7 +103,7 @@ Each connection counts as a replica for `WAIT` and `min-replicas-to-write`. Ackn
 
 ```elixir
 # On node A
-{:ok, vdr} = Veidrodelis.start_link(id: :myid, host: "localhost", port: 6379)
+{:ok, vdr} = Veidrodelis.start_link(id: :myid, backend: {:redis, [host: "localhost", port: 6379]})
 
 # On node B, maybe different from node A or maybe the same
 {:ok, rdx} = Redix.start_link(host: "localhost", port: 6379)
@@ -124,11 +124,11 @@ Redix.stop(rdx)
 {:ok, vdr} =
   Veidrodelis.start_link(
     id: :myid,
-    sentinel: [
+    backend: {:redis, [sentinel: [
       sentinels: [[host: "sentinel1", port: 26379], [host: "sentinel2", port: 26379]],
       group: "mymaster",
       role: :primary
-    ]
+    ]]}
   )
 ```
 

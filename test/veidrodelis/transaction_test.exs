@@ -21,10 +21,10 @@ defmodule Veidrodelis.TransactionTest do
 
   describe "transactions" do
     test "stream metadata writes do not force a snapshot", %{redis: redis} do
-      {:ok, _} = Veidrodelis.start_link(id: @id, port: @redis_port)
+      {:ok, _} = Veidrodelis.start_link(id: @id, backend: {:redis, [port: @redis_port]})
 
       assert_within 5000 do
-        assert Veidrodelis.get_replication_state(@id) == :streaming
+        assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
       end
 
       :ok =
@@ -68,13 +68,13 @@ defmodule Veidrodelis.TransactionTest do
       {:ok, _} =
         Veidrodelis.start_link(
           id: @id,
-          port: @redis_port,
           reconnect_delay_ms: 10,
-          max_reconnect_delay_ms: 2000
+          max_reconnect_delay_ms: 2000,
+          backend: {:redis, [port: @redis_port]}
         )
 
       assert_within 5000 do
-        assert Veidrodelis.get_replication_state(@id) == :streaming
+        assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
       end
 
       :ok = Veidrodelis.watch(@id, 0, "restored", ref)
@@ -93,7 +93,7 @@ defmodule Veidrodelis.TransactionTest do
                         }},
                        1000
 
-        assert Veidrodelis.get_replication_state(@id) == :diverged
+        assert Veidrodelis.Redis.get_replication_state(@id) == :diverged
         assert_receive {^ref, %Vdr.WatchEvent.Init{}}, 5000
       end
     end
@@ -106,7 +106,13 @@ defmodule Veidrodelis.TransactionTest do
             lua_memory_limit: nil,
             lua_memory_limit: 1024 * 1024 - 1
           ] do
-        assert_raise ArgumentError, fn -> Veidrodelis.start_link([{key, value}, {:id, @id}]) end
+        assert_raise ArgumentError, fn ->
+          Veidrodelis.start_link(
+            if key in [:transaction_limit, :on_write_error],
+              do: [id: @id, backend: {:redis, [{key, value}]}],
+              else: [{key, value}, {:id, @id}, {:backend, {:redis, []}}]
+          )
+        end
       end
     end
 
@@ -127,7 +133,9 @@ defmodule Veidrodelis.TransactionTest do
 
     test "readers see both writes from each replicated Lua script together", %{redis: redis} do
       Redix.command!(redis, ~w(MSET left 0 right 0))
-      {:ok, _} = Veidrodelis.start_link(id: @id, host: @redis_host, port: @redis_port)
+
+      {:ok, _} =
+        Veidrodelis.start_link(id: @id, backend: {:redis, [host: @redis_host, port: @redis_port]})
 
       assert_within 5000 do
         assert {:ok, "0"} == Veidrodelis.get(@id, 0, "right")
@@ -153,10 +161,12 @@ defmodule Veidrodelis.TransactionTest do
     @tag capture_log: true
     test "an unsupported write requests a full resync", %{redis: redis} do
       Redix.command!(redis, ~w(RPUSH sort:input 3 1 2))
-      {:ok, _} = Veidrodelis.start_link(id: @id, host: @redis_host, port: @redis_port)
+
+      {:ok, _} =
+        Veidrodelis.start_link(id: @id, backend: {:redis, [host: @redis_host, port: @redis_port]})
 
       assert_within 5000 do
-        assert Veidrodelis.get_replication_state(@id) == :streaming
+        assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
       end
 
       Redix.command!(redis, ~w(SORT sort:input STORE sort:output))
@@ -187,13 +197,11 @@ defmodule Veidrodelis.TransactionTest do
       {:ok, _} =
         Veidrodelis.start_link(
           id: @id,
-          host: @redis_host,
-          port: @redis_port,
-          transaction_limit: 1
+          backend: {:redis, [host: @redis_host, port: @redis_port, transaction_limit: 1]}
         )
 
       assert_within 5000 do
-        assert Veidrodelis.get_replication_state(@id) == :streaming
+        assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
       end
 
       ref = make_ref()
@@ -220,7 +228,7 @@ defmodule Veidrodelis.TransactionTest do
       test "a rejected write uses the #{policy} policy", %{redis: redis} do
         Redix.command!(redis, ~w(SET value one))
 
-        filter = %Vdr.RedisStream.CommandFilter{
+        filter = %Vdr.Redis.CommandFilter{
           pre_handle: fn
             %{command: {:append, key, value}} = cmd ->
               {:ok, %{cmd | command: {:lpush, key, [value]}}}
@@ -233,14 +241,18 @@ defmodule Veidrodelis.TransactionTest do
         {:ok, _} =
           Veidrodelis.start_link(
             id: @id,
-            host: @redis_host,
-            port: @redis_port,
-            command_filter: filter,
-            on_write_error: unquote(policy)
+            backend:
+              {:redis,
+               [
+                 host: @redis_host,
+                 port: @redis_port,
+                 command_filter: filter,
+                 on_write_error: unquote(policy)
+               ]}
           )
 
         assert_within 5000 do
-          assert Veidrodelis.get_replication_state(@id) == :streaming
+          assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
         end
 
         ref = make_ref()
@@ -268,11 +280,11 @@ defmodule Veidrodelis.TransactionTest do
 
     @tag timeout: 15_000
     test "basic transaction with strings", %{redis: redis} do
-      opts = [id: @id, host: @redis_host, port: @redis_port]
+      opts = [id: @id, backend: {:redis, [host: @redis_host, port: @redis_port]}]
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        Veidrodelis.get_replication_state(vdr) == :streaming
+        Veidrodelis.Redis.get_replication_state(vdr) == :streaming
       end
 
       # Execute transaction
@@ -292,11 +304,11 @@ defmodule Veidrodelis.TransactionTest do
 
     @tag timeout: 15_000
     test "transaction with mixed data types", %{redis: redis} do
-      opts = [id: @id, host: @redis_host, port: @redis_port]
+      opts = [id: @id, backend: {:redis, [host: @redis_host, port: @redis_port]}]
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        Veidrodelis.get_replication_state(vdr) == :streaming
+        Veidrodelis.Redis.get_replication_state(vdr) == :streaming
       end
 
       # Execute transaction
