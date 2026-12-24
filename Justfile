@@ -13,7 +13,7 @@ test-all:
 fuzz:
     docker compose -f test/assets/docker-compose.yml --profile fuzz up -d valkey-fuzz valkey-9 redis-7.2 kafka mqtt postgres
     mix test test/veidrodelis/fuzz_test.exs --include slow --include fuzz
-    mix test test/veidrodelis/integration/projections_test.exs --only fuzz
+    mix test test/veidrodelis/integration/ --only fuzz
 
 compile:
     mix deps.get
