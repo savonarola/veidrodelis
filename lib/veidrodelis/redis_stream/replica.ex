@@ -11,7 +11,7 @@ defmodule Vdr.RedisStream.Replica do
   5. Receive and parse RDB snapshot
   6. Receive stream of commands
 
-  Replica is parametrized by a callback module that implements the `Vdr.RedisStream.Callback` behaviour.
+  The replica uses an internal callback to apply snapshots and live commands.
 
   This module is a part of public API to allow users to implement their own replication handlers.
   However, be aware that the RDB snapshot parser currently skips data entries that are not
@@ -35,13 +35,13 @@ defmodule Vdr.RedisStream.Replica do
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    def begin_rebuild(state) do
       Logger.info("Replication started")
       {:ok, state}
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    def declare_ready(state) do
       Logger.info("Command streaming started")
       {:ok, state}
     end
@@ -150,7 +150,7 @@ defmodule Vdr.RedisStream.Replica do
 
   ### Callback Options
 
-    * `:callback_module` - Module implementing `Vdr.RedisStream.Callback` (required)
+    * `:callback_module` - Internal replication callback module (required)
     * `:callback_opts` - Options for the callback module (required)
 
   ### Other Options
@@ -1063,8 +1063,8 @@ defmodule Vdr.RedisStream.Replica do
             end
 
           {:error, reason} ->
-            Logger.error("handle_replication_start callback failed: #{inspect(reason)}")
-            {:stop, {:handle_replication_start_failed, reason}, state}
+            Logger.error("PSYNC failed: #{inspect(reason)}")
+            {:stop, reason, state}
         end
     end
   end
@@ -1072,9 +1072,9 @@ defmodule Vdr.RedisStream.Replica do
   defp handle_psync_completed({:fullresync, replication_id, offset, state}) do
     Logger.info("PSYNC: FULLRESYNC #{replication_id} #{offset}")
 
-    case state.callback_module.handle_replication_start(state.callback_state) do
+    case state.callback_module.begin_rebuild(state.callback_state) do
       {:ok, updated_callback_state} ->
-        Logger.info("handle_replication_start callback succeeded")
+        Logger.info("begin_rebuild callback succeeded")
         # Create replica parser (handles both RDB and command streaming)
 
         replica_parser = Parser.create()
@@ -1094,7 +1094,7 @@ defmodule Vdr.RedisStream.Replica do
         {:ok, new_state}
 
       {:error, reason} ->
-        {:error, {:handle_replication_start_failed, reason}}
+        {:error, {:begin_rebuild_failed, reason}}
     end
   end
 
@@ -1245,9 +1245,9 @@ defmodule Vdr.RedisStream.Replica do
 
   # Called once the snapshot is fully applied, before any live command.
   defp start_streaming(state) do
-    case state.callback_module.handle_streaming_start(state.callback_state) do
+    case state.callback_module.declare_ready(state.callback_state) do
       {:ok, callback_state} ->
-        Logger.info("handle_streaming_start callback succeeded")
+        Logger.info("declare_ready callback succeeded")
 
         {:ok,
          %{
@@ -1258,8 +1258,8 @@ defmodule Vdr.RedisStream.Replica do
          }}
 
       {:error, reason} ->
-        Logger.error("handle_streaming_start callback failed: #{inspect(reason)}")
-        {:error, {:handle_streaming_start_failed, reason}}
+        Logger.error("declare_ready callback failed: #{inspect(reason)}")
+        {:error, {:declare_ready_failed, reason}}
     end
   end
 

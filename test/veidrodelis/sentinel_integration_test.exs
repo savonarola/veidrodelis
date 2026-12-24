@@ -21,13 +21,13 @@ defmodule Vdr.SentinelIntegrationTest do
     def init(_opts), do: {:ok, %{commands: [], replication_starts: 0, streaming_starts: 0}}
 
     @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    def begin_rebuild(state) do
       new_state = Map.update!(state, :replication_starts, &(&1 + 1))
       {:ok, new_state}
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    def declare_ready(state) do
       new_state = Map.update!(state, :streaming_starts, &(&1 + 1))
       {:ok, new_state}
     end

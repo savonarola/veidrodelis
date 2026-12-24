@@ -6,9 +6,9 @@ defmodule Veidrodelis.ReadHandleTest do
   alias Veidrodelis, as: V
 
   defp snapshot(state, value) do
-    {:ok, loading} = TSProj.handle_replication_start(state)
+    {:ok, loading} = TSProj.begin_rebuild(state)
     fill(loading.new_ts_storage, value)
-    {:ok, ready} = TSProj.handle_streaming_start(loading)
+    {:ok, ready} = TSProj.declare_ready(loading)
     ready
   end
 
@@ -24,10 +24,10 @@ defmodule Veidrodelis.ReadHandleTest do
     {:ok, handle} = V.handle(id)
     assert {:error, :not_ready} = V.get(handle, 3, "k")
     state = snapshot(state, "old")
-    {:ok, loading} = TSProj.handle_replication_start(state)
+    {:ok, loading} = TSProj.begin_rebuild(state)
     fill(loading.new_ts_storage, "new")
     assert {:ok, "old"} = V.get(handle, 3, "k")
-    {:ok, state} = TSProj.handle_streaming_start(loading)
+    {:ok, state} = TSProj.declare_ready(loading)
     assert {:ok, "new"} = V.get(handle, 3, "k")
 
     cmd = %{db: 3, command: {:set, "k", "unexpected"}}

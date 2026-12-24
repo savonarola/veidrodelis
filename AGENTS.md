@@ -121,7 +121,7 @@ Veidrodelis API → Registry Lookup →
 - SSL/TLS support
 - Periodic REPLCONF ACK
 - State machine: init → auth → ping → replconf → psync → replication
-- Callbacks: `init`, `handle_replication_start`, `handle_streaming_start`, `handle_commands`, `handle_call`, `handle_info`, `handle_destroy`
+- Callbacks: `init`, `begin_rebuild`, `declare_ready`, `handle_commands`, `handle_call`, `handle_info`, `handle_destroy`
 
 **Vdr.RedisStream.Parser - Rust-based Parser ([lib/veidrodelis/redis_stream/parser.ex](lib/veidrodelis/redis_stream/parser.ex))**
 - Rust NIF wrapper for streaming parser

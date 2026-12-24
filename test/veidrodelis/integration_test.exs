@@ -38,12 +38,12 @@ defmodule Veidrodelis.IntegrationTest do
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    def begin_rebuild(state) do
       {:ok, state}
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    def declare_ready(state) do
       {:ok, state}
     end
 

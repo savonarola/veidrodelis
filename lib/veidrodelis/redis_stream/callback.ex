@@ -1,10 +1,5 @@
 defmodule Vdr.RedisStream.Callback do
-  @moduledoc """
-  Callback module for the Redis stream replica.
-
-  You may implement this callback module to make your own handling of commands
-  replicated from a Redis/Valkey instance.
-  """
+  @moduledoc false
 
   alias Vdr.RedisStream.ReplicaCommand
 
@@ -33,17 +28,11 @@ defmodule Vdr.RedisStream.Callback do
   """
   @callback init(opts()) :: {:ok, state()} | {:error, term()}
 
-  @doc """
-  Called when the replica has established a connection to the Redis
-  and is about to start replicating.
-  """
-  @callback handle_replication_start(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Prepare a replacement projection before applying a full snapshot."
+  @callback begin_rebuild(state()) :: {:ok, state()} | {:error, term()}
 
-  @doc """
-  Called when the replica has read and handle the RDB snapshot from the Redis
-  and starts to stream online commands.
-  """
-  @callback handle_streaming_start(state()) :: {:ok, state()} | {:error, term()}
+  @doc "Make the completed snapshot readable before applying live commands."
+  @callback declare_ready(state()) :: {:ok, state()} | {:error, term()}
 
   @doc """
   Called when the replica has received and handled a batch of commands from the Redis.

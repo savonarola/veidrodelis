@@ -38,7 +38,7 @@ defmodule Veidrodelis.ReplicaReconnectionTest do
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_replication_start(state) do
+    def begin_rebuild(state) do
       # Mark that replication has started
       replication_starts = Map.get(state, :replication_starts, 0)
       new_state = Map.put(state, :replication_starts, replication_starts + 1)
@@ -46,7 +46,7 @@ defmodule Veidrodelis.ReplicaReconnectionTest do
     end
 
     @impl Vdr.RedisStream.Callback
-    def handle_streaming_start(state) do
+    def declare_ready(state) do
       {:ok, state}
     end
 

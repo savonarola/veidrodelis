@@ -115,17 +115,12 @@ defmodule Vdr.TSProj do
     })
   end
 
-  @impl Vdr.RedisStream.Callback
-  def handle_replication_start(state), do: begin_rebuild(state)
-
-  @impl Vdr.RedisStream.Callback
-  def handle_streaming_start(state), do: declare_ready(state)
-
   @doc "Return the readiness of the store receiving writes."
   def build_status(%{new_ts_storage: nil, ready: true}), do: :ready
   def build_status(_), do: :initializing
 
   @doc "Switch readers to the completed store and notify watchers once."
+  @impl Vdr.RedisStream.Callback
   def declare_ready(%{new_ts_storage: nil, ready: true} = state), do: {:ok, state}
 
   def declare_ready(%{new_ts_storage: store} = state) when not is_nil(store) do
@@ -330,6 +325,7 @@ defmodule Vdr.TSProj do
   end
 
   @doc "Create an empty replacement store while retaining the current store for readers."
+  @impl Vdr.RedisStream.Callback
   def begin_rebuild(%__MODULE__{} = state) do
     # Create new_ts_storage for incoming RDB data
     # Keep current ts_storage for serving reads during RDB transfer

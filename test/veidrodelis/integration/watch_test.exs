@@ -281,14 +281,14 @@ defmodule Veidrodelis.Integration.WatchTest do
       :ok = Veidrodelis.watch(:watch_init_test, 0, "init:key", ref)
 
       # If we were already streaming when we subscribed, we should have
-      # received Init during handle_streaming_start callback execution.
+      # received Init during declare_ready callback execution.
       # If we subscribed during RDB/PSYNC, we'll receive Init when streaming starts.
       # Either way, an Init message should be sent.
 
       # Note: Due to timing, if streaming already started before our watch call,
       # the Init message was already sent to an empty watcher list, so we won't
       # receive it. This is expected behavior. The Init message is sent to watchers
-      # that exist when handle_streaming_start is called.
+      # that exist when declare_ready is called.
 
       # To make this test reliable, we just skip it if we're already streaming
       case current_state do
