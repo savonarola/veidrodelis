@@ -26,7 +26,7 @@ defmodule Veidrodelis.Redis do
   @moduledoc "Redis and Valkey replication diagnostics. Pass the replica ID or PID."
   @doc "Return the current handshake, snapshot or streaming phase."
   @spec get_replication_state(term()) ::
-          Vdr.RedisStream.Replica.replica_state() | {:error, :wrong_backend}
+          Vdr.Redis.Replica.replica_state() | {:error, :wrong_backend}
   def get_replication_state(id), do: query(id, :get_replication_state)
 
   @doc "Return the actual endpoint, including the server selected by Sentinel."

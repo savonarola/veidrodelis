@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.ParserTest do
+defmodule Vdr.Redis.ParserTest do
   use ExUnit.Case, async: true
 
   @moduledoc """
@@ -9,15 +9,15 @@ defmodule Vdr.RedisStream.ParserTest do
   describe "NIF loading" do
     test "replica_create/0 is available and callable" do
       # Should not raise nif_not_loaded error
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
       assert is_reference(parser)
     end
 
     test "replica_data/2 is available and callable" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed empty data - should succeed without raising nif_not_loaded error
-      result = Vdr.RedisStream.Parser.data(parser, <<>>)
+      result = Vdr.Redis.Parser.data(parser, <<>>)
 
       # Should return {:ok, commands, parser, flags}
       assert match?({:ok, _, _, _}, result)
@@ -26,22 +26,22 @@ defmodule Vdr.RedisStream.ParserTest do
 
   describe "basic functionality" do
     test "recognizes mixed-case transaction boundaries and preserves raw names" do
-      parser = Vdr.RedisStream.Parser.create(rdb: false)
+      parser = Vdr.Redis.Parser.create(rdb: false)
       stream = "*1\r\n$5\r\nMulti\r\n*1\r\n$4\r\nexec\r\n"
 
       assert {:ok, [{0, {:multi}, ["Multi"], []}, {0, {:exec}, ["exec"], []}], _, _} =
-               Vdr.RedisStream.Parser.data(parser, stream)
+               Vdr.Redis.Parser.data(parser, stream)
     end
 
     test "create returns a parser reference" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
       assert is_reference(parser)
     end
 
     test "data returns expected tuple format" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
-      result = Vdr.RedisStream.Parser.data(parser, <<>>)
+      result = Vdr.Redis.Parser.data(parser, <<>>)
 
       # Result should be one of:
       # - {:ok, commands, new_parser, flags} - more data needed
@@ -60,10 +60,10 @@ defmodule Vdr.RedisStream.ParserTest do
     end
 
     test "feeding data to WaitingRdb state returns empty list" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # In the scaffolded version, WaitingRdb state returns empty list
-      result = Vdr.RedisStream.Parser.data(parser, <<>>)
+      result = Vdr.Redis.Parser.data(parser, <<>>)
 
       case result do
         {:ok, commands, _parser, _flags} ->
@@ -76,12 +76,12 @@ defmodule Vdr.RedisStream.ParserTest do
 
     test "parser ownership check - different process cannot use parser" do
       # Create parser in parent process
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Try to use it in a different process
       task =
         Task.async(fn ->
-          Vdr.RedisStream.Parser.data(parser, <<>>)
+          Vdr.Redis.Parser.data(parser, <<>>)
         end)
 
       result = Task.await(task)
@@ -91,10 +91,10 @@ defmodule Vdr.RedisStream.ParserTest do
     end
 
     test "feeding data returns commands in correct format" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # The scaffolded parser might return dummy commands
-      result = Vdr.RedisStream.Parser.data(parser, <<>>)
+      result = Vdr.Redis.Parser.data(parser, <<>>)
 
       case result do
         {:ok, commands, _, _flags} when is_list(commands) ->
@@ -115,11 +115,11 @@ defmodule Vdr.RedisStream.ParserTest do
 
   describe "command conversion" do
     test "converts SET commands correctly" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # In ReadingRdb state, the scaffolded parser returns a dummy SET command
       # We'll test this by examining any commands returned
-      case Vdr.RedisStream.Parser.data(parser, <<>>) do
+      case Vdr.Redis.Parser.data(parser, <<>>) do
         {:ok, [_ | _] = commands, _, _flags} ->
           # Check if any SET commands were returned
           set_commands =
@@ -147,17 +147,17 @@ defmodule Vdr.RedisStream.ParserTest do
 
       # This should either raise or return an error
       assert_raise ArgumentError, fn ->
-        Vdr.RedisStream.Parser.data(invalid_parser, <<>>)
+        Vdr.Redis.Parser.data(invalid_parser, <<>>)
       end
     end
 
     test "handles non-binary data" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Should raise on non-binary input (charlist is not binary)
       # The guard clause causes FunctionClauseError
       assert_raise FunctionClauseError, fn ->
-        Vdr.RedisStream.Parser.data(parser, ~c"charlist")
+        Vdr.Redis.Parser.data(parser, ~c"charlist")
       end
     end
   end

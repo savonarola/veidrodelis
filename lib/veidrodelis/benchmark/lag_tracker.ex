@@ -11,7 +11,7 @@ defmodule Vdr.Benchmark.LagTracker do
 
   use GenServer
 
-  alias Vdr.RedisStream.CommandFilter
+  alias Vdr.Redis.CommandFilter
 
   require Logger
 

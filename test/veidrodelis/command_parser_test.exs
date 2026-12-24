@@ -1,7 +1,7 @@
-defmodule Vdr.RedisStream.CommandParserTest do
+defmodule Vdr.Redis.CommandParserTest do
   use ExUnit.Case, async: true
 
-  alias Vdr.RedisStream.CommandParser
+  alias Vdr.Redis.CommandParser
 
   describe "parse/1" do
     test "SET command" do

@@ -228,7 +228,7 @@ defmodule Veidrodelis.TransactionTest do
       test "a rejected write uses the #{policy} policy", %{redis: redis} do
         Redix.command!(redis, ~w(SET value one))
 
-        filter = %Vdr.RedisStream.CommandFilter{
+        filter = %Vdr.Redis.CommandFilter{
           pre_handle: fn
             %{command: {:append, key, value}} = cmd ->
               {:ok, %{cmd | command: {:lpush, key, [value]}}}

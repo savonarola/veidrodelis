@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.Replica do
+defmodule Vdr.Redis.Replica do
   @moduledoc """
   Redis replication client that connects to a Redis and receives
   replication stream via PSYNC.
@@ -26,27 +26,27 @@ defmodule Vdr.RedisStream.Replica do
 
   ```elixir
   defmodule LoggingCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
     require Logger
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def init(_opts) do
       {:ok, %{}}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_snapshot_start(state) do
       Logger.info("Replication started")
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_snapshot_end(state) do
       Logger.info("Command streaming started")
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_commands(state, replica_commands) do
       # Log each command as it arrives
       Enum.each(replica_commands, fn cmd ->
@@ -56,17 +56,17 @@ defmodule Vdr.RedisStream.Replica do
       {:ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_call(state, _message) do
       {:reply, :ok, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_info(state, _message) do
       {:noreply, state}
     end
 
-    @impl Vdr.RedisStream.Callback
+    @impl Vdr.Redis.Callback
     def handle_destroy(_state) do
       Logger.info("Replica shutting down")
       :ok
@@ -74,7 +74,7 @@ defmodule Vdr.RedisStream.Replica do
   end
 
   # Start the logging replica
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(
+  {:ok, replica} = Vdr.Redis.Replica.start_link(
     host: "localhost",
     port: 6379,
     callback_module: LoggingCallback,
@@ -87,8 +87,8 @@ defmodule Vdr.RedisStream.Replica do
   use GenServer
   require Logger
 
-  alias Vdr.RedisStream.Parser
-  alias Vdr.RedisStream.CommandFilter
+  alias Vdr.Redis.Parser
+  alias Vdr.Redis.CommandFilter
 
   @default_port 6379
   @default_timeout 5000
@@ -203,7 +203,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   With ACL authentication
@@ -216,7 +216,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   ### Sentinel Connection
@@ -240,7 +240,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   Connect to replica via sentinel
@@ -259,7 +259,7 @@ defmodule Vdr.RedisStream.Replica do
     callback_module: MyCallback,
     callback_opts: %{}
   ]
-  {:ok, replica} = Vdr.RedisStream.Replica.start_link(opts)
+  {:ok, replica} = Vdr.Redis.Replica.start_link(opts)
   ```
 
   ## Returns
@@ -637,7 +637,7 @@ defmodule Vdr.RedisStream.Replica do
   defp replication_state(state) do
     if state.state == :replication && state.replica_parser do
       # Query the actual replication parser's state
-      case Vdr.RedisStream.Nif.replica_state(state.replica_parser) do
+      case Vdr.Redis.Nif.replica_state(state.replica_parser) do
         :streaming -> :streaming
         :reading_rdb -> :rdb_transfer
         :waiting_rdb -> :rdb_transfer
@@ -730,7 +730,7 @@ defmodule Vdr.RedisStream.Replica do
     group = state.sentinel[:group]
     Logger.info("Starting sentinel discovery for group: #{group}")
 
-    case Vdr.RedisStream.SentinelConnector.discover_server(state.sentinel) do
+    case Vdr.Redis.SentinelConnector.discover_server(state.sentinel) do
       {:ok, {host, port}} ->
         Logger.info("Sentinel discovered server at #{host}:#{port}")
         state = %{state | discovered_host: host, discovered_port: port}
@@ -1148,7 +1148,7 @@ defmodule Vdr.RedisStream.Replica do
 
       {:error, reason} ->
         Logger.error(
-          "Replica parser error: #{inspect(reason)}, parser_state: #{inspect(Vdr.RedisStream.Nif.replica_state(state.replica_parser))}"
+          "Replica parser error: #{inspect(reason)}, parser_state: #{inspect(Vdr.Redis.Nif.replica_state(state.replica_parser))}"
         )
 
         {:reconnect, {:parse_failed, reason}, state}
@@ -1268,7 +1268,7 @@ defmodule Vdr.RedisStream.Replica do
   defp process_commands(commands, state) do
     replica_commands =
       for {db, command, raw_command, affected_keys} <- commands do
-        %Vdr.RedisStream.ReplicaCommand{
+        %Vdr.Redis.ReplicaCommand{
           db: db,
           command: command,
           raw_command: raw_command,

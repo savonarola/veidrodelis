@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.Nif do
+defmodule Vdr.Redis.Nif do
   @moduledoc false
 
   use Rustler,

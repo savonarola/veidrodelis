@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.ParserIntegrationTest do
+defmodule Vdr.Redis.ParserIntegrationTest do
   use ExUnit.Case, async: true
 
   @moduledoc """
@@ -8,36 +8,36 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
   describe "simple RESP parsing" do
     test "parses a single SET command in streaming mode" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed minimal RDB first to get into streaming mode
       rdb_data = build_minimal_rdb()
       rdb_header = "$#{byte_size(rdb_data)}\r\n"
-      {:ok, _, parser, _flags} = Vdr.RedisStream.Parser.data(parser, rdb_header <> rdb_data)
+      {:ok, _, parser, _flags} = Vdr.Redis.Parser.data(parser, rdb_header <> rdb_data)
 
       # Single SET command
       cmd = "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n"
-      {:ok, commands, _parser, _flags} = Vdr.RedisStream.Parser.data(parser, cmd)
+      {:ok, commands, _parser, _flags} = Vdr.Redis.Parser.data(parser, cmd)
 
       assert length(commands) == 1
       assert match?([{0, {:set, "key1", "value1"}, _raw, _affected_keys}], commands)
     end
 
     test "parses two SET commands in streaming mode" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed minimal RDB first
       rdb_data = build_minimal_rdb()
 
       {:ok, _, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
+        Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
 
       # Two SET commands
       cmds =
         "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n" <>
           "*3\r\n$3\r\nSET\r\n$4\r\nkey2\r\n$6\r\nvalue2\r\n"
 
-      {:ok, commands, _parser, _flags} = Vdr.RedisStream.Parser.data(parser, cmds)
+      {:ok, commands, _parser, _flags} = Vdr.Redis.Parser.data(parser, cmds)
 
       assert length(commands) == 2
 
@@ -48,18 +48,18 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "parses RPUSH command in streaming mode" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed minimal RDB first
       rdb_data = build_minimal_rdb()
 
       {:ok, _, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
+        Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
 
       # RPUSH with 2 values: *4\r\n$6\r\nRPUSH\r\n$7\r\nmylist\r\n$5\r\nitem1\r\n$5\r\nitem2\r\n
       cmd = "*4\r\n$5\r\nRPUSH\r\n$6\r\nmylist\r\n$5\r\nitem1\r\n$5\r\nitem2\r\n"
 
-      {:ok, commands, _parser, _flags} = Vdr.RedisStream.Parser.data(parser, cmd)
+      {:ok, commands, _parser, _flags} = Vdr.Redis.Parser.data(parser, cmd)
 
       assert length(commands) == 1
 
@@ -84,11 +84,11 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
       for split <- 0..byte_size(all) do
         <<first::binary-size(split), last::binary>> = all
-        parser = Vdr.RedisStream.Parser.create()
+        parser = Vdr.Redis.Parser.create()
 
         batches =
           for chunk <- [first, last] do
-            {:ok, commands, ^parser, flags} = Vdr.RedisStream.Parser.data(parser, chunk)
+            {:ok, commands, ^parser, flags} = Vdr.Redis.Parser.data(parser, chunk)
             {snapshot, stream} = Enum.split(commands, flags.snapshot_commands)
             {snapshot, stream, flags}
           end
@@ -108,27 +108,27 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
     test "rejects a snapshot whose declared end does not match EOF and checksum" do
       for rdb <- ["REDIS0012" <> <<255, 0>>, build_minimal_rdb() <> <<0>>] do
-        parser = Vdr.RedisStream.Parser.create()
-        assert {:error, _} = Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
+        parser = Vdr.Redis.Parser.create()
+        assert {:error, _} = Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
       end
     end
 
     test "raises on commands that CommandParser cannot interpret" do
-      parser = Vdr.RedisStream.Parser.create(rdb: false)
+      parser = Vdr.Redis.Parser.create(rdb: false)
 
       assert_raise ArgumentError, fn ->
-        Vdr.RedisStream.Parser.data(parser, resp(["INCRBY", "counter", "NaN"]))
+        Vdr.Redis.Parser.data(parser, resp(["INCRBY", "counter", "NaN"]))
       end
     end
 
     test "checks a nonzero CRC even when its trailer is split" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       assert {:ok, [], ^parser, _} =
-               Vdr.RedisStream.Parser.data(parser, "$18\r\nREDIS0012" <> <<255, 1, 0, 0, 0>>)
+               Vdr.Redis.Parser.data(parser, "$18\r\nREDIS0012" <> <<255, 1, 0, 0, 0>>)
 
       assert {:error, "invalid_rdb_checksum"} =
-               Vdr.RedisStream.Parser.data(parser, <<0, 0, 0, 0>>)
+               Vdr.Redis.Parser.data(parser, <<0, 0, 0, 0>>)
     end
 
     test "decodes ordinary collections and mixed plain and packed quicklist nodes" do
@@ -154,10 +154,10 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       ]
 
       rdb = IO.iodata_to_binary(["REDIS0012", objects, <<255, 0::64>>])
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       {:ok, commands, ^parser, _} =
-        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
+        Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb)}\r\n" <> rdb)
 
       assert Enum.map(commands, &elem(&1, 2)) == [
                ["RPUSH", "list", "one", "two"],
@@ -172,22 +172,22 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
             ["replconf", "getack"],
             ["REPLCONF", "GETACK", "*", "extra"]
           ] do
-        parser = Vdr.RedisStream.Parser.create(rdb: false)
+        parser = Vdr.Redis.Parser.create(rdb: false)
 
         assert {:ok, [], ^parser, %{replconf_getack: true}} =
-                 Vdr.RedisStream.Parser.data(parser, resp(frame))
+                 Vdr.Redis.Parser.data(parser, resp(frame))
       end
     end
 
     test "rejects malformed RESP terminators and invalid database selections" do
       for frame <- ["*1\r\n$4\r\nPINGxx", "*2\r\n$6\r\nSELECT\r\n$1\r\nx\r\n"] do
-        parser = Vdr.RedisStream.Parser.create(rdb: false)
-        assert {:error, _} = Vdr.RedisStream.Parser.data(parser, frame)
+        parser = Vdr.Redis.Parser.create(rdb: false)
+        assert {:error, _} = Vdr.Redis.Parser.data(parser, frame)
       end
     end
 
     test "parses RDB bulk string header and transitions to reading state" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Simulate PSYNC response followed by RDB bulk string header
       # $88\r\n (88 bytes of RDB data to follow)
@@ -199,7 +199,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       rdb_header = "$#{byte_size(rdb_data)}\r\n"
 
       # Feed header
-      {:ok, commands1, parser, _flags} = Vdr.RedisStream.Parser.data(parser, rdb_header)
+      {:ok, commands1, parser, _flags} = Vdr.Redis.Parser.data(parser, rdb_header)
       # Should return empty - just parsed header
       assert commands1 == []
 
@@ -218,7 +218,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
       {final_parser, all_commands} =
         Enum.reduce(chunks, {parser, []}, fn chunk, {p, cmds} ->
-          {:ok, new_cmds, new_parser, _flags} = Vdr.RedisStream.Parser.data(p, chunk)
+          {:ok, new_cmds, new_parser, _flags} = Vdr.Redis.Parser.data(p, chunk)
           {new_parser, cmds ++ new_cmds}
         end)
 
@@ -230,7 +230,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "parses RDB with data and then command stream" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Build an RDB file with actual data
       rdb_data = build_rdb_with_data()
@@ -238,7 +238,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
 
       # Feed RDB
       {:ok, commands1, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, rdb_header <> rdb_data)
+        Vdr.Redis.Parser.data(parser, rdb_header <> rdb_data)
 
       # Should have parsed commands from RDB
       assert length(commands1) > 0
@@ -255,7 +255,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       # Now feed streaming commands
       # *3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n
       resp_cmd = "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n"
-      {:ok, commands2, parser, _flags} = Vdr.RedisStream.Parser.data(parser, resp_cmd)
+      {:ok, commands2, parser, _flags} = Vdr.Redis.Parser.data(parser, resp_cmd)
 
       # Should have parsed the SET command from stream
       assert length(commands2) == 1
@@ -265,25 +265,25 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "handles leading newlines before RDB header" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Redis sends \n while preparing RDB
       rdb = build_minimal_rdb()
       data = "\n\n\n$#{byte_size(rdb)}\r\n" <> rdb
 
-      {:ok, _commands, parser, _flags} = Vdr.RedisStream.Parser.data(parser, data)
+      {:ok, _commands, parser, _flags} = Vdr.Redis.Parser.data(parser, data)
       assert is_reference(parser)
     end
 
     test "parses multiple commands in streaming mode" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed RDB first
       rdb_data = build_minimal_rdb()
       rdb_header = "$#{byte_size(rdb_data)}\r\n"
 
       {:ok, _commands, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, rdb_header <> rdb_data)
+        Vdr.Redis.Parser.data(parser, rdb_header <> rdb_data)
 
       # Feed multiple RESP commands at once
       commands_data =
@@ -291,7 +291,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
           "*3\r\n$3\r\nSET\r\n$4\r\nkey2\r\n$6\r\nvalue2\r\n" <>
           "*4\r\n$5\r\nRPUSH\r\n$6\r\nmylist\r\n$5\r\nitem1\r\n$5\r\nitem2\r\n"
 
-      {:ok, commands, parser, _flags} = Vdr.RedisStream.Parser.data(parser, commands_data)
+      {:ok, commands, parser, _flags} = Vdr.Redis.Parser.data(parser, commands_data)
 
       # Should have parsed 3 commands
       assert length(commands) == 3
@@ -309,19 +309,19 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "filters out SELECT commands and tracks database changes" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed RDB first
       rdb_data = build_minimal_rdb()
 
       {:ok, _commands, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
+        Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
 
       # SELECT command should be filtered out but db should change
       select_cmd = "*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n"
       set_cmd = "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n"
 
-      {:ok, commands, parser, _flags} = Vdr.RedisStream.Parser.data(parser, select_cmd <> set_cmd)
+      {:ok, commands, parser, _flags} = Vdr.Redis.Parser.data(parser, select_cmd <> set_cmd)
 
       # Should only have SET command, SELECT filtered out
       assert length(commands) == 1
@@ -331,13 +331,13 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "filters out PING and REPLCONF commands and returns flags" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Feed RDB first
       rdb_data = build_minimal_rdb()
 
       {:ok, _commands, parser, _flags} =
-        Vdr.RedisStream.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
+        Vdr.Redis.Parser.data(parser, "$#{byte_size(rdb_data)}\r\n" <> rdb_data)
 
       # PING and REPLCONF should be filtered but signaled via flags
       ping_cmd = "*1\r\n$4\r\nPING\r\n"
@@ -345,7 +345,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
       set_cmd = "*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$6\r\nvalue1\r\n"
 
       {:ok, commands, parser, flags} =
-        Vdr.RedisStream.Parser.data(parser, ping_cmd <> replconf_cmd <> set_cmd)
+        Vdr.Redis.Parser.data(parser, ping_cmd <> replconf_cmd <> set_cmd)
 
       # Should only have SET command
       assert length(commands) == 1
@@ -359,7 +359,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     end
 
     test "handles chunked data correctly" do
-      parser = Vdr.RedisStream.Parser.create()
+      parser = Vdr.Redis.Parser.create()
 
       # Build full data
       rdb_data = build_minimal_rdb()
@@ -381,7 +381,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
           if size > 0 do
             chunk = binary_part(full_data, offset, size)
 
-            {:ok, new_cmds, new_parser, _flags} = Vdr.RedisStream.Parser.data(p, chunk)
+            {:ok, new_cmds, new_parser, _flags} = Vdr.Redis.Parser.data(p, chunk)
             {new_parser, cmds ++ new_cmds}
           else
             {p, cmds}
@@ -400,7 +400,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   end
 
   defmodule RecordingCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
     def init(_), do: {:ok, []}
     def handle_snapshot_start(_), do: {:ok, [:snapshot]}
     def handle_snapshot_end(events), do: {:ok, [:streaming | events]}
@@ -415,7 +415,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   end
 
   test "replica orders snapshot callbacks and resumes from the first unapplied byte" do
-    alias Vdr.RedisStream.Replica
+    alias Vdr.Redis.Replica
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
 
@@ -477,7 +477,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   end
 
   defmodule FailingStreamingStartCallback do
-    @behaviour Vdr.RedisStream.Callback
+    @behaviour Vdr.Redis.Callback
     def init(_), do: {:ok, nil}
     def handle_snapshot_start(state), do: {:ok, state}
     def handle_snapshot_end(_), do: {:error, :boom}
@@ -488,7 +488,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   end
 
   test "pending stream writes advance the offset only after commit" do
-    alias Vdr.RedisStream.Replica
+    alias Vdr.Redis.Replica
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
     instance = make_ref()
@@ -530,7 +530,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
   defp wait_for_pending(_, 0), do: flunk("expected a staged write")
 
   defp wait_for_pending(pid, attempts) do
-    if Vdr.RedisStream.Replica.get_callback_state(pid).pending == [] do
+    if Vdr.Redis.Replica.get_callback_state(pid).pending == [] do
       Process.sleep(5)
       wait_for_pending(pid, attempts - 1)
     end
@@ -575,7 +575,7 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     {:ok, port} = :inet.port(listener)
 
     {:ok, replica} =
-      Vdr.RedisStream.Replica.start_link(
+      Vdr.Redis.Replica.start_link(
         host: "127.0.0.1",
         port: port,
         callback_module: FailingStreamingStartCallback,

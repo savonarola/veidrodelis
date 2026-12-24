@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.Parser do
+defmodule Vdr.Redis.Parser do
   @moduledoc """
   Redis replication stream parser implemented in Rust.
 
@@ -11,10 +11,10 @@ defmodule Vdr.RedisStream.Parser do
   - ReadingRdb: Parsing RDB snapshot
   - Streaming: Processing command stream after RDB
 
-  This parser is designed to be used internally by Vdr.RedisStream.Replica
+  This parser is designed to be used internally by Vdr.Redis.Replica
   """
 
-  alias Vdr.RedisStream.CommandParser
+  alias Vdr.Redis.CommandParser
 
   @doc """
   Create a new streaming replica parser.
@@ -38,7 +38,7 @@ defmodule Vdr.RedisStream.Parser do
     # skip_rdb is the inverse of rdb
     skip_rdb = not rdb
 
-    Vdr.RedisStream.Nif.do_replica_create(skip_rdb, Keyword.get(opts, :db, 0))
+    Vdr.Redis.Nif.do_replica_create(skip_rdb, Keyword.get(opts, :db, 0))
   end
 
   @typedoc """
@@ -93,7 +93,7 @@ defmodule Vdr.RedisStream.Parser do
   @spec data(reference(), binary()) ::
           {:ok, list(), reference(), flags()} | {:error, term()}
   def data(parser, chunk) when is_reference(parser) and is_binary(chunk) do
-    case Vdr.RedisStream.Nif.replica_data(parser, chunk) do
+    case Vdr.Redis.Nif.replica_data(parser, chunk) do
       {:ok, raw_commands, new_parser, flags} ->
         # A command the primary accepted but CommandParser cannot parse is a
         # bug in CommandParser. Raise instead of resyncing: a resync would hit

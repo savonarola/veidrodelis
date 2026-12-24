@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.RDB do
+defmodule Vdr.Redis.RDB do
   @moduledoc false
 
   # This module is not actually used by the production code.
@@ -6,16 +6,16 @@ defmodule Vdr.RedisStream.RDB do
   #
   # We use these bindings to test the RDB parser via a bit more comfortable ExUnit tests.
 
-  alias Vdr.RedisStream.CommandParser
+  alias Vdr.Redis.CommandParser
 
   def create() do
-    Vdr.RedisStream.Nif.rdb_create()
+    Vdr.Redis.Nif.rdb_create()
   end
 
   @spec data(reference(), binary()) ::
           {:ok, list()} | {:ok, list(), reference()} | {:error, term()}
   def data(parser, chunk) when is_reference(parser) and is_binary(chunk) do
-    case Vdr.RedisStream.Nif.rdb_data(parser, chunk) do
+    case Vdr.Redis.Nif.rdb_data(parser, chunk) do
       {:ok, raw_commands} when is_list(raw_commands) ->
         commands = convert_commands(raw_commands)
         {:ok, commands}

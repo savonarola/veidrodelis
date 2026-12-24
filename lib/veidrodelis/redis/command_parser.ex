@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.CommandParser do
+defmodule Vdr.Redis.CommandParser do
   @moduledoc """
   This is an internal module for parsing Redis commands into command tuples.
 

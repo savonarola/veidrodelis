@@ -6,7 +6,7 @@ defmodule Vdr.TSProj do
 
   require Logger
 
-  @behaviour Vdr.RedisStream.Callback
+  @behaviour Vdr.Redis.Callback
 
   defstruct [
     :ts_storage,
@@ -80,10 +80,10 @@ defmodule Vdr.TSProj do
         vdr: id
       ] ++ redis_opts
 
-    Vdr.RedisStream.Replica.start_link(replica_opts)
+    Vdr.Redis.Replica.start_link(replica_opts)
   end
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def init(opts) do
     id = Keyword.fetch!(opts, :id)
     Logger.metadata(vdr: id)
@@ -115,10 +115,10 @@ defmodule Vdr.TSProj do
     })
   end
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_snapshot_start(state), do: begin_rebuild(state)
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_snapshot_end(state), do: declare_ready(state)
 
   @doc "Return the readiness of the store receiving writes."
@@ -140,7 +140,7 @@ defmodule Vdr.TSProj do
     {:ok, new_state}
   end
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_commands(%__MODULE__{} = state, commands) when is_list(commands) do
     process_commands(commands, state)
   end
@@ -211,7 +211,7 @@ defmodule Vdr.TSProj do
 
   defp projected_results(ops, results, state), do: process_tx_results(ops, results, state)
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_call(%__MODULE__{} = state, {:watch, pid, db, key, ref}) do
     case Vdr.TS.Watch.add(state.watch, pid, db, key, ref) do
       {:ok, new_watch} ->
@@ -274,7 +274,7 @@ defmodule Vdr.TSProj do
     {:reply, {:error, reason}, state}
   end
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_info(%__MODULE__{} = state, {:DOWN, _ref, :process, pid, _reason}) do
     # Remove all watches for the crashed process
     new_watch = Vdr.TS.Watch.delete_all(state.watch, pid)
@@ -288,7 +288,7 @@ defmodule Vdr.TSProj do
     {:noreply, state}
   end
 
-  @impl Vdr.RedisStream.Callback
+  @impl Vdr.Redis.Callback
   def handle_destroy(%__MODULE__{ts_storage: ts_storage, new_ts_storage: new_ts_storage}) do
     # Clean up TS storage
     if ts_storage, do: Vdr.TS.destroy(ts_storage)

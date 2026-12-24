@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.SentinelConnectorTest do
+defmodule Vdr.Redis.SentinelConnectorTest do
   use ExUnit.Case, async: false
   use CommandMatchers
 
@@ -6,7 +6,7 @@ defmodule Vdr.RedisStream.SentinelConnectorTest do
   @moduletag :sentinel
   @moduletag :slow
 
-  alias Vdr.RedisStream.SentinelConnector
+  alias Vdr.Redis.SentinelConnector
 
   @sentinel_host "localhost"
   @sentinel_ports [27379, 27380, 27381]

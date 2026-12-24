@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.CommandFilter do
+defmodule Vdr.Redis.CommandFilter do
   @moduledoc """
   Defines a filter for processing Redis commands in replica before and after callback execution.
 
@@ -6,7 +6,7 @@ defmodule Vdr.RedisStream.CommandFilter do
   map in ReplicaCommand can be used to pass data between pre_handle and post_handle.
   """
 
-  alias Vdr.RedisStream.ReplicaCommand
+  alias Vdr.Redis.ReplicaCommand
 
   @type pre_handle :: (ReplicaCommand.t() -> {:ok, ReplicaCommand.t()} | :skip)
   @type post_handle :: (ReplicaCommand.t(), :ok | {:error, term()} -> :ok)

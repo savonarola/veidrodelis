@@ -1,4 +1,4 @@
-defmodule Vdr.RedisStream.RDBTest do
+defmodule Vdr.Redis.RDBTest do
   @moduledoc """
   Tests for RDB parsing by generating data in Valkey and verifying Veidrodelis receives it correctly.
 
@@ -488,11 +488,11 @@ defmodule Vdr.RedisStream.RDBTest do
       # Create minimal valid RDB (header + EOF + 8-byte checksum)
       minimal_rdb = <<"REDIS", "0012", 255, 0, 0, 0, 0, 0, 0, 0, 0>>
 
-      parser = Vdr.RedisStream.RDB.create()
+      parser = Vdr.Redis.RDB.create()
 
       # First call should return empty commands (EOF reached)
       # With Rust implementation, when EOF is reached, parser is not returned
-      result = Vdr.RedisStream.RDB.data(parser, minimal_rdb)
+      result = Vdr.Redis.RDB.data(parser, minimal_rdb)
 
       # Should return {:ok, commands} without parser (indicating finished)
       case result do
@@ -513,8 +513,8 @@ defmodule Vdr.RedisStream.RDBTest do
       # Create invalid RDB (header + EOF but NO checksum)
       rdb_no_checksum = <<"REDIS", "0012", 255>>
 
-      parser = Vdr.RedisStream.RDB.create()
-      result = Vdr.RedisStream.RDB.data(parser, rdb_no_checksum)
+      parser = Vdr.Redis.RDB.create()
+      result = Vdr.Redis.RDB.data(parser, rdb_no_checksum)
 
       # Should return {:ok, [], parser} indicating more data needed (waiting for checksum)
       case result do
@@ -536,8 +536,8 @@ defmodule Vdr.RedisStream.RDBTest do
       # Create invalid RDB (header + EOF + only 4 bytes of checksum)
       rdb_partial_checksum = <<"REDIS", "0012", 255, 0, 0, 0, 0>>
 
-      parser = Vdr.RedisStream.RDB.create()
-      result = Vdr.RedisStream.RDB.data(parser, rdb_partial_checksum)
+      parser = Vdr.Redis.RDB.create()
+      result = Vdr.Redis.RDB.data(parser, rdb_partial_checksum)
 
       # Should return {:ok, [], parser} indicating more data needed
       case result do
@@ -635,13 +635,13 @@ defmodule Vdr.RedisStream.RDBTest do
 
   # Feeds the payload one byte at a time to exercise every incomplete-data path.
   defp parse_rdb_bytewise(data) do
-    parser = Vdr.RedisStream.RDB.create()
+    parser = Vdr.Redis.RDB.create()
 
     data
     |> :binary.bin_to_list()
     |> Enum.reduce({:cont, []}, fn
       byte, {:cont, acc} ->
-        case Vdr.RedisStream.RDB.data(parser, <<byte>>) do
+        case Vdr.Redis.RDB.data(parser, <<byte>>) do
           {:ok, commands, ^parser} -> {:cont, acc ++ commands}
           {:ok, commands} -> {:done, acc ++ commands}
           {:error, _} = error -> error
@@ -676,8 +676,8 @@ defmodule Vdr.RedisStream.RDBTest do
   end
 
   defp parse_rdb(data) do
-    parser = Vdr.RedisStream.RDB.create()
-    Vdr.RedisStream.RDB.data(parser, data)
+    parser = Vdr.Redis.RDB.create()
+    Vdr.Redis.RDB.data(parser, data)
   end
 
   describe "RDB parser opcodes and implementation-specific types" do

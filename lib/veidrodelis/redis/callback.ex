@@ -1,7 +1,7 @@
-defmodule Vdr.RedisStream.Callback do
+defmodule Vdr.Redis.Callback do
   @moduledoc false
 
-  alias Vdr.RedisStream.ReplicaCommand
+  alias Vdr.Redis.ReplicaCommand
 
   @typedoc """
   The state of the callback module.
@@ -43,7 +43,7 @@ defmodule Vdr.RedisStream.Callback do
   For example, if the RDB snapshot contains a list of ["a", "b", "c"] under "l" in database 0,
   it will be passed as RPUSH command to the callback:
   ```elixir
-  %Vdr.RedisStream.ReplicaCommand{
+  %Vdr.Redis.ReplicaCommand{
     db: 0,
     command: {:rpush, "l", ["a", "b", "c"]},
     ...
@@ -57,7 +57,7 @@ defmodule Vdr.RedisStream.Callback do
               {:ok, state()} | {:error, term()} | {:resync, term(), state()}
 
   @doc """
-  Handles `&Vdr.RedisStream.Replica.call/2` calls.
+  Handles `&Vdr.Redis.Replica.call/2` calls.
   """
   @callback handle_call(state(), message()) ::
               {:reply, reply(), state()} | {:noreply, state()} | {:error, term()}
@@ -70,7 +70,7 @@ defmodule Vdr.RedisStream.Callback do
               {:noreply, state()} | {:error, term()}
 
   @doc """
-  Called when the replica is about to shutdown (in `&Vdr.RedisStream.Replica.terminate/2`).
+  Called when the replica is about to shutdown (in `&Vdr.Redis.Replica.terminate/2`).
   """
   @callback handle_destroy(state()) :: :ok | {:error, term()}
 end
