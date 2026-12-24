@@ -8,7 +8,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # quicer's bundled msquic fails with GCC 15 (-Werror=maybe-uninitialized).
+    runs-on: ubuntu-24.04
     env:
       MIX_ENV: test
 
