@@ -55,7 +55,7 @@ defmodule Veidrodelis.Postgres do
   def recovery(_, _), do: :rebuild
 
   @impl true
-  def translate(callback, :handle_snapshot_end, status, user),
+  def translate(callback, :event_snapshot_end, status, user),
     do: Source.complete(callback, :handle_snapshot_end, status, user)
 
   def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
@@ -126,7 +126,7 @@ defmodule Veidrodelis.Postgres do
     Server.deliver!(state.projection_pid, [], state.info)
     {tables, info} = copy_snapshot(state, snapshot)
     info = %{info | phase: :streaming, applied_lsn: lsn}
-    Server.deliver!(state.projection_pid, [:handle_snapshot_end], info)
+    Server.deliver!(state.projection_pid, [:event_snapshot_end], info)
 
     sql =
       "START_REPLICATION SLOT #{state.opts[:slot]} LOGICAL #{point} (proto_version '1', publication_names '#{state.opts[:publication]}')"

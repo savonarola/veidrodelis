@@ -50,7 +50,7 @@ defmodule Veidrodelis.Kafka do
   def recovery(_, _), do: :resume
 
   @impl true
-  def translate(callback, :handle_replay_end, status, user),
+  def translate(callback, :event_replay_end, status, user),
     do: Source.complete(callback, :handle_replay_end, status, user)
 
   def translate(callback, %{value: nil} = record, status, user),
@@ -170,7 +170,7 @@ defmodule Veidrodelis.Kafka do
       if next.phase == :replaying and
            Enum.all?(next.targets, fn {p, n} -> next.offsets[p] >= n end) do
         ready = %{next | phase: :streaming}
-        Server.deliver!(projection_pid, [:handle_replay_end], ready)
+        Server.deliver!(projection_pid, [:event_replay_end], ready)
         ready
       else
         next

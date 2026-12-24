@@ -41,9 +41,9 @@ defmodule Vdr.Projection.Source do
   end
 
   @doc "Declare readiness at the end of replay unless the application overrides it."
-  def complete(callback, event, status, user) do
-    if function_exported?(callback, event, 2),
-      do: apply(callback, event, [status, user]),
+  def complete(callback, function, status, user) do
+    if function_exported?(callback, function, 2),
+      do: apply(callback, function, [status, user]),
       else: {:ready, [], user}
   end
 end
