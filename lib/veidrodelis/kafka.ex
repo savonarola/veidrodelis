@@ -4,33 +4,62 @@ defmodule Veidrodelis.Kafka do
   Set `:brokers`, `:topic` and a `Vdr.Kafka.Projection` callback module.
   Each instance tracks its own next offsets in memory. It never joins a group.
   """
-  alias Vdr.Projection.Server
+  @behaviour Vdr.Projection.Source
+  alias Vdr.Projection.{Server, Source}
   alias KafkaEx.API
   @compile {:no_warn_undefined, [KafkaEx, API, KafkaEx.Messages.Fetch]}
 
+  @type offsets :: %{non_neg_integer() => non_neg_integer()}
+  @type status :: %{
+          required(:phase) => :connecting | :replaying | :streaming | :disconnected,
+          required(:error) => atom() | nil,
+          optional(:offsets) => offsets(),
+          optional(:targets) => offsets(),
+          optional(:lag) => offsets()
+        }
+
   @doc "Return the next applied offset for each partition."
-  @spec get_offsets(term()) :: map() | {:error, :wrong_backend}
+  @spec get_offsets(term()) :: Vdr.Projection.diagnostic(offsets())
   def get_offsets(id), do: field(id, :offsets)
 
   @doc "Return partition lag in offsets at the last fetch."
-  @spec get_lag(term()) :: map() | {:error, :wrong_backend}
+  @spec get_lag(term()) :: Vdr.Projection.diagnostic(offsets())
   def get_lag(id), do: field(id, :lag)
 
   @doc "Return connection phase, fixed replay targets, applied positions and lag."
-  @spec status(term()) :: map() | {:error, :wrong_backend}
-  def status(id), do: Vdr.Projection.diagnostic(id, :kafka, :diagnostics)
-
-  defp field(id, key) do
-    case status(id) do
-      {:error, _} = error -> error
-      info -> Map.get(info, key, %{})
+  @spec status(term()) :: Vdr.Projection.diagnostic(status())
+  def status(id) do
+    with {:ok, info} <- Vdr.Projection.diagnostic(id, :kafka) do
+      {:ok, Map.take(info, [:phase, :error, :offsets, :targets, :lag])}
     end
   end
 
-  @doc false
-  def validate!(opts) do
-    unless Code.ensure_loaded?(KafkaEx), do: raise(ArgumentError, "add :kafka_ex to use Kafka")
+  defp field(id, key) do
+    with {:ok, info} <- status(id), do: {:ok, Map.get(info, key, %{})}
+  end
 
+  @impl true
+  def required_callbacks, do: [init: 1, handle_record: 3, handle_tombstone: 3]
+
+  @impl true
+  def recovery(_, :diverged), do: :rebuild
+
+  def recovery(reason, _)
+      when reason in [:partition_change, :replay_expired, :offset_out_of_range], do: :rebuild
+
+  def recovery(_, _), do: :resume
+
+  @impl true
+  def translate(callback, :handle_replay_end, status, user),
+    do: Source.complete(callback, :handle_replay_end, status, user)
+
+  def translate(callback, %{value: nil} = record, status, user),
+    do: callback.handle_tombstone(record, status, user)
+
+  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+
+  @impl true
+  def validate!(opts) do
     opts =
       Keyword.validate!(opts, [
         :brokers,
@@ -57,8 +86,12 @@ defmodule Veidrodelis.Kafka do
     opts
   end
 
-  @doc false
-  def run(owner, opts, previous, _) do
+  @impl true
+  def start_link(projection_pid, opts, previous, _) do
+    Source.start_consumer(__MODULE__, fn -> consume(projection_pid, opts, previous) end)
+  end
+
+  defp consume(projection_pid, opts, previous) do
     config =
       Keyword.take(opts, [:brokers, :use_ssl, :ssl_options, :auth]) ++
         [
@@ -94,7 +127,7 @@ defmodule Veidrodelis.Kafka do
       if resume do
         previous
       else
-        if previous != %{}, do: :ok = Server.rebuild(owner)
+        if previous != %{}, do: :ok = Server.rebuild(projection_pid)
 
         %{
           identity: identity,
@@ -106,8 +139,8 @@ defmodule Veidrodelis.Kafka do
         }
       end
 
-    Server.deliver(owner, [], info)
-    poll(owner, client, opts, info, now())
+    Server.deliver!(projection_pid, [], info)
+    poll(projection_pid, client, opts, info, now())
   end
 
   defp now, do: System.monotonic_time(:millisecond)
@@ -119,7 +152,7 @@ defmodule Veidrodelis.Kafka do
     {entry.topic_id, ids}
   end
 
-  defp poll(owner, client, opts, info, checked) do
+  defp poll(projection_pid, client, opts, info, checked) do
     checked =
       if now() - checked >= 10_000 do
         unless metadata(client, opts[:topic]) == info.identity, do: exit(:partition_change)
@@ -130,21 +163,21 @@ defmodule Veidrodelis.Kafka do
 
     next =
       Enum.reduce(elem(info.identity, 1), info, fn p, acc ->
-        fetch(owner, client, opts, p, acc)
+        fetch(projection_pid, client, opts, p, acc)
       end)
 
     next =
       if next.phase == :replaying and
            Enum.all?(next.targets, fn {p, n} -> next.offsets[p] >= n end) do
         ready = %{next | phase: :streaming}
-        Server.deliver(owner, [:handle_replay_end], ready)
+        Server.deliver!(projection_pid, [:handle_replay_end], ready)
         ready
       else
         next
       end
 
     if next.offsets == info.offsets, do: Process.sleep(opts[:poll_interval])
-    poll(owner, client, opts, next, checked)
+    poll(projection_pid, client, opts, next, checked)
   end
 
   defp read(client, opts, partition, offset) do
@@ -161,7 +194,7 @@ defmodule Veidrodelis.Kafka do
   defp limit(batch),
     do: min(batch.last_stable_offset || batch.high_watermark, batch.high_watermark)
 
-  defp fetch(owner, client, opts, partition, info) do
+  defp fetch(projection_pid, client, opts, partition, info) do
     offset = info.offsets[partition]
     batch = read(client, opts, partition, offset)
 
@@ -204,7 +237,7 @@ defmodule Veidrodelis.Kafka do
           )
     }
 
-    Server.deliver(owner, records, updated)
+    Server.deliver!(projection_pid, records, updated)
     updated
   end
 end

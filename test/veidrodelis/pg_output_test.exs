@@ -6,11 +6,12 @@ defmodule Vdr.Postgres.PgOutputTest do
               "name", 0, 25::32, -1::32>>
   @begin <<?B, 100::64, 0::64, 42::32>>
   @commit <<?C, 0, 100::64, 120::64, 0::64>>
-  @state %{
+  @state %PgOutput{
     tables: %{{"public", "items"} => ["id", "name"]},
     relations: %{},
     tx: nil,
-    opts: [transaction_limit: 2, transaction_bytes: 4096]
+    transaction_limit: 2,
+    transaction_bytes: 4096
   }
 
   test "keeps NULL, missing and unchanged values distinct through commit" do
@@ -43,19 +44,21 @@ defmodule Vdr.Postgres.PgOutputTest do
     assert :transaction_limit = catch_exit(PgOutput.decode(data, twice))
 
     assert :transaction_limit =
-             catch_exit(
-               PgOutput.decode(data, %{state | opts: [transaction_limit: 2, transaction_bytes: 1]})
-             )
+             catch_exit(PgOutput.decode(data, %{state | transaction_bytes: 1}))
 
     assert {:commit, [%{cascade: true, restart_identity: true}], _, _} =
              PgOutput.decode(@commit, once)
   end
 
   test "duplicate commits acknowledge only the last applied position" do
-    state = Map.merge(PgOutput.decode(@begin, @state), %{info: %{applied_lsn: 140}})
+    state = %Veidrodelis.Postgres.State{
+      decoder: PgOutput.decode(@begin, @state),
+      info: %{applied_lsn: 140}
+    }
+
     packet = <<?w, 100::64, 500::64, 0::64, @commit::binary>>
 
-    assert {:noreply, [<<?r, 140::64, 140::64, 140::64, _::64, 0>>], %{tx: nil}} =
+    assert {:noreply, [<<?r, 140::64, 140::64, 140::64, _::64, 0>>], %{decoder: %{tx: nil}}} =
              Veidrodelis.Postgres.handle_data(packet, state)
   end
 end

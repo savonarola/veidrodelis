@@ -4,17 +4,13 @@ defmodule Vdr.Projection.Server do
   require Logger
   alias Vdr.TSProj
 
-  @sources %{kafka: Veidrodelis.Kafka, mqtt: Veidrodelis.MQTT, postgres: Veidrodelis.Postgres}
-
-  def start_link(name, opts, common) do
-    source = Map.fetch!(@sources, name)
+  @doc "Start a projection and its linked source worker."
+  def start_link(name, source, opts, common) do
     callback = Keyword.fetch!(opts, :callback_module)
+    exports = callback.module_info(:exports)
 
-    required =
-      [init: 1, handle_record: 3] ++ if(name == :kafka, do: [handle_tombstone: 3], else: [])
-
-    for {fun, arity} <- required do
-      unless Code.ensure_loaded?(callback) and function_exported?(callback, fun, arity),
+    for {fun, arity} <- source.required_callbacks() do
+      unless {fun, arity} in exports,
         do: raise(ArgumentError, "missing #{inspect(callback)}.#{fun}/#{arity}")
     end
 
@@ -45,7 +41,7 @@ defmodule Vdr.Projection.Server do
       progress: %{},
       projection: nil,
       user: nil,
-      fresh: true,
+      validity: :valid,
       phase: :connecting,
       last_error: nil
     }
@@ -68,12 +64,12 @@ defmodule Vdr.Projection.Server do
   end
 
   defp reset(state) do
-    {:ok, projection} = TSProj.handle_replication_start(state.projection)
+    {:ok, projection} = TSProj.begin_rebuild(state.projection)
 
     case state.callback.init(state.args) do
-      {tag, user} when tag in [:ok, :ready] ->
-        {:ok, projection} = publish(projection, tag)
-        {:ok, %{state | projection: projection, user: user, fresh: false, progress: %{}}}
+      {action, user} when action in [:ok, :ready] ->
+        {:ok, projection} = declare_ready(projection, action)
+        {:ok, %{state | projection: projection, user: user, validity: :valid, progress: %{}}}
 
       {:error, _} = error ->
         error
@@ -84,46 +80,20 @@ defmodule Vdr.Projection.Server do
   end
 
   @impl true
-  def handle_continue(:connect, %{name: :postgres} = state) do
-    {:ok, worker} = Veidrodelis.Postgres.connect(self(), state.opts)
-    {:noreply, %{state | worker: worker, phase: :connecting}}
-  end
-
   def handle_continue(:connect, state) do
-    owner = self()
-    %{source: source, opts: opts, progress: progress, interval: interval} = state
-
-    worker =
-      spawn_link(fn ->
-        try do
-          source.run(owner, opts, progress, interval)
-        catch
-          :exit, reason when is_atom(reason) ->
-            exit(reason)
-
-          :error, exception ->
-            Logger.warning(
-              "#{inspect(source)} failed: #{inspect(Exception.normalize(:error, exception).__struct__)}"
-            )
-
-            exit(:source_error)
-
-          _, _ ->
-            exit(:shutdown)
-        end
-
-        exit(:shutdown)
-      end)
-
-    {:noreply, %{state | worker: worker, phase: :connecting}}
+    case state.source.start_link(self(), state.opts, state.progress, state.interval) do
+      {:ok, worker} -> {:noreply, %{state | worker: worker, phase: :connecting}}
+      {:error, reason} -> disconnected(state, reason)
+    end
   end
 
-  # One synchronous request per bounded fetch or transaction limits in-flight data.
-  def deliver(owner, events, progress, mode \\ :batch) do
-    :ok = GenServer.call(owner, {:deliver, events, progress, mode}, :infinity)
+  @doc "Wait for local commit before advancing source progress. Failure stops the worker."
+  def deliver!(projection_pid, events, progress, mode \\ :batch) do
+    :ok = GenServer.call(projection_pid, {:deliver, events, progress, mode}, :infinity)
   end
 
-  def rebuild(owner), do: GenServer.call(owner, :rebuild, :infinity)
+  @doc "Start a fresh store and reset callback state when the source cannot resume."
+  def rebuild(projection_pid), do: GenServer.call(projection_pid, :rebuild, :infinity)
 
   @impl true
   def handle_call(:rebuild, {worker, _}, %{worker: worker} = state) do
@@ -151,7 +121,9 @@ defmodule Vdr.Projection.Server do
         Logger.error("Projection failed for #{state.name}: #{inspect(reason)}")
         projection = TSProj.invalidate(state.projection)
         Process.exit(worker, :shutdown)
-        {:noreply, %{state | projection: projection, user: nil, fresh: true, last_error: reason}}
+
+        {:noreply,
+         %{state | projection: projection, user: nil, validity: :diverged, last_error: reason}}
     end
   end
 
@@ -167,64 +139,56 @@ defmodule Vdr.Projection.Server do
   def handle_call(_, _, state), do: {:reply, {:error, :stale_source}, state}
 
   defp apply_events(state, events, mode) do
-    {state, pending, tag, _} =
-      Enum.reduce(events, {state, [], :ok, 0}, fn event, {s, pending, tag, count} ->
-        status = if s.projection.new_ts_storage, do: :initializing, else: :ready
-
-        case translate(s.callback, event, status, s.user) do
-          {action, ops, user} when action in [:ok, :ready] and is_list(ops) ->
-            unless Enum.all?(ops, &valid_op?/1), do: throw(:invalid_operation)
-            s = %{s | user: user}
-
-            if mode == :transaction do
-              count = count + length(ops)
-              if count > s.opts[:transaction_limit], do: throw(:transaction_limit)
-              {s, [ops | pending], if(tag == :ready, do: tag, else: action), count}
-            else
-              {write(s, ops, action), [], :ok, 0}
-            end
-
-          {:error, _} ->
-            throw(:callback_error)
-
-          _ ->
-            throw(:invalid_callback_result)
-        end
-      end)
-
-    state =
-      if mode == :transaction,
-        do: write(state, pending |> Enum.reverse() |> Enum.concat(), tag),
-        else: state
-
+    state = process_events(mode, events, state)
     {:ok, %{state | projection: flush(state.projection)}}
   catch
     :throw, reason when is_atom(reason) -> {:error, reason}
     _, _ -> {:error, :projection_exception}
   end
 
-  defp valid_op?({db, cmd})
-       when is_integer(db) and db >= 0 and is_tuple(cmd) and tuple_size(cmd) > 0,
-       do: is_atom(elem(cmd, 0))
-
-  defp valid_op?(_), do: false
-
-  defp translate(mod, event, status, user)
-       when event in [:handle_snapshot_end, :handle_replay_end] do
-    if function_exported?(mod, event, 2),
-      do: apply(mod, event, [status, user]),
-      else: {:ready, [], user}
+  defp process_events(:batch, events, state) do
+    Enum.reduce(events, state, fn event, state ->
+      {action, ops, state} = translate(state, event)
+      write(state, ops, action)
+    end)
   end
 
-  defp translate(mod, %Vdr.Kafka.Record{value: nil} = record, status, user),
-    do: mod.handle_tombstone(record, status, user)
+  defp process_events(:transaction, events, state) do
+    {state, pending, ready_acc, _} =
+      Enum.reduce(events, {state, [], :ok, 0}, &append_event/2)
 
-  defp translate(mod, record, status, user), do: mod.handle_record(record, status, user)
+    write(state, pending |> Enum.reverse() |> Enum.concat(), ready_acc)
+  end
+
+  defp append_event(event, {state, pending, ready_acc, count}) do
+    {action, ops, state} = translate(state, event)
+    count = count + length(ops)
+    if count > state.opts[:transaction_limit], do: throw(:transaction_limit)
+    {state, [ops | pending], accumulate_ready(ready_acc, action), count}
+  end
+
+  defp accumulate_ready(:ready, _), do: :ready
+  defp accumulate_ready(:ok, action), do: action
+
+  defp translate(state, event) do
+    status = TSProj.build_status(state.projection)
+
+    case state.source.translate(state.callback, event, status, state.user) do
+      {action, ops, user} when action in [:ok, :ready] and is_list(ops) ->
+        {action, ops, %{state | user: user}}
+
+      {:error, _} ->
+        throw(:callback_error)
+
+      _ ->
+        throw(:invalid_callback_result)
+    end
+  end
 
   defp write(state, ops, action) do
     case TSProj.project(state.projection, ops) do
       {:ok, projection} ->
-        {:ok, projection} = publish(projection, action)
+        {:ok, projection} = declare_ready(projection, action)
         %{state | projection: projection}
 
       _ ->
@@ -232,10 +196,9 @@ defmodule Vdr.Projection.Server do
     end
   end
 
-  defp publish(%{new_ts_storage: store} = projection, :ready) when not is_nil(store),
-    do: TSProj.handle_streaming_start(flush(projection))
+  defp declare_ready(projection, :ready), do: TSProj.declare_ready(flush(projection))
 
-  defp publish(projection, _), do: {:ok, projection}
+  defp declare_ready(projection, :ok), do: {:ok, projection}
 
   defp flush(projection) do
     case TSProj.commit(projection) do
@@ -246,43 +209,35 @@ defmodule Vdr.Projection.Server do
 
   @impl true
   def handle_info({:EXIT, worker, reason}, %{worker: worker} = state) do
-    error = state.last_error || if(is_atom(reason), do: reason, else: :connection_failed)
-
-    state = %{
-      state
-      | worker: nil,
-        phase: :disconnected,
-        last_error: error,
-        fresh: state.fresh or reason in [:partition_change, :replay_expired, :offset_out_of_range]
-    }
-
-    cond do
-      state.fresh and state.name == :mqtt ->
-        {:noreply, state}
-
-      not state.reconnect ->
-        {:noreply, state}
-
-      true ->
-        Process.send_after(self(), :retry, state.delay)
-        {:noreply, %{state | delay: min(state.max_delay, state.delay * 2)}}
-    end
+    disconnected(state, reason)
   end
 
-  def handle_info(:retry, state) do
-    if state.fresh or state.name == :postgres do
-      case reset(state) do
-        {:ok, state} -> {:noreply, state, {:continue, :connect}}
-        {:error, reason} -> {:stop, reason, state}
-      end
-    else
-      {:noreply, state, {:continue, :connect}}
+  def handle_info({:retry, :resume}, %{worker: nil} = state),
+    do: {:noreply, state, {:continue, :connect}}
+
+  def handle_info({:retry, :rebuild}, %{worker: nil} = state) do
+    case reset(state) do
+      {:ok, state} -> {:noreply, state, {:continue, :connect}}
+      {:error, reason} -> {:stop, reason, state}
     end
   end
 
   def handle_info(msg, state) do
     {:noreply, projection} = TSProj.handle_info(state.projection, msg)
     {:noreply, %{state | projection: projection}}
+  end
+
+  defp disconnected(state, reason) do
+    error = state.last_error || if(is_atom(reason), do: reason, else: :connection_failed)
+    state = %{state | worker: nil, phase: :disconnected, last_error: error}
+    recovery = state.source.recovery(reason, state.validity)
+
+    if state.reconnect and recovery != :stop do
+      Process.send_after(self(), {:retry, recovery}, state.delay)
+      {:noreply, %{state | delay: min(state.max_delay, state.delay * 2)}}
+    else
+      {:noreply, state}
+    end
   end
 
   @impl true

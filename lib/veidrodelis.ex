@@ -537,8 +537,14 @@ defmodule Veidrodelis do
 
         Vdr.TSProj.start_link(common ++ options)
 
-      name when name in [:kafka, :mqtt, :postgres] ->
-        Vdr.Projection.Server.start_link(name, options, common)
+      :kafka ->
+        Vdr.Projection.Server.start_link(:kafka, Veidrodelis.Kafka, options, common)
+
+      :mqtt ->
+        Vdr.Projection.Server.start_link(:mqtt, Veidrodelis.MQTT, options, common)
+
+      :postgres ->
+        Vdr.Projection.Server.start_link(:postgres, Veidrodelis.Postgres, options, common)
 
       _ ->
         raise ArgumentError, "unknown projection backend"

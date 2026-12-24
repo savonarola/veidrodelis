@@ -7,13 +7,36 @@ defmodule Veidrodelis.Postgres do
   consistent snapshot. PostgreSQL releases the old slot when the session ends.
   """
   alias Postgrex.ReplicationConnection, as: Connection
-  alias Vdr.Projection.Server
+  @behaviour Vdr.Projection.Source
+  alias Vdr.Projection.{Server, Source}
   alias Vdr.Postgres.{PgOutput, Record}
   @compile {:no_warn_undefined, [Postgrex, Connection]}
 
+  @type status :: %{
+          required(:phase) => :connecting | :snapshot | :streaming | :disconnected,
+          required(:error) => atom() | nil,
+          optional(:slot) => binary(),
+          optional(:rows) => non_neg_integer(),
+          optional(:applied_lsn) => non_neg_integer() | nil,
+          optional(:lag_bytes) => non_neg_integer() | nil
+        }
+
+  defmodule State do
+    @moduledoc false
+    defstruct [:projection_pid, :opts, :config, :decoder, :info]
+
+    @type t :: %__MODULE__{
+            projection_pid: pid(),
+            opts: keyword(),
+            config: keyword(),
+            decoder: PgOutput.t() | nil,
+            info: map()
+          }
+  end
+
   @doc "Return the slot, phase, snapshot row count, applied LSN and observed WAL lag in bytes."
-  @spec status(term()) :: map() | {:error, :wrong_backend}
-  def status(id), do: Vdr.Projection.diagnostic(id, :postgres, :diagnostics)
+  @spec status(term()) :: Vdr.Projection.diagnostic(status())
+  def status(id), do: Vdr.Projection.diagnostic(id, :postgres)
 
   @connection [
     :hostname,
@@ -25,11 +48,20 @@ defmodule Veidrodelis.Postgres do
     :socket_dir,
     :connect_timeout
   ]
-  @doc false
-  def validate!(opts) do
-    unless Code.ensure_loaded?(Connection),
-      do: raise(ArgumentError, "add :postgrex to use PostgreSQL")
+  @impl true
+  def required_callbacks, do: [init: 1, handle_record: 3]
 
+  @impl true
+  def recovery(_, _), do: :rebuild
+
+  @impl true
+  def translate(callback, :handle_snapshot_end, status, user),
+    do: Source.complete(callback, :handle_snapshot_end, status, user)
+
+  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+
+  @impl true
+  def validate!(opts) do
     opts =
       Keyword.validate!(
         opts,
@@ -56,108 +88,111 @@ defmodule Veidrodelis.Postgres do
     opts
   end
 
-  @doc false
-  def connect(owner, opts) do
+  @impl true
+  def start_link(projection_pid, opts, _progress, _interval) do
     config =
       Keyword.take(opts, @connection) ++
         [parameters: [DateStyle: "ISO", TimeZone: "UTC", bytea_output: "hex"]]
 
-    Connection.start_link(__MODULE__, {owner, opts, config}, [sync_connect: false] ++ config)
+    Connection.start_link(
+      __MODULE__,
+      {projection_pid, opts, config},
+      [sync_connect: false] ++ config
+    )
   end
 
-  @doc false
-  def init({owner, opts, config}) do
+  @doc "Initialize the replication connection before creating its temporary slot."
+  def init({projection_pid, opts, config}) do
     {:ok,
-     %{
-       owner: owner,
+     %State{
+       projection_pid: projection_pid,
        opts: opts,
        config: config,
-       tx: nil,
-       relations: %{},
-       tables: %{},
        info: %{slot: opts[:slot], phase: :snapshot, rows: 0, applied_lsn: nil, lag_bytes: nil}
      }}
   end
 
-  @doc false
-  def handle_connect(s) do
+  @doc "Ask PostgreSQL for a temporary logical slot and its exported snapshot."
+  def handle_connect(state) do
     {:query,
-     "CREATE_REPLICATION_SLOT #{s.opts[:slot]} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')", s}
+     "CREATE_REPLICATION_SLOT #{state.opts[:slot]} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+     state}
   end
 
-  @doc false
-  def handle_result([%{rows: [[_, point, snapshot, "pgoutput"]]}], s) do
+  @doc "Copy the exported snapshot and start replication from its consistent point."
+  def handle_result([%{rows: [[_, point, snapshot, "pgoutput"]]}], state) do
     {:ok, lsn} = Connection.decode_lsn(point)
     true = Regex.match?(~r/\A[0-9A-Fa-f-]+\z/, snapshot)
-    Server.deliver(s.owner, [], s.info)
-    {tables, info} = copy_snapshot(s, snapshot)
+    Server.deliver!(state.projection_pid, [], state.info)
+    {tables, info} = copy_snapshot(state, snapshot)
     info = %{info | phase: :streaming, applied_lsn: lsn}
-    Server.deliver(s.owner, [:handle_snapshot_end], info)
+    Server.deliver!(state.projection_pid, [:handle_snapshot_end], info)
 
     sql =
-      "START_REPLICATION SLOT #{s.opts[:slot]} LOGICAL #{point} (proto_version '1', publication_names '#{s.opts[:publication]}')"
+      "START_REPLICATION SLOT #{state.opts[:slot]} LOGICAL #{point} (proto_version '1', publication_names '#{state.opts[:publication]}')"
 
-    {:stream, sql, [], %{s | tables: tables, info: info}}
+    decoder = %PgOutput{
+      tables: tables,
+      transaction_limit: state.opts[:transaction_limit],
+      transaction_bytes: state.opts[:transaction_bytes]
+    }
+
+    {:stream, sql, [], %{state | decoder: decoder, info: info}}
   end
 
   def handle_result(_, _), do: {:disconnect, :slot_creation_failed}
 
-  defp copy_snapshot(s, snapshot) do
-    {:ok, pid} = Postgrex.start_link(s.config)
+  defp copy_snapshot(state, snapshot) do
+    {:ok, pid} = Postgrex.start_link(state.config)
 
     try do
       {:ok, result} =
         Postgrex.transaction(
           pid,
-          fn conn ->
-            Postgrex.query!(
-              conn,
-              "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-              []
-            )
-
-            Postgrex.query!(conn, "SET TRANSACTION SNAPSHOT '#{snapshot}'", [])
-            Postgrex.query!(conn, "SET LOCAL row_security = off", [])
-            tables = publication(conn, s.opts[:publication])
-
-            info =
-              Enum.reduce(tables, s.info, fn {{schema, table}, cols}, info ->
-                fields =
-                  Enum.map_join(cols, ", ", fn col ->
-                    name = identifier(col)
-
-                    "CASE WHEN #{name} IS NULL THEN NULL ELSE pg_catalog.format('%s', #{name}) END"
-                  end)
-
-                query = "SELECT #{fields} FROM ONLY #{identifier(schema)}.#{identifier(table)}"
-
-                Postgrex.stream(conn, query, [], max_rows: s.opts[:snapshot_batch])
-                |> Enum.reduce(info, fn result, info ->
-                  events =
-                    for row <- result.rows do
-                      %Record{
-                        op: :snapshot,
-                        schema: schema,
-                        table: table,
-                        new: Map.new(Enum.zip(cols, row))
-                      }
-                    end
-
-                  info = %{info | rows: info.rows + length(events)}
-                  Server.deliver(s.owner, events, info)
-                  info
-                end)
-              end)
-
-            {tables, info}
-          end,
-          timeout: s.opts[:snapshot_timeout]
+          &copy_tables(&1, state, snapshot),
+          timeout: state.opts[:snapshot_timeout]
         )
 
       result
     after
       GenServer.stop(pid)
     end
+  end
+
+  defp copy_tables(conn, state, snapshot) do
+    Postgrex.query!(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", [])
+    Postgrex.query!(conn, "SET TRANSACTION SNAPSHOT '#{snapshot}'", [])
+    Postgrex.query!(conn, "SET LOCAL row_security = off", [])
+    tables = publication(conn, state.opts[:publication])
+    info = Enum.reduce(tables, state.info, &copy_table(conn, state, &1, &2))
+    {tables, info}
+  end
+
+  defp copy_table(conn, state, {{schema, table}, columns}, info) do
+    fields = Enum.map_join(columns, ", ", &text_field/1)
+    query = "SELECT #{fields} FROM ONLY #{identifier(schema)}.#{identifier(table)}"
+
+    Postgrex.stream(conn, query, [], max_rows: state.opts[:snapshot_batch])
+    |> Enum.reduce(info, fn result, info ->
+      events =
+        for row <- result.rows do
+          %Record{
+            op: :snapshot,
+            schema: schema,
+            table: table,
+            new: Map.new(Enum.zip(columns, row))
+          }
+        end
+
+      info = %{info | rows: info.rows + length(events)}
+      Server.deliver!(state.projection_pid, events, info)
+      info
+    end)
+  end
+
+  defp text_field(column) do
+    name = identifier(column)
+    "CASE WHEN #{name} IS NULL THEN NULL ELSE pg_catalog.format('%s', #{name}) END"
   end
 
   defp publication(conn, name) do
@@ -195,27 +230,27 @@ defmodule Veidrodelis.Postgres do
 
   defp identifier(name), do: "\"" <> String.replace(name, "\"", "\"\"") <> "\""
 
-  @doc false
-  def handle_data(<<?w, _::64, wal::64, _::64, data::binary>>, s) do
-    case PgOutput.decode(data, s) do
-      {:commit, _, lsn, s} when lsn <= s.info.applied_lsn ->
-        {:noreply, [feedback(s.info.applied_lsn)], s}
+  @doc "Decode WAL changes and acknowledge only committed local transactions."
+  def handle_data(<<?w, _::64, wal::64, _::64, data::binary>>, state) do
+    case PgOutput.decode(data, state.decoder) do
+      {:commit, _, lsn, decoder} when lsn <= state.info.applied_lsn ->
+        {:noreply, [feedback(state.info.applied_lsn)], %{state | decoder: decoder}}
 
-      {:commit, records, lsn, s} ->
-        info = %{s.info | applied_lsn: lsn, lag_bytes: max(0, wal - lsn)}
-        Server.deliver(s.owner, records, info, :transaction)
-        {:noreply, [feedback(lsn)], %{s | info: info}}
+      {:commit, records, lsn, decoder} ->
+        info = %{state.info | applied_lsn: lsn, lag_bytes: max(0, wal - lsn)}
+        Server.deliver!(state.projection_pid, records, info, :transaction)
+        {:noreply, [feedback(lsn)], %{state | info: info, decoder: decoder}}
 
-      s ->
-        {:noreply, s}
+      decoder ->
+        {:noreply, %{state | decoder: decoder}}
     end
   end
 
-  def handle_data(<<?k, wal::64, _::64, reply>>, s) do
-    lsn = s.info.applied_lsn
-    info = %{s.info | lag_bytes: max(0, wal - lsn)}
-    Server.deliver(s.owner, [], info)
-    {:noreply, if(reply == 1, do: [feedback(lsn)], else: []), %{s | info: info}}
+  def handle_data(<<?k, wal::64, _::64, reply>>, state) do
+    lsn = state.info.applied_lsn
+    info = %{state.info | lag_bytes: max(0, wal - lsn)}
+    Server.deliver!(state.projection_pid, [], info)
+    {:noreply, if(reply == 1, do: [feedback(lsn)], else: []), %{state | info: info}}
   end
 
   def handle_data(:done, _), do: {:disconnect, :replication_ended}

@@ -380,13 +380,6 @@ defmodule Vdr.RedisStream.Replica do
     sentinel_opts = Keyword.get(opts, :sentinel)
 
     if sentinel_opts do
-      unless Code.ensure_loaded?(Redix) do
-        raise RuntimeError, """
-        Sentinel support requires :redix dependency.
-        Add to mix.exs: {:redix, "~> 1.5"}
-        """
-      end
-
       validate_sentinel_opts!(sentinel_opts)
 
       if Keyword.has_key?(opts, :host) or Keyword.has_key?(opts, :port) do

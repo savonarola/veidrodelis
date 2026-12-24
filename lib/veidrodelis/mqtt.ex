@@ -6,16 +6,31 @@ defmodule Veidrodelis.MQTT do
   Pass subscription user properties as a list of binary pairs in `:user_properties`.
   """
   @compile {:no_warn_undefined, :emqtt}
-  alias Vdr.Projection.Server
+  @behaviour Vdr.Projection.Source
+  alias Vdr.Projection.{Server, Source}
 
+  @type connection_state :: %{
+          required(:phase) => :connecting | :streaming | :disconnected,
+          required(:error) => atom() | nil,
+          optional(:topic_filter) => binary(),
+          optional(:qos) => 0..2
+        }
   @doc "Return the connection phase, subscription filter and granted QoS when available."
-  @spec get_connection_state(term()) :: map() | {:error, :wrong_backend}
-  def get_connection_state(id), do: Vdr.Projection.diagnostic(id, :mqtt, :diagnostics)
+  @spec get_connection_state(term()) :: Vdr.Projection.diagnostic(connection_state())
+  def get_connection_state(id), do: Vdr.Projection.diagnostic(id, :mqtt)
 
-  @doc false
+  @impl true
+  def required_callbacks, do: [init: 1, handle_record: 3]
+
+  @impl true
+  def recovery(_, :diverged), do: :stop
+  def recovery(_, :valid), do: :resume
+
+  @impl true
+  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+
+  @impl true
   def validate!(opts) do
-    unless Code.ensure_loaded?(:emqtt), do: raise(ArgumentError, "add :emqtt to use MQTT")
-
     opts =
       Keyword.validate!(opts, [
         :topic_filter,
@@ -49,8 +64,12 @@ defmodule Veidrodelis.MQTT do
     opts
   end
 
-  @doc false
-  def run(owner, opts, _, interval) do
+  @impl true
+  def start_link(projection_pid, opts, _, interval) do
+    Source.start_consumer(__MODULE__, fn -> subscribe(projection_pid, opts, interval) end)
+  end
+
+  defp subscribe(projection_pid, opts, interval) do
     config =
       opts
       |> Keyword.drop([:topic_filter, :qos, :user_properties])
@@ -75,16 +94,16 @@ defmodule Veidrodelis.MQTT do
     {:ok, _, [qos]} = :emqtt.subscribe(client, properties, opts[:topic_filter], opts[:qos])
     unless qos in 0..2, do: exit(:subscription_rejected)
     info = %{phase: :streaming, topic_filter: opts[:topic_filter], qos: qos}
-    Server.deliver(owner, [], info)
-    consume(client, owner, interval, info)
+    Server.deliver!(projection_pid, [], info)
+    consume(client, projection_pid, interval, info)
   end
 
-  defp consume(client, owner, interval, info) do
+  defp consume(client, projection_pid, interval, info) do
     receive do
       {:publish, message} ->
         batch = collect([message], 255, System.monotonic_time(:millisecond) + interval)
         records = Enum.map(batch, &struct(Vdr.MQTT.Record, &1))
-        Server.deliver(owner, records, info)
+        Server.deliver!(projection_pid, records, info)
 
         for msg <- batch do
           case msg.qos do
@@ -94,7 +113,7 @@ defmodule Veidrodelis.MQTT do
           end
         end
 
-        consume(client, owner, interval, info)
+        consume(client, projection_pid, interval, info)
 
       {:DOWN, _, :process, ^client, _} ->
         exit(:disconnected)

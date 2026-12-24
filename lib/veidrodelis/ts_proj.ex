@@ -116,15 +116,19 @@ defmodule Vdr.TSProj do
   end
 
   @impl Vdr.RedisStream.Callback
-  def handle_replication_start(state) do
-    reinitialize_state(state)
-  end
+  def handle_replication_start(state), do: begin_rebuild(state)
 
   @impl Vdr.RedisStream.Callback
-  def handle_streaming_start(state) do
-    # Replace current ts_storage with new_ts_storage
-    # Set ready flag to true
-    # Clear new_ts_storage
+  def handle_streaming_start(state), do: declare_ready(state)
+
+  @doc "Return the readiness of the store receiving writes."
+  def build_status(%{new_ts_storage: nil, ready: true}), do: :ready
+  def build_status(_), do: :initializing
+
+  @doc "Switch readers to the completed store and notify watchers once."
+  def declare_ready(%{new_ts_storage: nil, ready: true} = state), do: {:ok, state}
+
+  def declare_ready(%{new_ts_storage: store} = state) when not is_nil(store) do
     new_state = %{state | ts_storage: state.new_ts_storage, new_ts_storage: nil, ready: true}
 
     :ok = register(new_state, false)
@@ -179,14 +183,14 @@ defmodule Vdr.TSProj do
      %{state | ready: false, tx_buffer: [], in_transaction: false, transaction_size: 0}}
   end
 
-  @doc false
+  @doc "Block reads from a failed projection until a replacement is ready."
   def invalidate(state) do
     state = %{state | ready: false, pending: [], new_ts_storage: nil}
     :ok = register(state, true)
     state
   end
 
-  @doc false
+  @doc "Apply one callback's operations to the store receiving writes."
   def project(state, []), do: {:ok, state}
   def project(%{new_ts_storage: nil, buffered: true} = state, ops), do: stage(state, ops)
 
@@ -325,7 +329,8 @@ defmodule Vdr.TSProj do
     }
   end
 
-  defp reinitialize_state(%__MODULE__{} = state) do
+  @doc "Create an empty replacement store while retaining the current store for readers."
+  def begin_rebuild(%__MODULE__{} = state) do
     # Create new_ts_storage for incoming RDB data
     # Keep current ts_storage for serving reads during RDB transfer
     # Keep ready flag as-is (true after first sync, false initially)
@@ -427,7 +432,7 @@ defmodule Vdr.TSProj do
     end
   end
 
-  @doc false
+  @doc "Commit staged writes and notify watchers after checking their results."
   def commit(%{pending: []} = state), do: {:ok, state}
 
   def commit(state) do

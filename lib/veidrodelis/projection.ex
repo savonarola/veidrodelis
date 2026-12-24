@@ -10,12 +10,14 @@ defmodule Vdr.Projection do
   @type result :: {:ok | :ready, [op()], term()} | {:error, term()}
   @type initial :: {:ok | :ready, term()} | {:error, term()}
 
-  @doc false
-  def diagnostic(target, backend, request) do
+  @type diagnostic(value) :: {:ok, value} | {:error, :wrong_backend | :not_found}
+
+  @doc "Read progress from the requested backend by projection ID or PID."
+  def diagnostic(target, backend, request \\ :diagnostics) do
     case Vdr.Registry.resolve(target) do
-      {:ok, %{backend: ^backend, pid: pid}} -> GenServer.call(pid, request)
+      {:ok, %{backend: ^backend, pid: pid}} -> {:ok, GenServer.call(pid, request)}
       {:ok, _} -> {:error, :wrong_backend}
-      :not_found -> raise "Veidrodelis instance with id #{inspect(target)} not found"
+      :not_found -> {:error, :not_found}
     end
   end
 end
@@ -25,11 +27,19 @@ defmodule Veidrodelis.Redis do
   @doc "Return the current handshake, snapshot or streaming phase."
   @spec get_replication_state(term()) ::
           Vdr.RedisStream.Replica.replica_state() | {:error, :wrong_backend}
-  def get_replication_state(id), do: Vdr.Projection.diagnostic(id, :redis, :get_replication_state)
+  def get_replication_state(id), do: query(id, :get_replication_state)
 
   @doc "Return the actual endpoint, including the server selected by Sentinel."
   @spec get_connected_to(term()) :: {:ok, {String.t(), non_neg_integer()}} | {:error, atom()}
-  def get_connected_to(id), do: Vdr.Projection.diagnostic(id, :redis, :connected_to)
+  def get_connected_to(id), do: query(id, :connected_to)
+
+  defp query(id, request) do
+    case Vdr.Projection.diagnostic(id, :redis, request) do
+      {:ok, result} -> result
+      {:error, :not_found} -> raise "Veidrodelis instance with id #{inspect(id)} not found"
+      {:error, :wrong_backend} = error -> error
+    end
+  end
 end
 
 defmodule Vdr.Kafka.Record do

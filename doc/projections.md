@@ -29,6 +29,15 @@ Supervisor.start_link(children, strategy: :one_for_one)
 
 Use the read result to handle races. A disconnect can leave the last good store readable. Check the backend diagnostics separately for source progress. Calling a different backend's diagnostics returns `{:error, :wrong_backend}`.
 
+Kafka, MQTT and PostgreSQL diagnostics return `{:ok, details}` or `{:error, reason}`. For example:
+
+```elixir
+{:ok, %{phase: phase}} = Veidrodelis.Kafka.status(:products)
+{:ok, offsets} = Veidrodelis.Kafka.get_offsets(:products)
+```
+
+An unknown ID returns `{:error, :not_found}`. The existing Redis protocol queries raise for an unknown replica.
+
 ## Mapping records
 
 Redis and Valkey already send storage commands. For the other sources, supply `:callback_module` and optionally `:callback_opts`. Veidrodelis calls `init(options)` for each fresh store. Return `{:ok, state}` to keep it private or `{:ready, state}` to expose it immediately.

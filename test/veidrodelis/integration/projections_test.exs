@@ -187,6 +187,10 @@ defmodule Veidrodelis.ProjectionsTest do
     end
 
     assert {:error, :not_found} = V.status(:missing)
+    assert {:error, :not_found} = V.Kafka.get_offsets(:missing)
+    assert {:error, :not_found} = V.Kafka.get_lag(:missing)
+    assert {:error, :not_found} = V.Postgres.status(:missing)
+    assert {:error, :not_found} = V.MQTT.get_connection_state(:missing)
     refute V.ready?(:missing)
   end
 
@@ -194,7 +198,7 @@ defmodule Veidrodelis.ProjectionsTest do
     pid = start(id, :mqtt, mod, [topic_filter: filter] ++ @mqtt)
 
     assert_within 5000 do
-      assert %{phase: :streaming, qos: 1} = V.MQTT.get_connection_state(pid)
+      assert {:ok, %{phase: :streaming, qos: 1}} = V.MQTT.get_connection_state(pid)
     end
 
     pid
@@ -252,7 +256,7 @@ defmodule Veidrodelis.ProjectionsTest do
 
     assert_within 3000 do
       assert :sys.get_state(pid).worker != old
-      assert %{phase: :streaming} = V.MQTT.get_connection_state(pid)
+      assert {:ok, %{phase: :streaming}} = V.MQTT.get_connection_state(pid)
     end
 
     {:ok, _} = :emqtt.publish(client, topic, "again", 1)
@@ -276,14 +280,14 @@ defmodule Veidrodelis.ProjectionsTest do
     {:ok, pid} = V.start_link(id: :persistent, backend: {:mqtt, opts}, reconnect_delay_ms: 1000)
 
     assert_within 3000 do
-      assert %{phase: :streaming} = V.MQTT.get_connection_state(pid)
+      assert {:ok, %{phase: :streaming}} = V.MQTT.get_connection_state(pid)
     end
 
     client = publisher()
     Process.exit(:sys.get_state(pid).worker, :shutdown)
 
     assert_within 800 do
-      assert %{phase: :disconnected} = V.MQTT.get_connection_state(pid)
+      assert {:ok, %{phase: :disconnected}} = V.MQTT.get_connection_state(pid)
     end
 
     {:ok, _} = :emqtt.publish(client, topic, "queued", 1)
@@ -392,7 +396,7 @@ defmodule Veidrodelis.ProjectionsTest do
       pid = start(id, :kafka, Users, brokers: @brokers, topic: topic)
 
       assert_within 5000 do
-        assert %{phase: :streaming} = V.Kafka.status(pid)
+        assert {:ok, %{phase: :streaming}} = V.Kafka.status(pid)
         assert V.ready?(pid)
         assert {:ok, "new"} = V.get(id, 0, "x")
         assert {:ok, ""} = V.get(id, 0, "y")
@@ -404,8 +408,8 @@ defmodule Veidrodelis.ProjectionsTest do
     assert_within 5000 do
       for id <- [:one, :two] do
         assert {:ok, nil} = V.get(id, 0, "x")
-        assert %{0 => 3, 1 => 1} = V.Kafka.get_offsets(id)
-        assert %{0 => 0, 1 => 0} = V.Kafka.get_lag(id)
+        assert {:ok, %{0 => 3, 1 => 1}} = V.Kafka.get_offsets(id)
+        assert {:ok, %{0 => 0, 1 => 0}} = V.Kafka.get_lag(id)
       end
     end
   end
@@ -466,7 +470,7 @@ defmodule Veidrodelis.ProjectionsTest do
       if round == 4, do: Process.exit(:sys.get_state(pid).worker, :shutdown)
 
       assert_within 5000 do
-        assert V.Kafka.get_offsets(pid) == offsets
+        assert V.Kafka.get_offsets(pid) == {:ok, offsets}
         for {key, value} <- expected, do: assert(V.get(:churn, 0, key) == {:ok, value})
       end
 
@@ -519,7 +523,7 @@ defmodule Veidrodelis.ProjectionsTest do
       send(pid, :continue)
 
       assert_within 3000 do
-        assert %{phase: :streaming, rows: 2} = V.Postgres.status(pid)
+        assert {:ok, %{phase: :streaming, rows: 2}} = V.Postgres.status(pid)
       end
 
       :ok = V.stop(pid)
@@ -671,7 +675,7 @@ defmodule Veidrodelis.ProjectionsTest do
 
       assert_within 3000 do
         assert {:ok, nil} = V.get(:accounts, 0, "4")
-        assert %{phase: :streaming, applied_lsn: n} = V.Postgres.status(pid)
+        assert {:ok, %{phase: :streaming, applied_lsn: n}} = V.Postgres.status(pid)
         assert is_integer(n) and n > 0
       end
 
