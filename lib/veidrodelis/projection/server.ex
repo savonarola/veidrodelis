@@ -4,17 +4,17 @@ defmodule Vdr.Projection.Server do
   require Logger
   alias Vdr.TSProj
 
-  @doc "Start a projection and its linked source worker."
-  def start_link(name, source, opts, common) do
+  @doc "Start a projection and its linked backend worker."
+  def start_link(name, backend, opts, common) do
     callback = Keyword.fetch!(opts, :callback_module)
     exports = callback.module_info(:exports)
 
-    for {fun, arity} <- source.required_callbacks() do
+    for {fun, arity} <- backend.required_callbacks() do
       unless {fun, arity} in exports,
         do: raise(ArgumentError, "missing #{inspect(callback)}.#{fun}/#{arity}")
     end
 
-    config = source.validate!(Keyword.drop(opts, [:callback_module, :callback_opts]))
+    config = backend.validate!(Keyword.drop(opts, [:callback_module, :callback_opts]))
     interval = Vdr.TS.Committer.interval(common)
     lua = Keyword.take(common, [:lua_instruction_limit, :lua_memory_limit])
     Vdr.TS.lua_limits(lua)
@@ -26,7 +26,7 @@ defmodule Vdr.Projection.Server do
 
     args = %{
       name: name,
-      source: source,
+      backend: backend,
       opts: config,
       callback: callback,
       args: Keyword.get(opts, :callback_opts, []),
@@ -81,7 +81,7 @@ defmodule Vdr.Projection.Server do
 
   @impl true
   def handle_continue(:connect, state) do
-    case state.source.start_link(self(), state.opts, state.progress, state.interval) do
+    case state.backend.start_link(self(), state.opts, state.progress, state.interval) do
       {:ok, worker} -> {:noreply, %{state | worker: worker, phase: :connecting}}
       {:error, reason} -> disconnected(state, reason)
     end
@@ -148,7 +148,7 @@ defmodule Vdr.Projection.Server do
 
   defp process_events(:batch, events, state) do
     Enum.reduce(events, state, fn event, state ->
-      {action, ops, state} = translate(state, event)
+      {action, ops, state} = dispatch(state, event)
       write(state, ops, action)
     end)
   end
@@ -161,7 +161,7 @@ defmodule Vdr.Projection.Server do
   end
 
   defp append_event(event, {state, pending, ready_acc, count}) do
-    {action, ops, state} = translate(state, event)
+    {action, ops, state} = dispatch(state, event)
     count = count + length(ops)
     if count > state.opts[:transaction_limit], do: throw(:transaction_limit)
     {state, [ops | pending], accumulate_ready(ready_acc, action), count}
@@ -170,10 +170,10 @@ defmodule Vdr.Projection.Server do
   defp accumulate_ready(:ready, _), do: :ready
   defp accumulate_ready(:ok, action), do: action
 
-  defp translate(state, event) do
+  defp dispatch(state, event) do
     status = TSProj.build_status(state.projection)
 
-    case state.source.translate(state.callback, event, status, state.user) do
+    case state.backend.dispatch(state.callback, event, status, state.user) do
       {action, ops, user} when action in [:ok, :ready] and is_list(ops) ->
         {action, ops, %{state | user: user}}
 
@@ -230,7 +230,7 @@ defmodule Vdr.Projection.Server do
   defp disconnected(state, reason) do
     error = state.last_error || if(is_atom(reason), do: reason, else: :connection_failed)
     state = %{state | worker: nil, phase: :disconnected, last_error: error}
-    recovery = state.source.recovery(reason, state.validity)
+    recovery = state.backend.recovery(reason, state.validity)
 
     if state.reconnect and recovery != :stop do
       Process.send_after(self(), {:retry, recovery}, state.delay)

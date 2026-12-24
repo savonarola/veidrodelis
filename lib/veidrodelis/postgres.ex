@@ -7,8 +7,8 @@ defmodule Veidrodelis.Postgres do
   consistent snapshot. PostgreSQL releases the old slot when the session ends.
   """
   alias Postgrex.ReplicationConnection, as: Connection
-  @behaviour Vdr.Projection.Source
-  alias Vdr.Projection.{Server, Source}
+  @behaviour Vdr.Projection.Backend
+  alias Vdr.Projection.Server
   alias Vdr.Postgres.{PgOutput, Record}
   @compile {:no_warn_undefined, [Postgrex, Connection]}
 
@@ -55,10 +55,16 @@ defmodule Veidrodelis.Postgres do
   def recovery(_, _), do: :rebuild
 
   @impl true
-  def translate(callback, :event_snapshot_end, status, user),
-    do: Source.complete(callback, :handle_snapshot_end, status, user)
+  def dispatch(callback, :event_snapshot_end, status, state) do
+    if function_exported?(callback, :handle_snapshot_end, 2) do
+      callback.handle_snapshot_end(status, state)
+    else
+      {:ready, [], state}
+    end
+  end
 
-  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+  def dispatch(callback, %Record{} = record, status, state),
+    do: callback.handle_record(record, status, state)
 
   @impl true
   def validate!(opts) do

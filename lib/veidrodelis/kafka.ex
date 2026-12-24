@@ -4,8 +4,9 @@ defmodule Veidrodelis.Kafka do
   Set `:brokers`, `:topic` and a `Vdr.Kafka.Projection` callback module.
   Each instance tracks its own next offsets in memory. It never joins a group.
   """
-  @behaviour Vdr.Projection.Source
-  alias Vdr.Projection.{Server, Source}
+  @behaviour Vdr.Projection.Backend
+  alias Vdr.Projection.{Backend, Server}
+  alias Vdr.Kafka.Record
   alias KafkaEx.API
   @compile {:no_warn_undefined, [KafkaEx, API, KafkaEx.Messages.Fetch]}
 
@@ -50,13 +51,19 @@ defmodule Veidrodelis.Kafka do
   def recovery(_, _), do: :resume
 
   @impl true
-  def translate(callback, :event_replay_end, status, user),
-    do: Source.complete(callback, :handle_replay_end, status, user)
+  def dispatch(callback, :event_replay_end, status, state) do
+    if function_exported?(callback, :handle_replay_end, 2) do
+      callback.handle_replay_end(status, state)
+    else
+      {:ready, [], state}
+    end
+  end
 
-  def translate(callback, %{value: nil} = record, status, user),
-    do: callback.handle_tombstone(record, status, user)
+  def dispatch(callback, %Record{value: nil} = record, status, state),
+    do: callback.handle_tombstone(record, status, state)
 
-  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+  def dispatch(callback, %Record{} = record, status, state),
+    do: callback.handle_record(record, status, state)
 
   @impl true
   def validate!(opts) do
@@ -88,7 +95,7 @@ defmodule Veidrodelis.Kafka do
 
   @impl true
   def start_link(projection_pid, opts, previous, _) do
-    Source.start_consumer(__MODULE__, fn -> consume(projection_pid, opts, previous) end)
+    Backend.start_consumer(__MODULE__, fn -> consume(projection_pid, opts, previous) end)
   end
 
   defp consume(projection_pid, opts, previous) do
@@ -215,7 +222,7 @@ defmodule Veidrodelis.Kafka do
       for r <- batch.records, r.offset >= offset and r.offset < next do
         unless is_binary(r.key), do: exit(:null_key)
 
-        %Vdr.Kafka.Record{
+        %Record{
           partition: partition,
           topic: opts[:topic],
           key: r.key,

@@ -6,8 +6,9 @@ defmodule Veidrodelis.MQTT do
   Pass subscription user properties as a list of binary pairs in `:user_properties`.
   """
   @compile {:no_warn_undefined, :emqtt}
-  @behaviour Vdr.Projection.Source
-  alias Vdr.Projection.{Server, Source}
+  @behaviour Vdr.Projection.Backend
+  alias Vdr.Projection.{Backend, Server}
+  alias Vdr.MQTT.Record
 
   @type connection_state :: %{
           required(:phase) => :connecting | :streaming | :disconnected,
@@ -27,7 +28,8 @@ defmodule Veidrodelis.MQTT do
   def recovery(_, :valid), do: :resume
 
   @impl true
-  def translate(callback, record, status, user), do: callback.handle_record(record, status, user)
+  def dispatch(callback, %Record{} = record, status, state),
+    do: callback.handle_record(record, status, state)
 
   @impl true
   def validate!(opts) do
@@ -66,7 +68,7 @@ defmodule Veidrodelis.MQTT do
 
   @impl true
   def start_link(projection_pid, opts, _, interval) do
-    Source.start_consumer(__MODULE__, fn -> subscribe(projection_pid, opts, interval) end)
+    Backend.start_consumer(__MODULE__, fn -> subscribe(projection_pid, opts, interval) end)
   end
 
   defp subscribe(projection_pid, opts, interval) do
@@ -102,7 +104,7 @@ defmodule Veidrodelis.MQTT do
     receive do
       {:publish, message} ->
         batch = collect([message], 255, System.monotonic_time(:millisecond) + interval)
-        records = Enum.map(batch, &struct(Vdr.MQTT.Record, &1))
+        records = Enum.map(batch, &struct(Record, &1))
         Server.deliver!(projection_pid, records, info)
 
         for msg <- batch do
