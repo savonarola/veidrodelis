@@ -1,4 +1,5 @@
 defmodule Mix.Tasks.Benchmark do
+  @compile {:no_warn_undefined, Redix}
   @moduledoc """
   Run Veidrodelis replication lag benchmarks.
 
@@ -250,9 +251,9 @@ defmodule Mix.Tasks.Benchmark do
 
     case Veidrodelis.start_link(
            id: @vdr_id,
-           host: @redis_host,
-           port: port,
-           command_filter: LagTracker.command_filter()
+           backend:
+             {:redis,
+              [host: @redis_host, port: port, command_filter: LagTracker.command_filter()]}
          ) do
       {:ok, pid} ->
         # Wait for replication to start
@@ -271,7 +272,7 @@ defmodule Mix.Tasks.Benchmark do
       exit({:shutdown, 1})
     end
 
-    case Veidrodelis.get_replication_state(pid) do
+    case Veidrodelis.Redis.get_replication_state(pid) do
       :streaming ->
         :ok
 

@@ -1,9 +1,7 @@
 defmodule Vdr.TSProj do
   @moduledoc """
-  Redis replication stream processor storing data in TS (Rust-based storage).
-
-  This module provides Redis replication stream processing using TS (Rust-based storage)
-  for efficient key-value storage. Currently supports sets, sorted sets, lists, hashes and strings.
+  Manage projection storage, publication, commits and watches.
+  The Redis stream callback also tracks `MULTI` and `EXEC` boundaries.
   """
 
   require Logger
@@ -13,6 +11,7 @@ defmodule Vdr.TSProj do
   defstruct [
     :ts_storage,
     :id,
+    :backend,
     :new_ts_storage,
     :ready,
     :tx_buffer,
@@ -31,6 +30,7 @@ defmodule Vdr.TSProj do
   @type value :: binary()
 
   @type t :: %__MODULE__{
+          backend: Veidrodelis.backend(),
           ts_storage: reference(),
           id: term(),
           new_ts_storage: reference() | nil,
@@ -92,21 +92,27 @@ defmodule Vdr.TSProj do
 
     state = %{
       initialize_state(id, Keyword.get(opts, :lua_opts, []))
-      | on_write_error: policy,
+      | backend: Keyword.get(opts, :backend, :redis),
+        on_write_error: policy,
         transaction_limit: limit,
         transaction_size: 0
     }
 
-    # Register instance immediately so it can accept watch requests
-    # before streaming starts (ts_storage will be empty until first sync)
-    :ok =
-      Vdr.Registry.register(self(), state.id, %Vdr.Handle{
-        callback_module: __MODULE__,
-        handle_state: %{pid: self(), ts_storage: state.ts_storage, ready: false},
-        pid: self()
-      })
+    with :ok <- register(state, false), do: {:ok, state}
+  end
 
-    {:ok, state}
+  defp register(state, diverged) do
+    Vdr.Registry.register(self(), state.id, %Vdr.Handle{
+      backend: state.backend,
+      callback_module: __MODULE__,
+      handle_state: %{
+        pid: self(),
+        ts_storage: state.ts_storage,
+        ready: state.ready,
+        diverged: diverged
+      },
+      pid: self()
+    })
   end
 
   @impl Vdr.RedisStream.Callback
@@ -121,13 +127,7 @@ defmodule Vdr.TSProj do
     # Clear new_ts_storage
     new_state = %{state | ts_storage: state.new_ts_storage, new_ts_storage: nil, ready: true}
 
-    # Update registry with new ts_storage and set ready flag
-    :ok =
-      Vdr.Registry.register(self(), state.id, %Vdr.Handle{
-        callback_module: __MODULE__,
-        handle_state: %{pid: self(), ts_storage: new_state.ts_storage, ready: true},
-        pid: self()
-      })
+    :ok = register(new_state, false)
 
     Enum.each(Vdr.TS.Watch.all_watchers(new_state.watch), fn {pid, ref} ->
       send(pid, {ref, %Vdr.WatchEvent.Init{}})
@@ -173,18 +173,39 @@ defmodule Vdr.TSProj do
   end
 
   defp request_resync(state, reason) do
-    handle_state = %{pid: self(), ts_storage: state.ts_storage, ready: false, diverged: true}
-
-    :ok =
-      Vdr.Registry.register(self(), state.id, %Vdr.Handle{
-        callback_module: __MODULE__,
-        pid: self(),
-        handle_state: handle_state
-      })
+    :ok = register(%{state | ready: false}, true)
 
     {:resync, reason,
      %{state | ready: false, tx_buffer: [], in_transaction: false, transaction_size: 0}}
   end
+
+  @doc false
+  def invalidate(state) do
+    state = %{state | ready: false, pending: [], new_ts_storage: nil}
+    :ok = register(state, true)
+    state
+  end
+
+  @doc false
+  def project(state, []), do: {:ok, state}
+  def project(%{new_ts_storage: nil, buffered: true} = state, ops), do: stage(state, ops)
+
+  def project(state, ops) do
+    storage = state.new_ts_storage || state.ts_storage
+    projected_results(ops, Vdr.TS.tx(storage, ops, true), state)
+  end
+
+  # A failed transaction invalidates the store. Suppress updates for earlier commands.
+  defp projected_results(ops, results, %{backend: backend} = state)
+       when backend != :redis and is_list(results) do
+    if Enum.all?(results, &match?({:ok, _}, &1)) do
+      process_tx_results(ops, :ok, state)
+    else
+      request_resync(state, :write_failed)
+    end
+  end
+
+  defp projected_results(ops, results, state), do: process_tx_results(ops, results, state)
 
   @impl Vdr.RedisStream.Callback
   def handle_call(%__MODULE__{} = state, {:watch, pid, db, key, ref}) do
@@ -414,7 +435,7 @@ defmodule Vdr.TSProj do
 
     Enum.reduce_while(Enum.reverse(state.pending), {:ok, %{state | pending: []}}, fn
       {ticket, commands}, {:ok, state} ->
-        case process_tx_results(commands, Vdr.TS.ticket_result(ticket), state) do
+        case projected_results(commands, Vdr.TS.ticket_result(ticket), state) do
           {:ok, _} = ok -> {:cont, ok}
           error -> {:halt, error}
         end

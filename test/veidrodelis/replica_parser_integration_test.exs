@@ -496,11 +496,9 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     {:ok, replica} =
       Veidrodelis.start_link(
         id: instance,
-        host: "127.0.0.1",
-        port: port,
         commit_interval: 30_000,
-        ack_interval_ms: 60_000,
-        reconnect_delay_ms: 10
+        reconnect_delay_ms: 10,
+        backend: {:redis, [host: "127.0.0.1", port: port, ack_interval_ms: 60_000]}
       )
 
     socket = accept_psync(listener, "?", -1)
@@ -546,10 +544,8 @@ defmodule Vdr.RedisStream.ParserIntegrationTest do
     {:ok, _} =
       Veidrodelis.start_link(
         id: instance,
-        host: "127.0.0.1",
-        port: port,
         reconnect_delay_ms: 10,
-        ack_interval_ms: 60_000
+        backend: {:redis, [host: "127.0.0.1", port: port, ack_interval_ms: 60_000]}
       )
 
     socket = accept_psync(listener, "?", -1)

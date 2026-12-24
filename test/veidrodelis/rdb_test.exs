@@ -198,14 +198,13 @@ defmodule Vdr.RedisStream.RDBTest do
 
       opts = [
         id: @id,
-        host: @valkey[:host],
-        port: @valkey[:port]
+        backend: {:redis, [host: @valkey[:host], port: @valkey[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       # Wait for data to be fully processed
@@ -433,7 +432,7 @@ defmodule Vdr.RedisStream.RDBTest do
 
       write_list.("large:snapshot")
       id = :large_list_projection
-      {:ok, _} = Veidrodelis.start_link([id: id] ++ @valkey)
+      {:ok, _} = Veidrodelis.start_link(id: id, backend: {:redis, @valkey})
 
       assert_within 60_000 do
         assert {:ok, 2_000_000} = Veidrodelis.llen(id, 0, "large:snapshot")
@@ -458,10 +457,15 @@ defmodule Vdr.RedisStream.RDBTest do
       snapshot_entries = write_large_entries(valkey, "snap:")
 
       id = "large_entries_test_id"
-      {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+      {:ok, vdr} =
+        Veidrodelis.start_link(
+          id: id,
+          backend: {:redis, [host: @valkey[:host], port: @valkey[:port]]}
+        )
 
       assert_within 30_000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       assert_large_entries_replicated(valkey, id, snapshot_entries)
@@ -569,14 +573,13 @@ defmodule Vdr.RedisStream.RDBTest do
       # Start Veidrodelis
       opts = [
         id: id,
-        host: @valkey[:host],
-        port: @valkey[:port]
+        backend: {:redis, [host: @valkey[:host], port: @valkey[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       # Verify that supported data was replicated correctly
@@ -823,10 +826,15 @@ defmodule Vdr.RedisStream.RDBTest do
         Redix.command!(valkey, ["SET", "evictable", "value"])
 
         id = "eviction_metadata_test_id"
-        {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+        {:ok, vdr} =
+          Veidrodelis.start_link(
+            id: id,
+            backend: {:redis, [host: @valkey[:host], port: @valkey[:port]]}
+          )
 
         assert_within 5000 do
-          assert :streaming == Veidrodelis.get_replication_state(vdr)
+          assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
         end
 
         assert {:ok, "value"} == Veidrodelis.get(id, 0, "evictable")
@@ -856,10 +864,15 @@ defmodule Vdr.RedisStream.RDBTest do
       Redix.command!(valkey, ["SET", "key_with_functions", "value"])
 
       id = "function_libraries_test_id"
-      {:ok, vdr} = Veidrodelis.start_link(id: id, host: @valkey[:host], port: @valkey[:port])
+
+      {:ok, vdr} =
+        Veidrodelis.start_link(
+          id: id,
+          backend: {:redis, [host: @valkey[:host], port: @valkey[:port]]}
+        )
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       assert {:ok, "value"} == Veidrodelis.get(id, 0, "key_with_functions")

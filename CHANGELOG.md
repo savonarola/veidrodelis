@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+- Start each projection with `id:` and `backend: {name, options}`. Move flat Redis and Valkey options into `backend: {:redis, options}`. Keep reconnect, commit and Lua limits at the top level.
+- Move `get_connected_to/1` and `get_replication_state/1` to `Veidrodelis.Redis`. Use `Veidrodelis.backend/1`, `status/1` and `ready?/1` for any projection.
+- Follow compacted Kafka topics, MQTT subscriptions and PostgreSQL publications. Supply a callback module to map source records to local writes. See the [projection guide](doc/projections.md).
+
 ## 0.2.0
 
 ### Standalone storage and writes

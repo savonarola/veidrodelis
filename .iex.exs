@@ -25,17 +25,21 @@ defmodule RS do
     {:ok, pid} =
       Veidrodelis.start_link(
         id: id,
-        sentinel: [
-          sentinels: [
-            [host: "localhost", port: 27379],
-            [host: "localhost", port: 27380],
-            [host: "localhost", port: 27381]
-          ],
-          group: "myprimary",
-          role: :primary,
-          timeout: 5000,
-          host_map: fn _host -> "localhost" end
-        ]
+        backend:
+          {:redis,
+           [
+             sentinel: [
+               sentinels: [
+                 [host: "localhost", port: 27379],
+                 [host: "localhost", port: 27380],
+                 [host: "localhost", port: 27381]
+               ],
+               group: "myprimary",
+               role: :primary,
+               timeout: 5000,
+               host_map: fn _host -> "localhost" end
+             ]
+           ]}
       )
 
     pid
@@ -46,17 +50,21 @@ defmodule RS do
     {:ok, pid} =
       Veidrodelis.start_link(
         id: id,
-        sentinel: [
-          sentinels: [
-            [host: "localhost", port: 27379],
-            [host: "localhost", port: 27380],
-            [host: "localhost", port: 27381]
-          ],
-          group: "myprimary",
-          role: :replica,
-          timeout: 5000,
-          host_map: fn _host -> "localhost" end
-        ]
+        backend:
+          {:redis,
+           [
+             sentinel: [
+               sentinels: [
+                 [host: "localhost", port: 27379],
+                 [host: "localhost", port: 27380],
+                 [host: "localhost", port: 27381]
+               ],
+               group: "myprimary",
+               role: :replica,
+               timeout: 5000,
+               host_map: fn _host -> "localhost" end
+             ]
+           ]}
       )
 
     pid

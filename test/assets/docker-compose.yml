@@ -1,4 +1,33 @@
 services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: vdr_test
+    command: ["postgres", "-c", "wal_level=logical"]
+    ports:
+      - "127.0.0.1:15432:5432"
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    command: ["mosquitto", "-c", "/mosquitto-no-auth.conf"]
+    ports:
+      - "127.0.0.1:11883:1883"
+
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:19093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:19092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:19093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_CLEANUP_POLICY: compact
+      KAFKA_NUM_PARTITIONS: 2
+    ports:
+      - "127.0.0.1:19092:19092"
+
   valkey-fuzz:
     image: valkey/valkey:9.2.1-alpine
     container_name: veidrodelis-valkey-fuzz

@@ -3,7 +3,7 @@ defmodule ReadLatency do
     opts = [host: host, port: String.to_integer(port)]
     {:ok, primary} = Redix.start_link(opts)
     {:ok, replica} = Redix.start_link(host: {:local, socket})
-    {:ok, projection} = Veidrodelis.start_link([id: :latency] ++ opts)
+    {:ok, projection} = Veidrodelis.start_link(id: :latency, backend: {:redis, opts})
     wait_for_snapshot(projection, 600)
 
     expected = Redix.command!(primary, ["GET", key])
@@ -20,7 +20,7 @@ defmodule ReadLatency do
   defp wait_for_snapshot(_, 0), do: raise("replication did not start")
 
   defp wait_for_snapshot(pid, attempts) do
-    unless Veidrodelis.get_replication_state(pid) == :streaming do
+    unless Veidrodelis.Redis.get_replication_state(pid) == :streaming do
       Process.sleep(100)
       wait_for_snapshot(pid, attempts - 1)
     end

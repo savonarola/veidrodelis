@@ -282,10 +282,10 @@ defmodule Vdr.RedisTupleModuleTest do
 
   test "Veidrodelis receives ordinary writes with the packed bytes", %{redis: r, opts: opts} do
     id = :tuple_module_replica
-    {:ok, replica} = V.start_link([id: id] ++ opts)
+    {:ok, replica} = V.start_link(id: id, backend: {:redis, opts})
 
     assert_within 5000 do
-      assert :streaming == V.get_replication_state(replica)
+      assert :streaming == V.Redis.get_replication_state(replica)
     end
 
     key = <<1, "group", 0>>

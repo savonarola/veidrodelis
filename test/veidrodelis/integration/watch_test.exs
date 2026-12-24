@@ -263,20 +263,19 @@ defmodule Veidrodelis.Integration.WatchTest do
       {:ok, vdr2} =
         Veidrodelis.start_link(
           id: :watch_init_test,
-          host: redis_host(),
-          port: redis_port()
+          backend: {:redis, [host: redis_host(), port: redis_port()]}
         )
 
       # Wait for replication to actually start (reach :replication internal state)
       # This is when the replica accepts callback calls
       # External states that indicate :replication are :rdb_transfer and :streaming
       assert_within 2000 do
-        state = Veidrodelis.get_replication_state(vdr2)
+        state = Veidrodelis.Redis.get_replication_state(vdr2)
         assert state in [:rdb_transfer, :streaming]
       end
 
       # Get current state to determine if Init was already sent
-      current_state = Veidrodelis.get_replication_state(vdr2)
+      current_state = Veidrodelis.Redis.get_replication_state(vdr2)
 
       # Subscribe to key
       :ok = Veidrodelis.watch(:watch_init_test, 0, "init:key", ref)

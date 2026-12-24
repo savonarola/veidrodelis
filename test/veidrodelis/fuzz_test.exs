@@ -197,10 +197,12 @@ defmodule Veidrodelis.FuzzTest do
   defp connect(port, id, policy \\ :resync) do
     {:ok, redis} = Redix.start_link(port: port)
     Redix.command!(redis, ["FLUSHALL"])
-    {:ok, _} = Veidrodelis.start_link(id: id, port: port, on_write_error: policy)
+
+    {:ok, _} =
+      Veidrodelis.start_link(id: id, backend: {:redis, [port: port, on_write_error: policy]})
 
     assert_within 5000 do
-      assert :streaming == Veidrodelis.get_replication_state(id)
+      assert :streaming == Veidrodelis.Redis.get_replication_state(id)
     end
 
     {redis, id}

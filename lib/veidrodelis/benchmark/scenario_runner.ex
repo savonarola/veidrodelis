@@ -1,4 +1,5 @@
 defmodule Vdr.Benchmark.ScenarioRunner do
+  @compile {:no_warn_undefined, Redix}
   @moduledoc false
 
   # Runs benchmark scenarios and collects metrics.

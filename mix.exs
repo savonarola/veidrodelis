@@ -5,6 +5,7 @@ defmodule Veidrodelis.MixProject do
   @github_url "https://github.com/savonarola/veidrodelis"
   @doc_extras [
     "doc/about.md",
+    "doc/projections.md",
     "doc/benchmarks.md",
     "LICENSE",
     "redis-module/README.md": [filename: "redis-tuple-module"]
@@ -16,7 +17,8 @@ defmodule Veidrodelis.MixProject do
       version: @version,
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      description: "In-process storage for Elixir, standalone or as a Valkey replica",
+      description:
+        "In-process Elixir storage and local views of Redis, Valkey, Kafka, MQTT and PostgreSQL",
       deps: deps(),
       erlc_paths: ["src"],
       compilers: Mix.compilers(),
@@ -74,6 +76,9 @@ defmodule Veidrodelis.MixProject do
       {:rustler, "~> 0.36", runtime: false},
       {:telemetry, "~> 1.0"},
       {:redix, "~> 1.5", optional: true},
+      {:kafka_ex, "~> 1.2.0", optional: true},
+      {:emqtt, "~> 1.16", optional: true},
+      {:postgrex, "~> 0.23.1", optional: true},
       {:castore, ">= 0.0.0", only: [:dev, :test]},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:req, "~> 0.5", only: :test},

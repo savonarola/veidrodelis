@@ -28,8 +28,7 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Immediately try to read - should get error (either :not_connected or :not_ready)
@@ -38,7 +37,7 @@ defmodule Veidrodelis.DoubleBufferTest do
 
       # Wait for streaming to start
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       Veidrodelis.stop(pid)
@@ -54,13 +53,12 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Wait for streaming to start
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Should now be ready and have the data
@@ -82,13 +80,12 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Wait for streaming
       assert_within 2000 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Verify all data types
@@ -121,13 +118,12 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Wait for streaming
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       assert {:ok, "value1"} == Veidrodelis.get(@test_id, 0, "key1")
@@ -156,12 +152,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       assert {:ok, "initial"} == Veidrodelis.get(@test_id, 0, "update_key")
@@ -187,13 +182,12 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Wait for streaming
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # All keys should be present (atomic swap completed)
@@ -213,13 +207,12 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Wait for streaming
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Verify all keys are present
@@ -240,8 +233,7 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       # Immediately check - should get error (either :not_connected or :not_ready)
@@ -250,7 +242,7 @@ defmodule Veidrodelis.DoubleBufferTest do
 
       # Wait for streaming
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Now should be ready
@@ -265,12 +257,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Existing key returns value
@@ -290,12 +281,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Test various list operations
@@ -313,12 +303,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       # Test various hash operations
@@ -345,12 +334,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       assert {:ok, 3} == Veidrodelis.scard(@test_id, 0, "myset")
@@ -368,12 +356,11 @@ defmodule Veidrodelis.DoubleBufferTest do
       {:ok, pid} =
         Veidrodelis.start_link(
           id: @test_id,
-          host: @redis_host,
-          port: @redis_port
+          backend: {:redis, [host: @redis_host, port: @redis_port]}
         )
 
       assert_within 1500 do
-        assert :streaming == Veidrodelis.get_replication_state(pid)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(pid)
       end
 
       assert {:ok, 3} == Veidrodelis.zcard(@test_id, 0, "myzset")

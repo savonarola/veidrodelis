@@ -32,8 +32,10 @@ defmodule StagedWrites do
         for chunk <- Enum.chunk_every(data, 1000),
             do: Redix.command!(redis, ["SADD", key | chunk])
 
-        {:ok, _} = V.start_link([id: :bench, port: integer("PORT", 0)] ++ opts)
-        wait(fn -> V.get_replication_state(:bench) == :streaming end)
+        {:ok, _} =
+          V.start_link([id: :bench, backend: {:redis, [port: integer("PORT", 0)]}] ++ opts)
+
+        wait(fn -> V.Redis.get_replication_state(:bench) == :streaming end)
         {redis, modes ++ ["replica"]}
       else
         {nil, modes}

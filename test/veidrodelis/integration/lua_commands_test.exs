@@ -24,7 +24,10 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
     {:ok, _} =
       Veidrodelis.start_link(
-        @redis ++ [id: @id, lua_instruction_limit: 10_000, lua_memory_limit: 1024 * 1024]
+        id: @id,
+        backend: {:redis, @redis},
+        lua_instruction_limit: 10_000,
+        lua_memory_limit: 1024 * 1024
       )
 
     {:ok, initial} = Veidrodelis.lua_load(@id, "return ts.get('lua:key')")
@@ -110,10 +113,10 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
   describe "lua smoke test" do
     test "scripts share globals and reset the instruction budget between reads" do
-      {:ok, _} = Veidrodelis.start_link([id: @id] ++ @redis)
+      {:ok, _} = Veidrodelis.start_link(id: @id, backend: {:redis, @redis})
 
       assert_within 5000 do
-        assert Veidrodelis.get_replication_state(@id) == :streaming
+        assert Veidrodelis.Redis.get_replication_state(@id) == :streaming
       end
 
       for name <-
@@ -160,15 +163,14 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       # Wait for streaming state
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       db = 0
@@ -330,14 +332,13 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       script = """
@@ -396,14 +397,13 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       script = """
@@ -439,14 +439,13 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       Process.sleep(200)
@@ -495,14 +494,13 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       db = 0
@@ -530,14 +528,13 @@ defmodule Veidrodelis.Integration.LuaCommandsTest do
 
       opts = [
         id: @id,
-        host: @redis[:host],
-        port: @redis[:port]
+        backend: {:redis, [host: @redis[:host], port: @redis[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       db = 0

@@ -1,4 +1,5 @@
 defmodule Vdr.RedisStream.SentinelConnector do
+  @compile {:no_warn_undefined, Redix}
   @moduledoc false
   # Internal module for Redis Sentinel discovery and connection.
   #

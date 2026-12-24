@@ -1175,14 +1175,13 @@ defmodule Veidrodelis.IntegrationTest do
 
       opts = [
         id: @id,
-        host: conn_opts[:host],
-        port: conn_opts[:port]
+        backend: {:redis, [host: conn_opts[:host], port: conn_opts[:port]]}
       ]
 
       {:ok, vdr} = Veidrodelis.start_link(opts)
 
       assert_within 5000 do
-        assert :streaming == Veidrodelis.get_replication_state(vdr)
+        assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
       end
 
       Logger.info("=== [Veidrodelis] Phase 3: Verifying RDB data via query API ===")

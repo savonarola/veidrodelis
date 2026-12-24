@@ -1,4 +1,5 @@
 defmodule Vdr.Benchmark.LagTracker do
+  @compile {:no_warn_undefined, Redix}
   @moduledoc false
 
   # Tracks replication lag by monitoring timestamp markers in the data stream.

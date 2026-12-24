@@ -31,12 +31,11 @@ defmodule IntegrationHelpers do
     {:ok, vdr} =
       Veidrodelis.start_link(
         id: @id,
-        host: @redis_host,
-        port: @redis_port
+        backend: {:redis, [host: @redis_host, port: @redis_port]}
       )
 
     assert_within 5000 do
-      assert :streaming == Veidrodelis.get_replication_state(vdr)
+      assert :streaming == Veidrodelis.Redis.get_replication_state(vdr)
     end
 
     {:ok, redis: redis, vdr: vdr}
