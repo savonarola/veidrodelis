@@ -20,6 +20,7 @@ defmodule Veidrodelis.MixProject do
       description:
         "In-process Elixir storage and local views of Redis, Valkey, Kafka, MQTT and PostgreSQL",
       deps: deps(),
+      dialyzer: [plt_add_apps: [:kafka_ex]],
       erlc_paths: ["src"],
       compilers: Mix.compilers(),
       erlc_options: [:debug_info],
@@ -76,8 +77,11 @@ defmodule Veidrodelis.MixProject do
       {:rustler, "~> 0.36", runtime: false},
       {:telemetry, "~> 1.0"},
       {:redix, "~> 1.5", optional: true},
-      {:kafka_ex, "~> 1.2.0", optional: true},
+      {:kafka_ex, "~> 1.2.0", optional: true, runtime: false},
       {:emqtt, "~> 1.16", optional: true},
+      # Hex lists quicer as mandatory even when emqtt disables QUIC in rebar.
+      {:quicer, "0.2.15",
+       only: [:dev, :test], override: true, compile: false, app: false, runtime: false},
       {:postgrex, "~> 0.23.1", optional: true},
       {:castore, ">= 0.0.0", only: [:dev, :test]},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

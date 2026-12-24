@@ -74,7 +74,9 @@ Every instance reads every partition. Order holds within a partition. The client
 
 ## MQTT
 
-Add `{:emqtt, "~> 1.16"}`. This example serves an empty store immediately. It stores empty payloads too.
+Add `{:emqtt, "~> 1.16"}`. The projection uses TCP or TLS. To skip the native QUIC build with emqtt 1.16.2, set `BUILD_WITHOUT_QUIC=1` when compiling dependencies and add `{:quicer, "0.2.15", override: true, compile: false, app: false, runtime: false}` to the application's dependencies. Hex lists `quicer` as mandatory even when emqtt disables QUIC. Only use the override if no other dependency needs QUIC.
+
+This example serves an empty store immediately. It stores empty payloads too.
 
 ```elixir
 defmodule DeviceState do

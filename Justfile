@@ -1,4 +1,5 @@
 HOST := `hostname`
+export BUILD_WITHOUT_QUIC := "1"
 
 format:
     mix format

@@ -1,3 +1,5 @@
+Application.put_env(:kafka_ex, :disable_default_worker, true)
+{:ok, _} = Application.ensure_all_started(:kafka_ex)
 Application.ensure_all_started(:veidrodelis)
 ExUnit.start(exclude: [:slow, :fuzz])
 Logger.configure(level: :error)
