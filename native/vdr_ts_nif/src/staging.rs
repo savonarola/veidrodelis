@@ -70,7 +70,7 @@ impl Input {
 }
 
 enum Output {
-    Single(Result<standalone::Reply, &'static str>),
+    Batch(standalone::Replies),
     Term(OwnedEnv, SavedTerm),
 }
 
@@ -136,7 +136,7 @@ fn ticket_result<'a>(env: Env<'a>, ticket: &Ticket) -> Term<'a> {
     }
     let result = ticket.result.lock();
     match result.as_ref().unwrap() {
-        Output::Single(result) => result.encode(env),
+        Output::Batch(results) => results.encode(env),
         Output::Term(heap, value) => heap.run(|src| value.load(src).in_env(env)),
     }
 }
@@ -256,14 +256,7 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     for request in &mut batch {
         let db = request.db;
         let result = match &mut request.input {
-            Input::Batch(commands) => match commands.run(&mut inner, db) {
-                standalone::Replies::Single(result) => Output::Single(result),
-                standalone::Replies::List(results) => {
-                    let heap = OwnedEnv::new();
-                    let result = heap.run(|env| heap.save((atoms::ok(), results).encode(env)));
-                    Output::Term(heap, result)
-                }
-            },
+            Input::Batch(commands) => Output::Batch(commands.run(&mut inner, db)),
             Input::Term(heap, input, replica) => {
                 let heap = heap.take().unwrap();
                 let result = heap.run(|env| {

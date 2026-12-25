@@ -2,6 +2,48 @@ defmodule Veidrodelis.StagedWritesTest do
   use ExUnit.Case, async: true
   alias Veidrodelis, as: V
 
+  test "queued commands and lists preserve scalar results and errors in order" do
+    {:ok, store} = V.standalone_storage()
+    field = <<0, 255>>
+
+    commands = [
+      {:set, "", "2"},
+      {:setnx, "", "ignored"},
+      {:incr, ""},
+      {:decr, ""},
+      {:incrby, "", -5},
+      {:decrby, "", -10},
+      {:hset, "h", field, "9"},
+      {:hsetnx, "h", field, "0"},
+      {:hincrby, "h", field, -1},
+      {:hdel, "h", [field]},
+      {:sadd, "s", [""]},
+      {:sadd, "s", [""]},
+      {:srem, "s", [""]},
+      {:del, ""},
+      {:unlink, ""},
+      {:set, "n", "9223372036854775807"},
+      {:incr, "n"},
+      {:decr, "n"}
+    ]
+
+    expected =
+      Enum.map([true, false, 3, 2, -3, 7, 1, false, 8, 1, 1, 0, 1, 1, 0, true], &{:ok, &1}) ++
+        [{:error, "increment would overflow"}, {:ok, 9_223_372_036_854_775_806}]
+
+    tickets =
+      for cmd <- commands do
+        {:ok, ticket} = V.write_async(store, 1, cmd)
+        ticket
+      end
+
+    {:ok, batch} = V.write_tx_async(store, 2, commands)
+    assert :ok = V.await(batch)
+    assert Enum.map(tickets, &V.result/1) == expected
+    assert {:ok, ^expected} = V.result(batch)
+    assert {:ok, ^expected} = V.result(batch)
+  end
+
   test "queued lists retain their shape and fall back without replaying a prefix" do
     {:ok, store} = V.standalone_storage()
     {:ok, empty} = V.write_tx_async(store, 0, [])
@@ -47,6 +89,25 @@ defmodule Veidrodelis.StagedWritesTest do
         assert V.get(store, count, <<i::16>>) == {:ok, :binary.copy(<<i::16>>, 95)}
       end
     end
+  end
+
+  test "repeated commands execute separately and their replies outlive the store" do
+    ticket =
+      Task.await(
+        Task.async(fn ->
+          {:ok, store} = V.standalone_storage()
+          commands = List.duplicate({:incr, "n"}, 64) ++ [{:incr, "m"}]
+          {:ok, ticket} = V.write_tx_async(store, 0, commands)
+          ticket
+        end)
+      )
+
+    {pid, _, _} = ticket
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
+    assert :ok = V.await(ticket)
+    expected = Enum.map(1..64, &{:ok, &1}) ++ [{:ok, 1}]
+    assert {:ok, ^expected} = V.result(ticket)
   end
 
   test "plain and scripted batches stay ordered while Lua readers run" do

@@ -119,6 +119,22 @@ pub(crate) enum Replies {
     List(Vec<Result<Reply, &'static str>>),
 }
 
+impl Encoder for Replies {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Self::Single(result) => result.encode(env),
+            Self::List(results) => {
+                let list = results
+                    .iter()
+                    .rfold(Term::list_new_empty(env), |tail, result| {
+                        tail.list_prepend(result)
+                    });
+                (atoms::ok(), list).encode(env)
+            }
+        }
+    }
+}
+
 pub(crate) enum Reply {
     Bool(bool),
     Int(i64),
