@@ -5,22 +5,139 @@ use smallvec::SmallVec;
 const MAX_COMMANDS: usize = 8;
 const MAX_BYTES: usize = 4096;
 
-enum Scalar<'a> {
-    Set(&'a [u8], &'a [u8]),
-    SetNx(&'a [u8], &'a [u8]),
-    Del(&'a [u8]),
-    Incr(&'a [u8], i64),
-    HSet(&'a [u8], &'a [u8], &'a [u8]),
-    HSetNx(&'a [u8], &'a [u8], &'a [u8]),
-    HDel(&'a [u8], &'a [u8]),
-    HIncr(&'a [u8], &'a [u8], i64),
-    SAdd(&'a [u8], &'a [u8]),
-    SRem(&'a [u8], &'a [u8]),
+type Scalar<'a> = Command<&'a [u8]>;
+
+#[derive(Clone, Copy)]
+enum Command<T> {
+    Set(T, T),
+    SetNx(T, T),
+    Del(T),
+    Incr(T, i64),
+    HSet(T, T, T),
+    HSetNx(T, T, T),
+    HDel(T, T),
+    HIncr(T, T, i64),
+    SAdd(T, T),
+    SRem(T, T),
+}
+
+impl<T> Command<T> {
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> Command<U> {
+        match self {
+            Self::Set(k, v) => Command::Set(f(k), f(v)),
+            Self::SetNx(k, v) => Command::SetNx(f(k), f(v)),
+            Self::Del(k) => Command::Del(f(k)),
+            Self::Incr(k, n) => Command::Incr(f(k), n),
+            Self::HSet(k, field, v) => Command::HSet(f(k), f(field), f(v)),
+            Self::HSetNx(k, field, v) => Command::HSetNx(f(k), f(field), f(v)),
+            Self::HDel(k, field) => Command::HDel(f(k), f(field)),
+            Self::HIncr(k, field, n) => Command::HIncr(f(k), f(field), n),
+            Self::SAdd(k, m) => Command::SAdd(f(k), f(m)),
+            Self::SRem(k, m) => Command::SRem(f(k), f(m)),
+        }
+    }
+}
+
+// Bound decoding on normal schedulers and keep large binaries in the saved term.
+const MAX_QUEUED_COMMANDS: usize = 256;
+const MAX_QUEUED_BYTES_PER_COMMAND: usize = 192;
+const _: () = assert!(MAX_QUEUED_COMMANDS * MAX_QUEUED_BYTES_PER_COMMAND <= u16::MAX as usize);
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u16,
+    end: u16,
+}
+
+enum Commands {
+    Single(Command<Span>),
+    List(Vec<Command<Span>>),
+}
+
+pub(crate) struct Batch {
+    commands: Commands,
+    bytes: SmallVec<[u8; 32]>,
+}
+
+impl Batch {
+    pub(crate) fn new(input: Term, weight: usize) -> Option<Self> {
+        if weight > MAX_QUEUED_COMMANDS {
+            return None;
+        }
+        let mut bytes = SmallVec::<[u8; 32]>::with_capacity(weight * 16);
+        let mut pack = |term| {
+            let command = scalar(term)?;
+            let (key, payload) = command.key_and_payload_size();
+            if key.len() + payload > MAX_QUEUED_BYTES_PER_COMMAND {
+                return None;
+            }
+            Some(command.map(|arg| {
+                let start = bytes.len() as u16;
+                bytes.extend_from_slice(arg);
+                Span {
+                    start,
+                    end: bytes.len() as u16,
+                }
+            }))
+        };
+        let commands = if input.is_list() {
+            let mut commands = Vec::with_capacity(weight);
+            let mut previous = None;
+            for term in input.decode::<ListIterator>().ok()? {
+                // Repeated references to the same tuple can share argument spans.
+                // Compare handles only within this submission's environment.
+                let command = match previous {
+                    Some((handle, command)) if handle == term.as_c_arg() => command,
+                    _ => pack(term)?,
+                };
+                previous = Some((term.as_c_arg(), command));
+                commands.push(command);
+            }
+            Commands::List(commands)
+        } else {
+            Commands::Single(pack(input)?)
+        };
+        Some(Self { commands, bytes })
+    }
+
+    pub(crate) fn run(&self, inner: &mut StorageInner, db: u64) -> Replies {
+        let bytes = self.bytes.as_slice();
+        let mut run = |command: &Command<Span>| {
+            command
+                .map(|span| &bytes[span.start as usize..span.end as usize])
+                .run(inner, db)
+        };
+        match &self.commands {
+            Commands::Single(command) => Replies::Single(run(command)),
+            Commands::List(commands) => Replies::List(commands.iter().map(run).collect()),
+        }
+    }
+}
+
+pub(crate) enum Replies {
+    Single(Result<Reply, &'static str>),
+    List(Vec<Result<Reply, &'static str>>),
+}
+
+pub(crate) enum Reply {
+    Bool(bool),
+    Int(i64),
+    Count(usize),
+}
+
+impl Encoder for Reply {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Self::Bool(value) => value.encode(env),
+            Self::Int(value) => value.encode(env),
+            Self::Count(value) => value.encode(env),
+        }
+    }
 }
 
 impl Scalar<'_> {
-    fn bounded(&self, inner: &StorageInner, db: u64, count: usize) -> bool {
-        let (key, bytes) = match *self {
+    fn key_and_payload_size(&self) -> (&[u8], usize) {
+        match *self {
             Self::Set(k, v)
             | Self::SetNx(k, v)
             | Self::HDel(k, v)
@@ -29,7 +146,11 @@ impl Scalar<'_> {
             | Self::SRem(k, v) => (k, v.len()),
             Self::HSet(k, f, v) | Self::HSetNx(k, f, v) => (k, f.len() + v.len()),
             Self::Del(k) | Self::Incr(k, _) => (k, 0),
-        };
+        }
+    }
+
+    fn bounded(&self, inner: &StorageInner, db: u64, count: usize) -> bool {
+        let (key, bytes) = self.key_and_payload_size();
         if key.len() + bytes > MAX_BYTES {
             return false;
         }
@@ -61,26 +182,21 @@ impl Scalar<'_> {
         }
     }
 
-    fn apply<'a>(
-        &self,
-        env: Env<'a>,
-        inner: &mut StorageInner,
-        db: u64,
-    ) -> Result<Term<'a>, &'static str> {
+    fn run(&self, inner: &mut StorageInner, db: u64) -> Result<Reply, &'static str> {
         Ok(match *self {
             Self::Set(k, v) => {
                 inner.set(db, k, v);
-                true.encode(env)
+                Reply::Bool(true)
             }
-            Self::SetNx(k, v) => inner.setnx(db, k, v).encode(env),
-            Self::Del(k) => inner.del(db, k).encode(env),
-            Self::Incr(k, n) => inner.incrby(db, k, n)?.encode(env),
-            Self::HSet(k, f, v) => inner.hset(db, k, f, v)?.encode(env),
-            Self::HSetNx(k, f, v) => inner.hsetnx(db, k, f, v)?.encode(env),
-            Self::HDel(k, f) => inner.hdel(db, k, &[f])?.encode(env),
-            Self::HIncr(k, f, n) => inner.hincrby(db, k, f, n)?.encode(env),
-            Self::SAdd(k, m) => inner.sadd(db, k, &[m])?.encode(env),
-            Self::SRem(k, m) => inner.srem(db, k, &[m])?.encode(env),
+            Self::SetNx(k, v) => Reply::Bool(inner.setnx(db, k, v)),
+            Self::Del(k) => Reply::Count(inner.del(db, k)),
+            Self::Incr(k, n) => Reply::Int(inner.incrby(db, k, n)?),
+            Self::HSet(k, f, v) => Reply::Count(inner.hset(db, k, f, v)?),
+            Self::HSetNx(k, f, v) => Reply::Bool(inner.hsetnx(db, k, f, v)?),
+            Self::HDel(k, f) => Reply::Count(inner.hdel(db, k, &[f])?),
+            Self::HIncr(k, f, n) => Reply::Int(inner.hincrby(db, k, f, n)?),
+            Self::SAdd(k, m) => Reply::Count(inner.sadd(db, k, &[m])?),
+            Self::SRem(k, m) => Reply::Count(inner.srem(db, k, &[m])?),
         })
     }
 }
@@ -161,7 +277,7 @@ pub(crate) fn try_run<'a>(
         let cmd = scalar(input)?;
         return cmd
             .bounded(inner, db, 1)
-            .then(|| cmd.apply(env, inner, db).encode(env));
+            .then(|| cmd.run(inner, db).encode(env));
     }
     // Check the whole list before mutating anything. A fallback replays it
     // from the beginning, including commands that would return errors.
@@ -182,7 +298,7 @@ pub(crate) fn try_run<'a>(
     }
     let results = commands
         .iter()
-        .map(|cmd| cmd.apply(env, inner, db).encode(env))
+        .map(|cmd| cmd.run(inner, db).encode(env))
         .collect();
     Some((atoms::ok(), read_commands::list(env, &results)).encode(env))
 }
@@ -210,7 +326,7 @@ fn execute<'a>(
     cmd: Term<'a>,
 ) -> Result<Term<'a>, &'static str> {
     if let Some(command) = scalar(cmd) {
-        return command.apply(env, inner, db);
+        return command.run(inner, db).map(|result| result.encode(env));
     }
     mutations::execute(env, inner, db, cmd)
 }

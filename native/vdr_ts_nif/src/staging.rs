@@ -1,8 +1,7 @@
 use crate::{atoms, lua_result, run_script, standalone, write_commands, TStorage};
 use parking_lot::Mutex;
 use rustler::{
-    env::SavedTerm, types::list::ListIterator, Atom, Binary, Encoder, Env, LocalPid, OwnedEnv,
-    ResourceArc, Term,
+    env::SavedTerm, types::list::ListIterator, Encoder, Env, LocalPid, OwnedEnv, ResourceArc, Term,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -53,23 +52,15 @@ struct Request {
 }
 
 enum Input {
-    Increment(Vec<u8>),
-    Set(Vec<u8>, Vec<u8>),
+    Batch(standalone::Batch),
     Term(Option<OwnedEnv>, SavedTerm, Option<bool>),
 }
 
 impl Input {
-    fn new(input: Term, replica: Option<bool>) -> Self {
+    fn new(input: Term, replica: Option<bool>, weight: usize) -> Self {
         if replica.is_none() {
-            if let Ok((op, key)) = input.decode::<(Atom, Binary)>() {
-                if op == atoms::incr() && key.len() <= 64 {
-                    return Self::Increment(key.to_vec());
-                }
-            }
-            if let Ok((op, key, value)) = input.decode::<(Atom, Binary, Binary)>() {
-                if op == atoms::set() && key.len() <= 64 && value.len() <= 64 {
-                    return Self::Set(key.to_vec(), value.to_vec());
-                }
+            if let Some(batch) = standalone::Batch::new(input, weight) {
+                return Self::Batch(batch);
             }
         }
         let heap = OwnedEnv::new();
@@ -79,8 +70,7 @@ impl Input {
 }
 
 enum Output {
-    Increment(Result<i64, &'static str>),
-    Set,
+    Single(Result<standalone::Reply, &'static str>),
     Term(OwnedEnv, SavedTerm),
 }
 
@@ -146,8 +136,7 @@ fn ticket_result<'a>(env: Env<'a>, ticket: &Ticket) -> Term<'a> {
     }
     let result = ticket.result.lock();
     match result.as_ref().unwrap() {
-        Output::Increment(value) => value.encode(env),
-        Output::Set => (atoms::ok(), true).encode(env),
+        Output::Single(result) => result.encode(env),
         Output::Term(heap, value) => heap.run(|src| value.load(src).in_env(env)),
     }
 }
@@ -198,7 +187,7 @@ fn enqueue<'a>(
         1
     };
     let script = !input.is_list() && !input.is_tuple();
-    let input = Input::new(input, replica);
+    let input = Input::new(input, replica, weight);
     let mut q = if wait {
         staging.queue.lock()
     } else if let Some(q) = staging.queue.try_lock() {
@@ -267,11 +256,14 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     for request in &mut batch {
         let db = request.db;
         let result = match &mut request.input {
-            Input::Increment(key) => Output::Increment(inner.incr(db, key)),
-            Input::Set(key, value) => {
-                inner.set(db, key, value);
-                Output::Set
-            }
+            Input::Batch(commands) => match commands.run(&mut inner, db) {
+                standalone::Replies::Single(result) => Output::Single(result),
+                standalone::Replies::List(results) => {
+                    let heap = OwnedEnv::new();
+                    let result = heap.run(|env| heap.save((atoms::ok(), results).encode(env)));
+                    Output::Term(heap, result)
+                }
+            },
             Input::Term(heap, input, replica) => {
                 let heap = heap.take().unwrap();
                 let result = heap.run(|env| {

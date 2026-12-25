@@ -2,6 +2,53 @@ defmodule Veidrodelis.StagedWritesTest do
   use ExUnit.Case, async: true
   alias Veidrodelis, as: V
 
+  test "queued lists retain their shape and fall back without replaying a prefix" do
+    {:ok, store} = V.standalone_storage()
+    {:ok, empty} = V.write_tx_async(store, 0, [])
+    {:ok, one} = V.write_tx_async(store, 0, [{:incr, "n"}])
+    large = :binary.copy("x", 8192)
+
+    for {middle, expected} <- [
+          {{:set, "k", large}, {:ok, true}},
+          {{:sadd, "s", ["a", "b"]}, {:ok, 2}},
+          {{:incrby, "n", :bad}, {:error, "invalid write command or arguments"}}
+        ] do
+      {:ok, ticket} = V.write_tx_async(store, 0, [{:incr, "n"}, middle, {:incr, "n"}])
+      assert :ok = V.await(ticket)
+      assert {:ok, [{:ok, before}, result, {:ok, after_value}]} = V.result(ticket)
+      assert after_value == before + 1
+      assert result == expected
+    end
+
+    assert {:ok, []} = V.result(empty)
+    assert {:ok, [ok: 1]} = V.result(one)
+    assert {:ok, "7"} = V.get(store, 0, "n")
+    assert {:ok, ^large} = V.get(store, 0, "k")
+    assert {:ok, ["a", "b"]} = V.smembers(store, 0, "s")
+  end
+
+  test "queued arguments survive buffer growth and producer exit at the batch limits" do
+    {:ok, store} = V.standalone_storage(commit_interval: 10)
+
+    for count <- [256, 257] do
+      ticket =
+        Task.await(
+          Task.async(fn ->
+            commands = for i <- 1..count, do: {:set, <<i::16>>, :binary.copy(<<i::16>>, 95)}
+            {:ok, ticket} = V.write_tx_async(store, count, commands)
+            ticket
+          end)
+        )
+
+      assert :ok = V.await(ticket)
+      assert V.result(ticket) == {:ok, List.duplicate({:ok, true}, count)}
+
+      for i <- 1..count do
+        assert V.get(store, count, <<i::16>>) == {:ok, :binary.copy(<<i::16>>, 95)}
+      end
+    end
+  end
+
   test "plain and scripted batches stay ordered while Lua readers run" do
     {:ok, store} = V.standalone_storage(commit_interval: 0)
     {:ok, read} = V.lua_load(store, "return ts.get('n')")
