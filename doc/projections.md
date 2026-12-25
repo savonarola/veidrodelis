@@ -75,7 +75,11 @@ Veidrodelis.start_link(id: :products, backend: {:kafka, [
 ]})
 ```
 
-Use a compacted topic with stable key partitioning and retention of live keys. Only a null value calls `handle_tombstone/3`. An empty binary is a value. A null key stops consumption. `Vdr.Kafka.Record` also carries the topic, partition, offset, timestamp and ordered headers.
+Compaction is optional. A rebuild starts at the earliest retained offset in each partition. Keep each key on a stable partition and retain enough records to rebuild the view from scratch.
+
+For example, `ProductNames` needs only the latest value for each live key, so a compacted topic works well. If the projection sums individual changes, use an uncompacted topic and retain every change needed to reconstruct the total.
+
+Only a null value calls `handle_tombstone/3`. An empty binary is a value. A null key stops consumption. `Vdr.Kafka.Record` also carries the topic, partition, offset, timestamp and ordered headers.
 
 Every instance reads every partition. Order holds within a partition. The client captures an exclusive end offset for each partition at startup. Once all targets have been reached, `handle_replay_end(status, state)` defaults to `{:ready, [], state}`. Implement it to defer publication or write a summary. Compaction can remove older records during replay. Use the targets to measure progress and build the view from current values. Counts of records processed can differ between replays.
 

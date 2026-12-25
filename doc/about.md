@@ -1,10 +1,14 @@
 # Veidrodelis
 
-Veidrodelis provides Redis-like data structures (strings, hashes, lists, sets and sorted sets) inside the Erlang virtual machine (BEAM).
+Veidrodelis is a transactional, in-process data store for Elixir with Redis-like data structures. It stores strings, hashes, lists, sets and sorted sets inside the Erlang virtual machine (BEAM).
 
 Use `Veidrodelis.standalone_storage/0` for data local to one BEAM VM. To follow Redis, Valkey, Kafka, MQTT or PostgreSQL, start a projection in each VM with `Veidrodelis.start_link/1`. All stores use the same read functions. See [Local projections](projections.md) for examples and recovery rules.
 
-Veidrodelis works best with many readers and a few producers that can batch writes. Prefer ETS when most operations access independent keys or each write needs a fast synchronous reply. See the [benchmarks](benchmarks.md) for examples of both workloads.
+Veidrodelis works best under heavy read load with little write contention. During Redis replication, Veidrodelis applies updates from one ordered stream. The application reads the local copy directly inside the BEAM VM.
+
+Use `hmget` to fetch several fields at once. Use `read_tx` when several keys must reflect the same version of the data.
+
+Veidrodelis serializes commits within each store. Prefer ETS for concurrent writes to independent keys, fast synchronous counters or arbitrary Erlang terms. Single-key read performance depends on the workload and ETS table options. See the [benchmarks](benchmarks.md) for read and write rates under load.
 
 ## Standalone storage
 
