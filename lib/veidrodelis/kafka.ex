@@ -1,6 +1,7 @@
 defmodule Veidrodelis.Kafka do
   @moduledoc """
-  Follow all partitions of one compacted topic with `backend: {:kafka, options}`.
+  Follow all partitions of one Kafka topic with `backend: {:kafka, options}`.
+  The topic must retain enough records to rebuild the projection from scratch.
   Set `:brokers`, `:topic` and a `Vdr.Kafka.Projection` callback module.
   Each instance tracks its own next offsets in memory. It never joins a group.
   """

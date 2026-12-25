@@ -3,6 +3,69 @@ defmodule Veidrodelis.SynchronousWritesTest do
   alias Veidrodelis, as: V
   alias Vdr.TS
 
+  test "concurrent readers see both keys at the same committed version" do
+    {:ok, store} = V.standalone_storage(commit_interval: 0)
+    {:ok, _} = V.write_tx(store, 0, [{:set, "a", "0"}, {:set, "b", "0"}])
+    writes = [{:incr, "a"}, {:incr, "b"}]
+    reads = [{:get, "a"}, {:get, "b"}]
+    parent = self()
+
+    start = fn ->
+      send(parent, :ready)
+
+      receive do
+        :go -> :ok
+      end
+    end
+
+    readers =
+      for _ <- 1..16 do
+        Task.async(fn ->
+          start.()
+
+          Enum.reduce(1..2000, 0, fn _, previous ->
+            assert {:ok, [{:ok, a}, {:ok, a}]} = V.read_tx(store, 0, reads)
+            current = String.to_integer(a)
+            assert current >= previous
+            current
+          end)
+        end)
+      end
+
+    writers =
+      for mode <- [:sync, :async, :sync, :async] do
+        Task.async(fn ->
+          start.()
+
+          for _ <- 1..250 do
+            result =
+              case mode do
+                :sync ->
+                  V.write_tx(store, 0, writes)
+
+                :async ->
+                  {:ok, ticket} = V.write_tx_async(store, 0, writes)
+                  :ok = V.await(ticket)
+                  V.result(ticket)
+              end
+
+            assert {:ok, [ok: n, ok: n]} = result
+            n
+          end
+        end)
+      end
+
+    tasks = readers ++ writers
+    for _ <- tasks, do: assert_receive(:ready, 5000)
+    for task <- tasks, do: send(task.pid, :go)
+
+    assert writers |> Task.await_many(15_000) |> List.flatten() |> Enum.sort() ==
+             Enum.to_list(1..1000)
+
+    Task.await_many(readers, 15_000)
+    assert {:ok, [ok: "1000", ok: "1000"]} = V.read_tx(store, 0, reads)
+  end
+
   test "small synchronous commands and transactions need no queued commit" do
     for interval <- [0, 1] do
       {:ok, store} = V.standalone_storage(commit_interval: interval)

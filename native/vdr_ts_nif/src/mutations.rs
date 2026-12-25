@@ -590,7 +590,7 @@ fn list(s: &mut StorageInner, db: u64, op: &str, args: &[Arg]) -> Result<Reply> 
                 (false, true)
             };
             let index = if from { 0 } else { -1 };
-            let item = s.lrange(db, k, index, index)?.pop();
+            let item = s.lrange(db, k, index, index)?.next().cloned();
             if item.is_some() {
                 s.llen(db, dest)?;
                 s.lmove(db, k, dest, from, to)?;

@@ -118,7 +118,7 @@ impl StorageInner {
         range: &crate::storage::LexRange,
         cursor: Option<&[u8]>,
         reverse: bool,
-    ) -> Vec<Bytes> {
+    ) -> Vec<&Bytes> {
         if count == 0 {
             return Vec::new();
         }
@@ -127,10 +127,6 @@ impl StorageInner {
             return Vec::new();
         };
         let bounds = range.bounds(cursor, reverse);
-        crate::storage::scan::page(
-            db_map.keys().range::<[u8], _>(bounds).cloned(),
-            reverse,
-            count,
-        )
+        crate::storage::scan::page(db_map.keys().range::<[u8], _>(bounds), reverse, count)
     }
 }

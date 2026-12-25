@@ -21,6 +21,12 @@ The project is implemented in **Elixir** with **Rust NIFs** for critical parts:
 - Automatic reconnection with exponential backoff
 - SSL/TLS support for secure replication
 
+## Release documentation
+
+Write user-facing documentation as if the next release is already available.
+Use the Hex dependency for that release in installation examples.
+Do not suggest Git dependencies, branch checkouts or other workarounds for unreleased changes.
+
 ## Build and Development Commands
 
 ### Building

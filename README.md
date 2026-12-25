@@ -7,17 +7,17 @@
 
 # Veidrodelis
 
-**Local reads for Elixir applications**
+**Veidrodelis is a transactional, in-process data store for Elixir with Redis-like data structures.**
 
-Keep a leaderboard, a device directory or a product index in each BEAM VM. Processes can read it without a network round trip. A single read transaction can check several keys against the same version of the data.
+It works best under heavy read load with little write contention. Redis replication is a typical example: Veidrodelis applies updates from one ordered stream, and the application reads the local copy directly inside the BEAM VM.
 
 Veidrodelis stores strings, hashes, lists, sets and sorted sets. Use ordered tuples for composite keys. Choose where updates come from:
 
 | Source | How the local store gets its data |
 | --- | --- |
-| [Standalone](#standalone-storage) | Elixir processes share a handle and write directly. |
+| [Standalone](#standalone-storage) | The application writes directly to the local store. |
 | [Redis or Valkey](#replication) | Load a snapshot and follow the replication stream. |
-| [Kafka](doc/projections.md#kafka) | Replay every partition of a compacted topic. Map records and tombstones to writes. |
+| [Kafka](doc/projections.md#kafka) | Replay retained records from every partition of a topic. Map records and tombstones to writes. |
 | [MQTT](doc/projections.md#mqtt) | Subscribe to a topic filter. Map each publication to writes. |
 | [PostgreSQL](doc/projections.md#postgresql) | Copy the published tables from one snapshot. Apply subsequent changes one transaction at a time. |
 
@@ -27,18 +27,22 @@ Every store uses the same [read functions](#read-operations), scans and Lua scri
 
 [Live demo](https://veidrodelis-demo.rubybox.dev) · [API documentation](https://hexdocs.pm/veidrodelis/Veidrodelis.html)
 
-### When to use ETS instead
+### Choosing between Veidrodelis and ETS
 
-Choose ETS for independent key lookups, low-latency synchronous writes or arbitrary Erlang terms. In our [benchmarks](#benchmarks), ETS scaled better for single-key reads.
+Choose Veidrodelis when you need to fetch several fields in one call or read multiple keys from a consistent snapshot. Each store supports concurrent reads and commits one batch of updates at a time.
+
+Choose ETS for concurrent writes to independent keys, fast synchronous counters or arbitrary Erlang terms.
+
+For single-key lookups, performance depends on the access pattern and ETS table options. See the [benchmarks](#benchmarks) for read-only and mixed workloads.
 
 ## Installation
 
-The projection API below is on `main`. For the released 0.2.1 API, see the [tagged README](https://github.com/savonarola/veidrodelis/tree/v0.2.1). To try this branch, add the Git dependency to `mix.exs`:
+Add `veidrodelis` to your dependencies in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:veidrodelis, github: "savonarola/veidrodelis", branch: "main"}
+    {:veidrodelis, "~> 0.3.0"}
   ]
 end
 ```
@@ -576,38 +580,37 @@ With `role: :replica`, a few Valkey replicas can serve many application nodes, r
 
 ## Benchmarks
 
-These medians come from one Linux host with 16 logical CPUs. See the [benchmark guide](doc/benchmarks.md) for latency percentiles, scaling, ETS settings and reproduction commands.
+These medians come from one Linux host with 16 logical CPUs. See the [benchmark guide](doc/benchmarks.md) for latency percentiles, ETS settings and reproduction commands.
 
 ### Local reads
 
-Millions of queries per second across all readers, with no writers. Each batch or match counts as one query.
+Millions of queries per second across eight readers, with no writers. ETS used a `:set` with `read_concurrency: true`. Each batch counts as one query.
 
-| Query | Readers | ETS | Veidrodelis |
-|---|---:|---:|---:|
-| `get` | 1 | 6.79 | 5.49 |
-| `get` | 8 | 45.85 | 16.19 |
-| `hget` | 8 | 38.02 | 16.69 |
-| `hmget` (8 fields) | 8 | 5.06 | 7.87 |
-| 8 keys (ETS loop vs. `read_tx`) | 8 | 6.42 | 5.68 |
-| Nested tuple match (100 results) | 32 | 0.64 | 0.70 |
+| Query | ETS | Veidrodelis |
+|---|---:|---:|
+| `get` | 48.66 | 47.60 |
+| `hget` | 42.10 | 33.01 |
+| `hmget` (8 fields) | 5.35 | 11.23 |
+| 8 keys (ETS loop vs. `read_tx`) | 7.20 | 8.29 |
 
 For both eight-item rows, ETS calls `:ets.lookup_element/4` eight times and collects the results. The loop counts as one query. Each lookup is atomic, but a writer can change data between lookups. Veidrodelis holds one read lock across all eight reads.
 
 ### Concurrent reads and writes
 
-32 readers and four producers. Veidrodelis producers submit writes asynchronously. Write rates include the wait for the final commit.
+Eight readers and one or four producers. ETS enabled both read and write concurrency. Veidrodelis producers submitted writes asynchronously. Write rates include the wait for the final commit.
 
-| Workload | ETS reads/s | Veidrodelis reads/s | ETS writes/s | Veidrodelis writes/s |
-|---|---:|---:|---:|---:|
-| `get` / `set` | 33.94M | 24.73M | 1.85M | 602k |
-| `hget` / `hset` | 19.54M | 17.40M | 1.67M | 423k |
-| Nested tuple match / add and remove | 545k | 553k | 1.72M | 406k |
+| Workload | Producers | ETS reads/s | Veidrodelis reads/s | ETS writes/s | Veidrodelis writes/s |
+|---|---:|---:|---:|---:|---:|
+| `get` / `set` | 1 | 39.56M | 33.38M | 2.54M | 1.31M |
+| `get` / `set` | 4 | 31.30M | 25.17M | 10.49M | 1.27M |
+| `hget` / `hset` | 1 | 29.61M | 23.41M | 1.97M | 1.25M |
+| `hget` / `hset` | 4 | 23.58M | 17.29M | 8.16M | 1.24M |
 
-ETS uses `:set` for key and field lookups and `:ordered_set` for matching. Both concurrency options were enabled in the mixed workloads. The ETS match workload varied widely, from 237k to 2.18M writes/s.
+In a separate [standalone test](doc/benchmarks.md#batched-updates) with no readers, one producer sustained 13.19M updates/s by submitting transactions of 64 `set` commands on distinct keys with 16-byte values.
 
 ### Replication
 
-Median and 99th-percentile latency for a single `GET` on the same host:
+An earlier replication benchmark measured median and 99th-percentile latency for a single `GET` on the same host:
 
 | Read path | p50 | p99 |
 |---|---:|---:|

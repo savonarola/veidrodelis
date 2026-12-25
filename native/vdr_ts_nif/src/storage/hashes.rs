@@ -192,7 +192,7 @@ impl StorageInner {
         range: &crate::storage::LexRange,
         cursor: Option<&[u8]>,
         reverse: bool,
-    ) -> Result<Vec<(Bytes, Bytes)>, &'static str> {
+    ) -> Result<Vec<(&Bytes, &Bytes)>, &'static str> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -210,7 +210,7 @@ impl StorageInner {
         };
         let bounds = range.bounds(cursor, reverse);
         Ok(crate::storage::scan::page(
-            hash.range(bounds).map(|(f, v)| (f.clone(), v.clone())),
+            hash.range(bounds),
             reverse,
             count,
         ))

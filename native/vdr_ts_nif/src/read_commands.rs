@@ -1,5 +1,5 @@
 use crate::atoms;
-use crate::storage::{Bytes, ReadDb, StorageInner};
+use crate::storage::{Bytes, ReadDb, Score, StorageInner};
 use ordered_float::OrderedFloat;
 use rustler::types::tuple;
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, ResourceArc, Term};
@@ -18,7 +18,7 @@ pub(crate) enum LargeBinary {
 impl rustler::Resource for LargeBinary {}
 
 fn binary<'a>(env: Env<'a>, bytes: &[u8], retain: impl FnOnce() -> LargeBinary) -> Term<'a> {
-    // Pin only this value. String writes use Arc::make_mut and hash fields are immutable.
+    // Pin only this value. String writes use Arc::make_mut and Bytes is immutable.
     if bytes.len() >= 8192 {
         return ResourceArc::new(retain())
             .make_binary(env, |value| match value {
@@ -34,6 +34,34 @@ fn binary<'a>(env: Env<'a>, bytes: &[u8], retain: impl FnOnce() -> LargeBinary) 
 
 pub(crate) fn field_binary<'a>(env: Env<'a>, v: &Bytes) -> Term<'a> {
     binary(env, v.as_slice(), || LargeBinary::Field(v.clone()))
+}
+
+fn binary_list<'a, 'b>(
+    env: Env<'a>,
+    items: impl DoubleEndedIterator<Item = &'b Bytes>,
+) -> Term<'a> {
+    items.rfold(Term::list_new_empty(env), |tail, item| {
+        tail.list_prepend(field_binary(env, item))
+    })
+}
+
+fn hash_list<'a>(env: Env<'a>, entries: Vec<(&Bytes, &Bytes)>) -> Term<'a> {
+    entries
+        .into_iter()
+        .rfold(Term::list_new_empty(env), |tail, (field, value)| {
+            tail.list_prepend((field_binary(env, field), field_binary(env, value)))
+        })
+}
+
+fn zset_list<'a>(env: Env<'a>, entries: Vec<(Score, &Bytes)>) -> Term<'a> {
+    entries
+        .into_iter()
+        .rfold(Term::list_new_empty(env), |tail, (score, member)| {
+            tail.list_prepend((
+                encode_score(env, score.into_inner()),
+                field_binary(env, member),
+            ))
+        })
 }
 
 pub(crate) type Results<'a> = SmallVec<[Term<'a>; 16]>;
@@ -370,15 +398,7 @@ fn handle_first<'a>(
 
     let count = usize::try_from(count).map_err(|_| "FIRST count is too large")?;
     let keys = inner.key_page(db, count, &lex_range(args.get(1))?, None, false);
-    let binaries: Vec<rustler::Binary> = keys
-        .iter()
-        .map(|k| {
-            let mut binary = rustler::types::OwnedBinary::new(k.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(k.as_slice());
-            binary.release(env)
-        })
-        .collect();
-    Ok((atoms::ok(), binaries).encode(env))
+    Ok((atoms::ok(), binary_list(env, keys.into_iter())).encode(env))
 }
 
 fn handle_last<'a>(
@@ -397,15 +417,7 @@ fn handle_last<'a>(
 
     let count = usize::try_from(count).map_err(|_| "LAST count is too large")?;
     let keys = inner.key_page(db, count, &lex_range(args.get(1))?, None, true);
-    let binaries: Vec<rustler::Binary> = keys
-        .iter()
-        .map(|k| {
-            let mut binary = rustler::types::OwnedBinary::new(k.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(k.as_slice());
-            binary.release(env)
-        })
-        .collect();
-    Ok((atoms::ok(), binaries).encode(env))
+    Ok((atoms::ok(), binary_list(env, keys.into_iter())).encode(env))
 }
 
 fn handle_next<'a>(
@@ -431,15 +443,7 @@ fn handle_next<'a>(
         Some(key.as_slice()),
         false,
     );
-    let binaries: Vec<rustler::Binary> = keys
-        .iter()
-        .map(|k| {
-            let mut binary = rustler::types::OwnedBinary::new(k.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(k.as_slice());
-            binary.release(env)
-        })
-        .collect();
-    Ok((atoms::ok(), binaries).encode(env))
+    Ok((atoms::ok(), binary_list(env, keys.into_iter())).encode(env))
 }
 
 fn handle_prev<'a>(
@@ -465,15 +469,7 @@ fn handle_prev<'a>(
         Some(key.as_slice()),
         true,
     );
-    let binaries: Vec<rustler::Binary> = keys
-        .iter()
-        .map(|k| {
-            let mut binary = rustler::types::OwnedBinary::new(k.len()).unwrap();
-            binary.as_mut_slice().copy_from_slice(k.as_slice());
-            binary.release(env)
-        })
-        .collect();
-    Ok((atoms::ok(), binaries).encode(env))
+    Ok((atoms::ok(), binary_list(env, keys.into_iter())).encode(env))
 }
 
 // Set commands
@@ -491,20 +487,8 @@ fn handle_smembers<'a>(
         return Err("SMEMBERS key must be a binary");
     };
 
-    match inner.smembers(db, key.as_slice()) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let members = inner.smembers(db, key.as_slice()).map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), binary_list(env, members)).encode(env))
 }
 
 fn handle_sismember<'a>(
@@ -574,17 +558,7 @@ fn handle_sfirst<'a>(
         None,
         false,
     ) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.into_iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -613,17 +587,7 @@ fn handle_slast<'a>(
         None,
         true,
     ) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.into_iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -655,17 +619,7 @@ fn handle_snext<'a>(
         Some(member.as_slice()),
         false,
     ) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.into_iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -697,17 +651,7 @@ fn handle_sprev<'a>(
         Some(member.as_slice()),
         true,
     ) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.into_iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -752,17 +696,7 @@ fn handle_srandmember<'a>(
     };
 
     match inner.srandmember(db, key.as_slice(), count) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.iter())).encode(env)),
         Err("WRONGTYPE Operation against a key holding the wrong kind of value") => {
             Err("WRONGTYPE: Operation against a key holding the wrong kind of value")
         }
@@ -786,17 +720,7 @@ fn handle_sunion<'a>(
 
     let keys: Vec<&[u8]> = keys_list.iter().map(|b| b.as_slice()).collect();
     match inner.sunion(db, &keys) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -817,17 +741,7 @@ fn handle_sinter<'a>(
 
     let keys: Vec<&[u8]> = keys_list.iter().map(|b| b.as_slice()).collect();
     match inner.sinter(db, &keys) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -848,17 +762,7 @@ fn handle_sdiff<'a>(
 
     let keys: Vec<&[u8]> = keys_list.iter().map(|b| b.as_slice()).collect();
     match inner.sdiff(db, &keys) {
-        Ok(members) => {
-            let binaries: Vec<rustler::Binary> = members
-                .iter()
-                .map(|m| {
-                    let mut binary = rustler::types::OwnedBinary::new(m.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(m.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
+        Ok(members) => Ok((atoms::ok(), binary_list(env, members.iter())).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -923,20 +827,10 @@ fn handle_lrange<'a>(
         return Err("LRANGE key must be a binary, start and stop must be integers");
     };
 
-    match inner.lrange(db, key.as_slice(), start, stop) {
-        Ok(elements) => {
-            let binaries: Vec<rustler::Binary> = elements
-                .iter()
-                .map(|e| {
-                    let mut binary = rustler::types::OwnedBinary::new(e.len()).unwrap();
-                    binary.as_mut_slice().copy_from_slice(e.as_slice());
-                    binary.release(env)
-                })
-                .collect();
-            Ok((atoms::ok(), binaries).encode(env))
-        }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let elements = inner
+        .lrange(db, key.as_slice(), start, stop)
+        .map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), binary_list(env, elements)).encode(env))
 }
 
 // Hash commands
@@ -1119,19 +1013,7 @@ fn handle_hfirst<'a>(
         None,
         false,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
-                .iter()
-                .map(|(field, value)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(field.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(field.as_slice());
-                    let mut value_bin = rustler::types::OwnedBinary::new(value.len()).unwrap();
-                    value_bin.as_mut_slice().copy_from_slice(value.as_slice());
-                    (field_bin.release(env), value_bin.release(env))
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), hash_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1160,19 +1042,7 @@ fn handle_hlast<'a>(
         None,
         true,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
-                .iter()
-                .map(|(field, value)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(field.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(field.as_slice());
-                    let mut value_bin = rustler::types::OwnedBinary::new(value.len()).unwrap();
-                    value_bin.as_mut_slice().copy_from_slice(value.as_slice());
-                    (field_bin.release(env), value_bin.release(env))
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), hash_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1204,19 +1074,7 @@ fn handle_hnext<'a>(
         Some(field.as_slice()),
         false,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
-                .iter()
-                .map(|(field, value)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(field.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(field.as_slice());
-                    let mut value_bin = rustler::types::OwnedBinary::new(value.len()).unwrap();
-                    value_bin.as_mut_slice().copy_from_slice(value.as_slice());
-                    (field_bin.release(env), value_bin.release(env))
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), hash_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1248,19 +1106,7 @@ fn handle_hprev<'a>(
         Some(field.as_slice()),
         true,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Binary, rustler::Binary)> = entries
-                .iter()
-                .map(|(field, value)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(field.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(field.as_slice());
-                    let mut value_bin = rustler::types::OwnedBinary::new(value.len()).unwrap();
-                    value_bin.as_mut_slice().copy_from_slice(value.as_slice());
-                    (field_bin.release(env), value_bin.release(env))
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), hash_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1308,26 +1154,14 @@ fn handle_hrandfield<'a>(
 
     match inner.hrandfield(db, key.as_slice(), count, with_values) {
         Ok(results) => {
-            let elems: Vec<rustler::Term> = results
-                .iter()
-                .map(|(field, opt_value)| {
-                    let mut field_bin = rustler::types::OwnedBinary::new(field.len()).unwrap();
-                    field_bin.as_mut_slice().copy_from_slice(field.as_slice());
-
-                    if with_values {
-                        if let Some(value) = opt_value {
-                            let mut value_bin =
-                                rustler::types::OwnedBinary::new(value.len()).unwrap();
-                            value_bin.as_mut_slice().copy_from_slice(value.as_slice());
-                            (field_bin.release(env), value_bin.release(env)).encode(env)
-                        } else {
-                            field_bin.release(env).encode(env)
-                        }
-                    } else {
-                        field_bin.release(env).encode(env)
-                    }
-                })
-                .collect();
+            let mut elems = Term::list_new_empty(env);
+            for (field, value) in results.iter().rev() {
+                let field = field_binary(env, field);
+                elems = match value {
+                    Some(value) => elems.list_prepend((field, field_binary(env, value))),
+                    None => elems.list_prepend(field),
+                };
+            }
             Ok((atoms::ok(), elems).encode(env))
         }
         Err("WRONGTYPE Operation against a key holding the wrong kind of value") => {
@@ -1401,30 +1235,25 @@ fn handle_zrange<'a>(
         return Err("ZRANGE key must be a binary, start and stop must be integers, with_scores must be a boolean");
     };
 
-    match inner.zrange(db, key.as_slice(), start, stop, with_scores) {
-        Ok(members) => {
-            let results: Vec<rustler::Term> = members
-                .iter()
-                .map(|(member, opt_score)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    let member_term = member_bin.release(env);
+    let members = inner
+        .zrange(db, key.as_slice(), start, stop)
+        .map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), range_list(env, members, with_scores)).encode(env))
+}
 
-                    if with_scores {
-                        if let Some(score) = opt_score {
-                            (member_term, encode_score(env, score.into_inner())).encode(env)
-                        } else {
-                            member_term.encode(env)
-                        }
-                    } else {
-                        member_term.encode(env)
-                    }
-                })
-                .collect();
-            Ok((atoms::ok(), results).encode(env))
+fn range_list<'a, 'b>(
+    env: Env<'a>,
+    members: impl DoubleEndedIterator<Item = (&'b Score, &'b Bytes)>,
+    with_scores: bool,
+) -> Term<'a> {
+    members.rfold(Term::list_new_empty(env), |tail, (score, member)| {
+        let member = field_binary(env, member);
+        if with_scores {
+            tail.list_prepend((member, encode_score(env, score.into_inner())))
+        } else {
+            tail.list_prepend(member)
         }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    })
 }
 
 fn handle_zrangebyscore<'a>(
@@ -1446,36 +1275,10 @@ fn handle_zrangebyscore<'a>(
         return Err("ZRANGEBYSCORE key must be a binary, min and max must be floats, :pos_inf or :neg_inf, with_scores must be a boolean");
     };
 
-    match inner.zrangebyscore(
-        db,
-        key.as_slice(),
-        OrderedFloat(min),
-        OrderedFloat(max),
-        with_scores,
-    ) {
-        Ok(members) => {
-            let results: Vec<rustler::Term> = members
-                .iter()
-                .map(|(member, opt_score)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    let member_term = member_bin.release(env);
-
-                    if with_scores {
-                        if let Some(score) = opt_score {
-                            (member_term, encode_score(env, score.into_inner())).encode(env)
-                        } else {
-                            member_term.encode(env)
-                        }
-                    } else {
-                        member_term.encode(env)
-                    }
-                })
-                .collect();
-            Ok((atoms::ok(), results).encode(env))
-        }
-        Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
-    }
+    let members = inner
+        .zrangebyscore(db, key.as_slice(), OrderedFloat(min), OrderedFloat(max))
+        .map_err(|_| WRONG_TYPE)?;
+    Ok((atoms::ok(), range_list(env, members, with_scores)).encode(env))
 }
 
 fn handle_zrank<'a>(
@@ -1574,20 +1377,7 @@ fn handle_zfirst<'a>(
         None,
         false,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
-                .iter()
-                .map(|(score, member)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (
-                        encode_score(env, score.into_inner()),
-                        member_bin.release(env),
-                    )
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), zset_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1616,20 +1406,7 @@ fn handle_zlast<'a>(
         None,
         true,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
-                .iter()
-                .map(|(score, member)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (
-                        encode_score(env, score.into_inner()),
-                        member_bin.release(env),
-                    )
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), zset_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1661,20 +1438,7 @@ fn handle_znext<'a>(
         Some(member.as_slice()),
         false,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
-                .iter()
-                .map(|(score, member)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (
-                        encode_score(env, score.into_inner()),
-                        member_bin.release(env),
-                    )
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), zset_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }
@@ -1706,20 +1470,7 @@ fn handle_zprev<'a>(
         Some(member.as_slice()),
         true,
     ) {
-        Ok(entries) => {
-            let encoded: Vec<(rustler::Term, rustler::Binary)> = entries
-                .iter()
-                .map(|(score, member)| {
-                    let mut member_bin = rustler::types::OwnedBinary::new(member.len()).unwrap();
-                    member_bin.as_mut_slice().copy_from_slice(member.as_slice());
-                    (
-                        encode_score(env, score.into_inner()),
-                        member_bin.release(env),
-                    )
-                })
-                .collect();
-            Ok((atoms::ok(), encoded).encode(env))
-        }
+        Ok(entries) => Ok((atoms::ok(), zset_list(env, entries)).encode(env)),
         Err(_) => Err("WRONGTYPE: Operation against a key holding the wrong kind of value"),
     }
 }

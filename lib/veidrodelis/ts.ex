@@ -4,6 +4,10 @@ defmodule Vdr.TS do
   use Rustler,
     otp_app: :veidrodelis,
     crate: :vdr_ts_nif,
+    env: [
+      {"CARGO_PROFILE_RELEASE_LTO", "thin"},
+      {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1"}
+    ],
     mode: if(Mix.env() == :test, do: :debug, else: :release)
 
   @type storage :: reference()

@@ -3,13 +3,27 @@ defmodule StagedWrites do
   Run `mix run benchmark/staged_writes.exs` with a release NIF.
   Set PORT to include a local test Redis primary. The benchmark writes
   temporary keys there. MS, READERS, MODES, PIPELINE and INTERVAL control the workload.
+
+  Standalone transactions update 64 distinct eight-byte keys. By default each
+  command increments a counter. Set BYTES to a positive value to benchmark SET.
+  LAST_BYTES overrides the final value size in a SET transaction to measure
+  fallback. The replica workload always pipelines INCR on one counter.
   """
   alias Veidrodelis, as: V
+
+  @batch_size 64
 
   def run do
     Logger.configure(level: :warning)
     interval = integer("INTERVAL", 1)
     ms = integer("MS", 1000)
+    bytes = integer("BYTES", 0)
+    last_bytes = integer("LAST_BYTES", bytes)
+
+    unless (bytes == 0 and last_bytes == 0) or (bytes > 0 and last_bytes > 0) do
+      raise "BYTES and LAST_BYTES must both be positive for SET or both zero for INCR"
+    end
+
     key = "bench:" <> Base.encode16(:crypto.strong_rand_bytes(8))
 
     data =
@@ -50,7 +64,8 @@ defmodule StagedWrites do
       storage = V.read_source(source)
       if buffered, do: Vdr.TS.take_commit_stats(storage)
       counter = key <> ":n:" <> mode <> n
-      write = writer(mode, store, counter, redis)
+      commands = commands(mode, counter, bytes, last_bytes)
+      write = writer(mode, store, commands, redis)
       parent = self()
 
       tasks =
@@ -74,8 +89,22 @@ defmodule StagedWrites do
       {total, ticket} = produce(write, deadline, 0)
       sent = now()
       if ticket, do: :ok = V.await(ticket)
-      wait(fn -> V.get(source, 0, counter) == {:ok, to_string(total)} end)
+
+      if mode == "replica",
+        do: wait(fn -> V.get(source, 0, counter) == {:ok, to_string(total)} end)
+
       finish = now()
+
+      if mode != "replica" do
+        expected = Integer.to_string(div(total, length(commands)))
+
+        for command <- commands do
+          case command do
+            {:incr, k} -> {:ok, ^expected} = V.get(store, 0, k)
+            {:set, k, value} -> {:ok, ^value} = V.get(store, 0, k)
+          end
+        end
+      end
 
       {commits, commands, peak} =
         if buffered, do: Vdr.TS.take_commit_stats(storage), else: {0, 0, 0}
@@ -103,16 +132,39 @@ defmodule StagedWrites do
     if redis, do: Redix.command!(redis, ["DEL", key])
   end
 
-  defp writer(mode, store, key, redis) do
-    cmd = {:incr, key}
-    batch = List.duplicate(cmd, 64)
+  defp commands("replica", key, _, _), do: [{:incr, key}]
+
+  defp commands(mode, _, bytes, last_bytes) do
+    prefix = :crypto.strong_rand_bytes(6)
+    count = if mode in ["tx", "async_tx"], do: @batch_size, else: 1
+
+    for i <- 1..count do
+      key = <<prefix::binary, i::16>>
+      size = if i == @batch_size, do: last_bytes, else: bytes
+      if size == 0, do: {:incr, key}, else: {:set, key, :binary.copy(<<i>>, size)}
+    end
+  end
+
+  defp writer("replica", _, [{:incr, key}], redis) do
     size = integer("PIPELINE", 256)
     pipeline = List.duplicate(["INCR", key], size)
 
+    fn ->
+      Redix.pipeline!(redis, pipeline)
+      {size, nil}
+    end
+  end
+
+  defp writer(mode, store, [cmd | _] = batch, _) do
     case mode do
       "sync" ->
         fn ->
-          {:ok, _} = V.incr(store, 0, key)
+          {:ok, _} =
+            case cmd do
+              {:incr, key} -> V.incr(store, 0, key)
+              {:set, key, value} -> V.set(store, 0, key, value)
+            end
+
           {1, nil}
         end
 
@@ -125,19 +177,13 @@ defmodule StagedWrites do
       "tx" ->
         fn ->
           {:ok, _} = V.write_tx(store, 0, batch)
-          {64, nil}
+          {@batch_size, nil}
         end
 
       "async_tx" ->
         fn ->
           {:ok, t} = V.write_tx_async(store, 0, batch)
-          {64, t}
-        end
-
-      "replica" ->
-        fn ->
-          Redix.pipeline!(redis, pipeline)
-          {size, nil}
+          {@batch_size, t}
         end
     end
   end

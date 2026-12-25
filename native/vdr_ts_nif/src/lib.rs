@@ -3,14 +3,15 @@ mod handle;
 mod matcher;
 mod mutations;
 mod read_commands;
+mod sharded;
 mod staging;
 mod standalone;
 mod storage;
 mod write_commands;
 
 // for Encoder trait (.encode())
-use parking_lot::RwLock;
 use rustler::Encoder;
+use sharded::ShardedRwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -18,7 +19,7 @@ use storage::StorageInner;
 
 pub struct TStorage {
     staging: staging::Staging,
-    data: RwLock<StorageInner>,
+    data: ShardedRwLock<StorageInner>,
     lua: Mutex<mlua::Lua>,
 }
 
@@ -103,7 +104,7 @@ impl rustler::Resource for PrefixWatchTree {}
 fn create_storage(env: rustler::Env, instructions: u64, memory: usize) -> rustler::Term {
     rustler::ResourceArc::new(TStorage {
         staging: staging::Staging::default(),
-        data: RwLock::new(StorageInner::new(instructions)),
+        data: ShardedRwLock::new(StorageInner::new(instructions)),
         lua: Mutex::new(storage::lua::new_lua(memory)),
     })
     .encode(env)

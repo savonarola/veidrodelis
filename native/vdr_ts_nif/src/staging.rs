@@ -1,8 +1,7 @@
 use crate::{atoms, lua_result, run_script, standalone, write_commands, TStorage};
 use parking_lot::Mutex;
 use rustler::{
-    env::SavedTerm, types::list::ListIterator, Atom, Binary, Encoder, Env, LocalPid, OwnedEnv,
-    ResourceArc, Term,
+    env::SavedTerm, types::list::ListIterator, Encoder, Env, LocalPid, OwnedEnv, ResourceArc, Term,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -39,6 +38,7 @@ impl Staging {
 struct Queue {
     epoch: u64,
     weight: usize,
+    needs_lua: bool,
     commits: u64,
     commands: u64,
     peak: usize,
@@ -52,23 +52,15 @@ struct Request {
 }
 
 enum Input {
-    Increment(Vec<u8>),
-    Set(Vec<u8>, Vec<u8>),
+    Batch(standalone::Batch),
     Term(Option<OwnedEnv>, SavedTerm, Option<bool>),
 }
 
 impl Input {
-    fn new(input: Term, replica: Option<bool>) -> Self {
+    fn new(input: Term, replica: Option<bool>, weight: usize) -> Self {
         if replica.is_none() {
-            if let Ok((op, key)) = input.decode::<(Atom, Binary)>() {
-                if op == atoms::incr() && key.len() <= 64 {
-                    return Self::Increment(key.to_vec());
-                }
-            }
-            if let Ok((op, key, value)) = input.decode::<(Atom, Binary, Binary)>() {
-                if op == atoms::set() && key.len() <= 64 && value.len() <= 64 {
-                    return Self::Set(key.to_vec(), value.to_vec());
-                }
+            if let Some(batch) = standalone::Batch::new(input, weight) {
+                return Self::Batch(batch);
             }
         }
         let heap = OwnedEnv::new();
@@ -78,8 +70,7 @@ impl Input {
 }
 
 enum Output {
-    Increment(Result<i64, &'static str>),
-    Set,
+    Batch(standalone::Replies),
     Term(OwnedEnv, SavedTerm),
 }
 
@@ -145,8 +136,7 @@ fn ticket_result<'a>(env: Env<'a>, ticket: &Ticket) -> Term<'a> {
     }
     let result = ticket.result.lock();
     match result.as_ref().unwrap() {
-        Output::Increment(value) => value.encode(env),
-        Output::Set => (atoms::ok(), true).encode(env),
+        Output::Batch(results) => results.encode(env),
         Output::Term(heap, value) => heap.run(|src| value.load(src).in_env(env)),
     }
 }
@@ -196,7 +186,8 @@ fn enqueue<'a>(
     } else {
         1
     };
-    let input = Input::new(input, replica);
+    let script = !input.is_list() && !input.is_tuple();
+    let input = Input::new(input, replica, weight);
     let mut q = if wait {
         staging.queue.lock()
     } else if let Some(q) = staging.queue.try_lock() {
@@ -212,6 +203,7 @@ fn enqueue<'a>(
     let first = q.requests.is_empty();
     q.epoch += 1;
     q.weight += weight;
+    q.needs_lua |= script;
     let ticket = ResourceArc::new(Ticket {
         epoch: q.epoch,
         committed: staging.committed.clone(),
@@ -242,27 +234,29 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     if staging.owner.get().is_some_and(|pid| *pid != env.pid()) {
         return staging.committed.load(Ordering::Acquire);
     }
-    // Lua readers take these locks in the same order.
-    let lua = store.lua.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inner = store.data.write();
-    let (epoch, batch) = {
+    let mut lua = None;
+    let (mut inner, epoch, mut batch) = loop {
+        let inner = store.data.write();
         let mut q = staging.queue.lock();
+        if q.needs_lua && lua.is_none() {
+            // Lua readers lock Lua before storage. Leave the batch queued while waiting.
+            drop(q);
+            drop(inner);
+            lua = Some(store.lua.lock().unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
         q.commits += 1;
         q.commands += q.weight as u64;
         q.peak = q.peak.max(q.weight);
         q.weight = 0;
-        (q.epoch, std::mem::take(&mut q.requests))
+        q.needs_lua = false;
+        break (inner, q.epoch, std::mem::take(&mut q.requests));
     };
     // Keep ticket and input destructors outside the storage lock.
-    let mut batch = batch;
     for request in &mut batch {
         let db = request.db;
         let result = match &mut request.input {
-            Input::Increment(key) => Output::Increment(inner.incr(db, key)),
-            Input::Set(key, value) => {
-                inner.set(db, key, value);
-                Output::Set
-            }
+            Input::Batch(commands) => Output::Batch(commands.run(&mut inner, db)),
             Input::Term(heap, input, replica) => {
                 let heap = heap.take().unwrap();
                 let result = heap.run(|env| {
@@ -287,7 +281,8 @@ fn commit(env: Env, store: &TStorage) -> u64 {
                     } else if cmd.is_list() || cmd.is_tuple() {
                         standalone::run(env, &mut inner, db, cmd)
                     } else {
-                        lua_result(env, inner.write_tx(db, &lua, |lua| run_script(lua, cmd)))
+                        let lua = lua.as_ref().expect("script batch requires Lua");
+                        lua_result(env, inner.write_tx(db, lua, |lua| run_script(lua, cmd)))
                     };
                     heap.save(value)
                 });
@@ -296,9 +291,9 @@ fn commit(env: Env, store: &TStorage) -> u64 {
         };
         *request.ticket.result.lock() = Some(result);
     }
+    staging.committed.store(epoch, Ordering::Release);
     drop(inner);
     drop(lua);
-    staging.committed.store(epoch, Ordering::Release);
     epoch
 }
 

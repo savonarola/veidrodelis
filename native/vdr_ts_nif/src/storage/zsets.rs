@@ -242,94 +242,48 @@ impl StorageInner {
     }
 
     /// Get range of members by index (rank). Supports negative indices.
-    /// Returns list of (member, score) tuples.
     pub fn zrange(
         &self,
         db: u64,
         key: &[u8],
         start: i64,
         stop: i64,
-        with_scores: bool,
-    ) -> Result<Vec<(Bytes, Option<Score>)>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
+    ) -> Result<impl DoubleEndedIterator<Item = (&Score, &Bytes)>, &'static str> {
+        let range = match self.map.get(&db).and_then(|map| map.get(key)) {
+            Some(StorageValue::ZSet(zset)) => super::rank_range(zset.len(), start, stop)
+                .map(|(first, last)| zset.index.range_idx(first..=last)),
+            None => None,
+            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::ZSet(zset) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let Some((start_pos, stop_pos)) = super::rank_range(zset.len(), start, stop) else {
-            return Ok(Vec::new());
-        };
-
-        let result: Vec<(Bytes, Option<Score>)> = zset
-            .index
-            .range_idx(start_pos..=stop_pos)
-            .map(|key| {
-                let (score, entry) = key.unwrap_key();
-                if with_scores {
-                    (entry.clone(), Some(*score))
-                } else {
-                    (entry.clone(), None)
-                }
-            })
-            .collect();
-
-        Ok(result)
+        Ok(range.into_iter().flatten().map(ZSetIndexKey::unwrap_key))
     }
 
-    /// Get range of members by score. Returns list of (member, score) tuples.
-    /// Optimized to use BTreeSet::range() for O(log n + k) instead of O(n) where k is result size.
+    /// Get members in the inclusive score range.
     pub fn zrangebyscore(
         &self,
         db: u64,
         key: &[u8],
         min: Score,
         max: Score,
-        with_scores: bool,
-    ) -> Result<Vec<(Bytes, Option<Score>)>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
+    ) -> Result<impl DoubleEndedIterator<Item = (&Score, &Bytes)>, &'static str> {
+        let range = match self.map.get(&db).and_then(|map| map.get(key)) {
+            Some(StorageValue::ZSet(zset)) if min <= max => {
+                let min_key = ZSetIndexKey::min_score_key(min);
+                let max_key = ZSetIndexKey::max_score_key(max);
+                Some(zset.index.range::<_, ZSetIndexKey>((
+                    Bound::Included(&min_key),
+                    Bound::Included(&max_key),
+                )))
+            }
+            None | Some(StorageValue::ZSet(_)) => None,
+            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::ZSet(zset) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        // Create boundary keys for efficient range query
-        let min_key = ZSetIndexKey::min_score_key(min);
-        let max_key = ZSetIndexKey::max_score_key(max);
-
-        // Use range() for O(log n) seek + O(k) iteration, avoiding full tree scan
-        // Note: MaxScoreKey is fictional, so indexset may include entries beyond it
-        // We add boundary checks to drop elements that don't fit
-        let result: Vec<(Bytes, Option<Score>)> = zset
-            .index
-            .range::<_, ZSetIndexKey>((Bound::Included(&min_key), Bound::Included(&max_key)))
-            .filter_map(|key| {
-                let (s, entry) = key.unwrap_key();
-                if *s >= min && *s <= max {
-                    if with_scores {
-                        Some((entry.clone(), Some(*s)))
-                    } else {
-                        Some((entry.clone(), None))
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Ok(result)
+        // The index can include entries beyond the synthetic score bounds.
+        Ok(range
+            .into_iter()
+            .flatten()
+            .map(ZSetIndexKey::unwrap_key)
+            .filter(move |(score, _)| (min..=max).contains(*score)))
     }
 
     /// Get the rank (index) of a member in sorted set (0-based, ascending order).
@@ -492,7 +446,7 @@ impl StorageInner {
         range: &crate::storage::LexRange,
         cursor: Option<&[u8]>,
         reverse: bool,
-    ) -> Result<Vec<(Score, Bytes)>, &'static str> {
+    ) -> Result<Vec<(Score, &Bytes)>, &'static str> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -510,9 +464,7 @@ impl StorageInner {
         };
         let bounds = range.bounds(cursor, reverse);
         Ok(crate::storage::scan::page(
-            zset.entries
-                .range::<[u8], _>(bounds)
-                .map(|(m, s)| (*s, m.clone())),
+            zset.entries.range::<[u8], _>(bounds).map(|(m, s)| (*s, m)),
             reverse,
             count,
         ))
