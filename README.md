@@ -84,7 +84,7 @@ top_ten = Enum.reverse(highest_scores)
 The second argument (`0`) is the database number. Like an ETS table, a standalone store is local to one BEAM VM. Two VMs on the same host cannot share it.
 
 > [!WARNING]
-> `V.zincrby/5` waits for the updated score. Avoid calling it or other synchronous writes in a tight loop. Under contention, each iteration can wait for the next commit. For a stream of score updates, use [`V.write_async/3`](#buffered-writes) and wait for the last ticket. Use `V.write_tx_async/3` when the updates must become visible together.
+> Avoid synchronous writes (e.g. `V.zincrby/5`) in tight loops. Under contention, each call can wait for the next commit. If later writes do not depend on earlier results, use [`V.write_async/3`](#buffered-writes) and wait for the last ticket. Use `V.write_tx_async/3` when the updates must become visible together.
 
 The VM releases the store when it collects the last reference to it. The data does not survive a VM restart.
 
