@@ -69,14 +69,37 @@ defmodule Veidrodelis.StagedWritesTest do
     assert {:ok, ["a", "b"]} = V.smembers(store, 0, "s")
   end
 
+  test "queued writes preserve values and counts across the packing limits" do
+    {:ok, store} = V.standalone_storage()
+
+    for size <- [192, 193] do
+      value = :binary.copy("x", size - 1)
+      {:ok, ticket} = V.write_async(store, 0, {:set, "k", value})
+      assert :ok = V.await(ticket)
+      assert {:ok, true} = V.result(ticket)
+      assert {:ok, ^value} = V.get(store, 0, "k")
+    end
+
+    for size <- [64, 65] do
+      value = :binary.copy("x", size - 1)
+      commands = for i <- 1..255, do: {:incr, <<i>>}
+      {:ok, ticket} = V.write_tx_async(store, size, commands ++ [{:set, <<0>>, value}])
+      assert :ok = V.await(ticket)
+      assert V.result(ticket) == {:ok, List.duplicate({:ok, 1}, 255) ++ [ok: true]}
+      assert {:ok, ^value} = V.get(store, size, <<0>>)
+    end
+  end
+
   test "queued arguments survive buffer growth and producer exit at the batch limits" do
     {:ok, store} = V.standalone_storage(commit_interval: 10)
 
-    for count <- [256, 257] do
+    for count <- [256, 257], bytes <- [64, 192] do
+      copies = div(bytes - 2, 2)
+
       ticket =
         Task.await(
           Task.async(fn ->
-            commands = for i <- 1..count, do: {:set, <<i::16>>, :binary.copy(<<i::16>>, 95)}
+            commands = for i <- 1..count, do: {:set, <<i::16>>, :binary.copy(<<i::16>>, copies)}
             {:ok, ticket} = V.write_tx_async(store, count, commands)
             ticket
           end)
@@ -86,7 +109,7 @@ defmodule Veidrodelis.StagedWritesTest do
       assert V.result(ticket) == {:ok, List.duplicate({:ok, true}, count)}
 
       for i <- 1..count do
-        assert V.get(store, count, <<i::16>>) == {:ok, :binary.copy(<<i::16>>, 95)}
+        assert V.get(store, count, <<i::16>>) == {:ok, :binary.copy(<<i::16>>, copies)}
       end
     end
   end

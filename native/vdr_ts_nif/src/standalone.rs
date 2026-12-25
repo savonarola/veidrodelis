@@ -40,8 +40,11 @@ impl<T> Command<T> {
 
 // Bound decoding on normal schedulers and keep large binaries in the saved term.
 const MAX_QUEUED_COMMANDS: usize = 256;
-const MAX_QUEUED_BYTES_PER_COMMAND: usize = 192;
-const _: () = assert!(MAX_QUEUED_COMMANDS * MAX_QUEUED_BYTES_PER_COMMAND <= u16::MAX as usize);
+const MAX_SINGLE_BYTES: usize = 192;
+// Saved terms can share large BEAM binaries. Copying them into every list entry costs more.
+const MAX_LIST_COMMAND_BYTES: usize = 64;
+const _: () = assert!(MAX_QUEUED_COMMANDS * MAX_LIST_COMMAND_BYTES <= u16::MAX as usize);
+const _: () = assert!(MAX_SINGLE_BYTES <= u16::MAX as usize);
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -64,11 +67,17 @@ impl Batch {
         if weight > MAX_QUEUED_COMMANDS {
             return None;
         }
+        let list = input.is_list();
+        let limit = if list {
+            MAX_LIST_COMMAND_BYTES
+        } else {
+            MAX_SINGLE_BYTES
+        };
         let mut bytes = SmallVec::<[u8; 32]>::with_capacity(weight * 16);
         let mut pack = |term| {
             let command = scalar(term)?;
             let (key, payload) = command.key_and_payload_size();
-            if key.len() + payload > MAX_QUEUED_BYTES_PER_COMMAND {
+            if key.len() + payload > limit {
                 return None;
             }
             Some(command.map(|arg| {
@@ -80,18 +89,10 @@ impl Batch {
                 }
             }))
         };
-        let commands = if input.is_list() {
+        let commands = if list {
             let mut commands = Vec::with_capacity(weight);
-            let mut previous = None;
             for term in input.decode::<ListIterator>().ok()? {
-                // Repeated references to the same tuple can share argument spans.
-                // Compare handles only within this submission's environment.
-                let command = match previous {
-                    Some((handle, command)) if handle == term.as_c_arg() => command,
-                    _ => pack(term)?,
-                };
-                previous = Some((term.as_c_arg(), command));
-                commands.push(command);
+                commands.push(pack(term)?);
             }
             Commands::List(commands)
         } else {
