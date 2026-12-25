@@ -39,6 +39,7 @@ impl Staging {
 struct Queue {
     epoch: u64,
     weight: usize,
+    needs_lua: bool,
     commits: u64,
     commands: u64,
     peak: usize,
@@ -196,6 +197,7 @@ fn enqueue<'a>(
     } else {
         1
     };
+    let script = !input.is_list() && !input.is_tuple();
     let input = Input::new(input, replica);
     let mut q = if wait {
         staging.queue.lock()
@@ -212,6 +214,7 @@ fn enqueue<'a>(
     let first = q.requests.is_empty();
     q.epoch += 1;
     q.weight += weight;
+    q.needs_lua |= script;
     let ticket = ResourceArc::new(Ticket {
         epoch: q.epoch,
         committed: staging.committed.clone(),
@@ -242,19 +245,25 @@ fn commit(env: Env, store: &TStorage) -> u64 {
     if staging.owner.get().is_some_and(|pid| *pid != env.pid()) {
         return staging.committed.load(Ordering::Acquire);
     }
-    // Lua readers take these locks in the same order.
-    let lua = store.lua.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inner = store.data.write();
-    let (epoch, batch) = {
+    let mut lua = None;
+    let (mut inner, epoch, mut batch) = loop {
+        let inner = store.data.write();
         let mut q = staging.queue.lock();
+        if q.needs_lua && lua.is_none() {
+            // Lua readers lock Lua before storage. Leave the batch queued while waiting.
+            drop(q);
+            drop(inner);
+            lua = Some(store.lua.lock().unwrap_or_else(|e| e.into_inner()));
+            continue;
+        }
         q.commits += 1;
         q.commands += q.weight as u64;
         q.peak = q.peak.max(q.weight);
         q.weight = 0;
-        (q.epoch, std::mem::take(&mut q.requests))
+        q.needs_lua = false;
+        break (inner, q.epoch, std::mem::take(&mut q.requests));
     };
     // Keep ticket and input destructors outside the storage lock.
-    let mut batch = batch;
     for request in &mut batch {
         let db = request.db;
         let result = match &mut request.input {
@@ -287,7 +296,8 @@ fn commit(env: Env, store: &TStorage) -> u64 {
                     } else if cmd.is_list() || cmd.is_tuple() {
                         standalone::run(env, &mut inner, db, cmd)
                     } else {
-                        lua_result(env, inner.write_tx(db, &lua, |lua| run_script(lua, cmd)))
+                        let lua = lua.as_ref().expect("script batch requires Lua");
+                        lua_result(env, inner.write_tx(db, lua, |lua| run_script(lua, cmd)))
                     };
                     heap.save(value)
                 });
@@ -296,9 +306,9 @@ fn commit(env: Env, store: &TStorage) -> u64 {
         };
         *request.ticket.result.lock() = Some(result);
     }
+    staging.committed.store(epoch, Ordering::Release);
     drop(inner);
     drop(lua);
-    staging.committed.store(epoch, Ordering::Release);
     epoch
 }
 

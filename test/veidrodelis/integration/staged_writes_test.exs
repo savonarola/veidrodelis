@@ -2,6 +2,39 @@ defmodule Veidrodelis.StagedWritesTest do
   use ExUnit.Case, async: true
   alias Veidrodelis, as: V
 
+  test "plain and scripted batches stay ordered while Lua readers run" do
+    {:ok, store} = V.standalone_storage(commit_interval: 0)
+    {:ok, read} = V.lua_load(store, "return ts.get('n')")
+    {:ok, write} = V.lua_load(store, "return ts.incr('n')")
+    assert {:ok, true} = V.set(store, 0, "n", "0")
+
+    readers =
+      for _ <- 1..4 do
+        Task.async(fn ->
+          Enum.reduce(1..500, 0, fn _, previous ->
+            assert {:ok, value} = V.read_tx(store, 0, read)
+            current = String.to_integer(value)
+            assert current >= previous
+            current
+          end)
+        end)
+      end
+
+    for i <- 1..50 do
+      {:ok, plain} = V.write_async(store, 0, {:incr, "n"})
+      assert :ok = V.await(plain)
+      assert V.result(plain) == {:ok, 3 * i - 2}
+      script = if rem(i, 2) == 0, do: write, else: "return ts.incr('n')"
+      {:ok, scripted} = V.write_tx_async(store, 0, script)
+      {:ok, last} = V.write_async(store, 0, {:incr, "n"})
+      assert :ok = V.await(last)
+      assert V.result(scripted) == {:ok, 3 * i - 1}
+      assert V.result(last) == {:ok, 3 * i}
+    end
+
+    Task.await_many(readers)
+  end
+
   test "awaiting only the last ticket covers earlier errors, transactions and Lua" do
     {:ok, store} = V.standalone_storage(commit_interval: 30)
     {:ok, script} = V.lua_load(store, "return ts.incr('n')")
