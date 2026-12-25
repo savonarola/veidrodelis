@@ -238,7 +238,7 @@ pub fn new_lua(memory: usize) -> Lua {
             match storage.lrange(db, &key.as_bytes(), start, stop) {
                 Ok(elements) => {
                     let table = lua_ctx.create_table()?;
-                    for (i, elem) in elements.iter().enumerate() {
+                    for (i, elem) in elements.enumerate() {
                         table.set(i + 1, lua_ctx.create_string(elem.as_slice())?)?;
                     }
                     Ok(table)
@@ -255,7 +255,7 @@ pub fn new_lua(memory: usize) -> Lua {
             match storage.smembers(db, &key.as_bytes()) {
                 Ok(members) => {
                     let table = lua_ctx.create_table()?;
-                    for (i, member) in members.iter().enumerate() {
+                    for (i, member) in members.enumerate() {
                         table.set(i + 1, lua_ctx.create_string(member.as_slice())?)?;
                     }
                     Ok(table)
@@ -777,15 +777,13 @@ pub fn new_lua(memory: usize) -> Lua {
     let zrange_fn = lua
         .create_function(|lua_ctx, (key, start, stop): (mlua::String, i64, i64)| {
             let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.zrange(db, &key.as_bytes(), start, stop, true) {
+            match storage.zrange(db, &key.as_bytes(), start, stop) {
                 Ok(results) => {
                     let table = lua_ctx.create_table()?;
-                    for (i, (member, score_opt)) in results.iter().enumerate() {
+                    for (i, (score, member)) in results.enumerate() {
                         let item = lua_ctx.create_table()?;
                         item.set(1, lua_ctx.create_string(member.as_slice())?)?;
-                        if let Some(score) = score_opt {
-                            item.set(2, score.into_inner())?;
-                        }
+                        item.set(2, score.into_inner())?;
                         table.set(i + 1, item)?;
                     }
                     Ok(table)
@@ -798,21 +796,13 @@ pub fn new_lua(memory: usize) -> Lua {
     let zrangebyscore_fn = lua
         .create_function(|lua_ctx, (key, min, max): (mlua::String, f64, f64)| {
             let (storage, db) = get_tx_ctx(lua_ctx)?;
-            match storage.zrangebyscore(
-                db,
-                &key.as_bytes(),
-                OrderedFloat(min),
-                OrderedFloat(max),
-                true,
-            ) {
+            match storage.zrangebyscore(db, &key.as_bytes(), OrderedFloat(min), OrderedFloat(max)) {
                 Ok(results) => {
                     let table = lua_ctx.create_table()?;
-                    for (i, (member, score_opt)) in results.iter().enumerate() {
+                    for (i, (score, member)) in results.enumerate() {
                         let item = lua_ctx.create_table()?;
                         item.set(1, lua_ctx.create_string(member.as_slice())?)?;
-                        if let Some(score) = score_opt {
-                            item.set(2, score.into_inner())?;
-                        }
+                        item.set(2, score.into_inner())?;
                         table.set(i + 1, item)?;
                     }
                     Ok(table)

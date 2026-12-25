@@ -332,28 +332,14 @@ impl StorageInner {
         key: &[u8],
         start: i64,
         stop: i64,
-    ) -> Result<Vec<Bytes>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
+    ) -> Result<impl DoubleEndedIterator<Item = &Bytes>, &'static str> {
+        let range = match self.map.get(&db).and_then(|map| map.get(key)) {
+            Some(StorageValue::List(list)) => super::rank_range(list.len(), start, stop)
+                .map(|(first, last)| list.focus().narrow(first..=last)),
+            None => None,
+            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::List(list) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        let Some((start_pos, stop_pos)) = super::rank_range(list.len(), start, stop) else {
-            return Ok(Vec::new());
-        };
-
-        // Seek to each match page without walking earlier pages again.
-        let mut focus = list.focus();
-        Ok((start_pos..=stop_pos)
-            .map(|index| focus.index(index).clone())
-            .collect())
+        Ok(range.into_iter().flatten())
     }
 
     /// Set the list element at index to value.

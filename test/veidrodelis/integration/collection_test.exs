@@ -8,6 +8,49 @@ defmodule Vdr.CollectionTest do
     %{s: store}
   end
 
+  test "range reads preserve order across list chunks and sorted set nodes", %{s: s} do
+    members = for i <- 0..4095, do: <<i::16>>
+    scores = Enum.with_index(members, fn member, i -> {div(i, 2) * 1.0, member} end)
+    assert {:ok, 4096} = V.rpush(s, 0, "l", members)
+    assert {:ok, 4096} = V.zadd(s, 0, "z", Enum.reverse(scores))
+
+    expected = Enum.slice(members, 62..4033)
+    scored = for {score, member} <- Enum.slice(scores, 62..4033), do: {member, score}
+    assert {:ok, ^expected} = V.lrange(s, 0, "l", 62, -63)
+    assert {:ok, ^expected} = V.zrange(s, 0, "z", 62, -63, false)
+    assert {:ok, ^scored} = V.zrange(s, 0, "z", 62, -63, true)
+    assert {:ok, ^scored} = V.zrangebyscore(s, 0, "z", 31.0, 2016.0, true)
+    assert {:ok, []} = V.lrange(s, 0, "l", 4096, -1)
+    assert {:ok, []} = V.zrange(s, 0, "z", 2, 1, true)
+  end
+
+  test "returned collection binaries survive replacement and deletion", %{s: s} do
+    field = :binary.copy(<<0, 255>>, 4096)
+    value = :binary.copy("v", 8193)
+    assert {:ok, _} = V.sadd(s, 0, "s", [field])
+    assert {:ok, _} = V.rpush(s, 0, "l", [value])
+    assert {:ok, _} = V.hset(s, 0, "h", field, value)
+    assert {:ok, _} = V.zadd(s, 0, "z", [{1.0, field}])
+
+    assert {:ok, [member]} = V.smembers(s, 0, "s")
+    assert {:ok, [item]} = V.lrange(s, 0, "l", 0, -1)
+    assert {:ok, [random]} = V.hrandfield(s, 0, "h", 1, true)
+    assert {:ok, [ranked]} = V.zrange(s, 0, "z", 0, -1, true)
+
+    assert {:ok, [{:ok, [pair]}, {:ok, [page]}]} =
+             V.read_tx(s, 0, [{:hfirst, "h", 1}, {:zfirst, "z", 1}])
+
+    assert {:ok, _} = V.hset(s, 0, "h", field, "new")
+    assert {:ok, _} = V.flushdb(s, 0)
+    :erlang.garbage_collect()
+    assert member == field
+    assert item == value
+    assert pair == {field, value}
+    assert random == pair
+    assert ranked == {field, 1.0}
+    assert page == {1.0, field}
+  end
+
   test "construction is lazy and cursors keep the original bounds", %{s: s} do
     c = V.sscan(s, 0, "missing", prefix: "b", direction: :desc)
     V.sadd(s, 0, "missing", ~w(a b1 b2 b3 c))

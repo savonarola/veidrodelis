@@ -298,20 +298,17 @@ impl StorageInner {
     }
 
     /// Get all members of a set.
-    pub fn smembers(&self, db: u64, key: &[u8]) -> Result<Vec<Bytes>, &'static str> {
-        let Some(db_map) = self.map.get(&db) else {
-            return Ok(Vec::new());
+    pub fn smembers(
+        &self,
+        db: u64,
+        key: &[u8],
+    ) -> Result<impl DoubleEndedIterator<Item = &Bytes>, &'static str> {
+        let members = match self.map.get(&db).and_then(|map| map.get(key)) {
+            Some(StorageValue::Set(set)) => Some(set.iter()),
+            None => None,
+            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
         };
-
-        let Some(value) = db_map.get(key) else {
-            return Ok(Vec::new());
-        };
-
-        let StorageValue::Set(set) = value else {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
-        };
-
-        Ok(set.iter().cloned().collect())
+        Ok(members.into_iter().flatten())
     }
 
     /// Check if member exists in set.
@@ -356,7 +353,7 @@ impl StorageInner {
         range: &crate::storage::LexRange,
         cursor: Option<&[u8]>,
         reverse: bool,
-    ) -> Result<Vec<Bytes>, &'static str> {
+    ) -> Result<Vec<&Bytes>, &'static str> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -374,7 +371,7 @@ impl StorageInner {
         };
         let bounds = range.bounds(cursor, reverse);
         Ok(crate::storage::scan::page(
-            set.range::<[u8], _>(bounds).cloned(),
+            set.range::<[u8], _>(bounds),
             reverse,
             count,
         ))
