@@ -62,7 +62,7 @@ pub(super) fn to_term<'a>(value: &Scalar, out: &Beam<'a>) -> Result<Term<'a>, Sc
     })
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn tuple_pack(term: Term) -> NifResult<Binary> {
     let mut pending = vec![Some(term)];
     let mut depth = 0;
@@ -96,7 +96,7 @@ fn tuple_pack(term: Term) -> NifResult<Binary> {
     Ok(result.into())
 }
 
-#[rustler::nif(schedule = "DirtyCpu")]
+#[rustler::nif]
 fn tuple_unpack<'a>(env: Env<'a>, bytes: Binary<'a>) -> NifResult<Term<'a>> {
     let mut row = Row::default();
     row.column(bytes.as_slice(), true).map_err(|_| BadArg)?;
