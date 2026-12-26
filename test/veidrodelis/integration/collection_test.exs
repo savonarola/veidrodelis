@@ -8,6 +8,81 @@ defmodule Vdr.CollectionTest do
     %{s: store}
   end
 
+  test "single field projections handle every scalar and fall back for nested fields", %{s: s} do
+    fields = [
+      nil,
+      false,
+      true,
+      -Integer.pow(2, 63),
+      Integer.pow(2, 64) - 1,
+      Integer.pow(2, 80),
+      <<0, 255>>,
+      {:utf8, "λ"},
+      {:f32, 1.5},
+      {:f64, -2.0},
+      {:uuid, <<5::128>>},
+      {:versionstamp, <<6::96>>},
+      {},
+      {1, {nil, "x"}}
+    ]
+
+    rows = Enum.map(fields, &{7, &1}) ++ [{7}, {7, 1, 2}, {8, 3}]
+    packed = Enum.map(rows, &T.pack/1)
+    {:ok, _} = V.sadd(s, 0, "s", packed)
+    for key <- packed, do: V.set(s, 1, key, "v")
+    opts = [encoding: :tuple, match: {7, :"$9"}]
+    expected = for {7, field} <- Enum.sort_by(rows, &T.pack/1), do: [field]
+
+    for cursor <- [V.sscan(s, 0, "s", opts), V.scan(s, 1, opts)] do
+      assert {:ok, ^expected} = V.all(cursor, limit: 1)
+      assert {:ok, ^expected} = V.all(cursor, limit: :infinity)
+    end
+
+    {:ok, _} = V.rpush(s, 0, "l", Enum.map(fields, &T.pack({&1})))
+
+    assert V.all(V.lscan(s, 0, "l", encoding: :tuple, match: {:"$1"})) ==
+             {:ok, Enum.map(fields, &[&1])}
+  end
+
+  test "flat projections preserve binding order, arity and nested bindings", %{s: s} do
+    rows = [{1, 2, 3}, {4, {}, 5}, {{6}, 7, {8, 9}}, {{10}}, {1, 2}, {1, 2, 3, 4}]
+    {:ok, _} = V.rpush(s, 0, "l", Enum.map(rows, &T.pack/1))
+    scan = fn p -> V.lscan(s, 0, "l", encoding: :tuple, match: p) |> V.all(limit: 2) end
+    assert {:ok, [[3, 1], [5, 4], [{8, 9}, {6}]]} = scan.({:"$7", :_, :"$2"})
+    assert {:ok, [[], [], []]} = scan.({:_, :_, :_})
+    assert {:ok, []} = scan.({:"$1", :_, :"$1"})
+    assert {:ok, [[2]]} = scan.({1, :"$1", 3})
+  end
+
+  test "compiled queries own their literals and can be reused after writes", %{s: s} do
+    cursor =
+      Task.async(fn ->
+        key = :binary.copy("k", 100)
+        literal = :binary.copy("a", 100)
+        V.sscan(s, 0, key, encoding: :tuple, match: {1, :"$1", literal})
+      end)
+      |> Task.await()
+
+    key = :binary.copy("k", 100)
+    row = fn i -> T.pack({1, i, :binary.copy("a", 100)}) end
+    {:ok, 2} = V.sadd(s, 0, key, [row.(1), row.(3)])
+    assert {:ok, [[1]], rest} = V.next(cursor, 1)
+    assert is_reference(cursor.query)
+    assert cursor.query == rest.query
+    {:ok, 1} = V.sadd(s, 0, key, [row.(2)])
+    assert {:ok, [[2], [3]]} = V.all(rest)
+    assert {:ok, [[1], [2], [3]]} = Task.async(fn -> V.all(cursor) end) |> Task.await()
+  end
+
+  test "fast projections reject malformed trailing fields even on an arity mismatch", %{s: s} do
+    {:ok, 1} = V.sadd(s, 0, "s", [T.pack({7, 0}) <> <<0x16, 1>>])
+
+    for pattern <- [{7, :"$1"}, {7, :_, :"$1"}] do
+      cursor = V.sscan(s, 0, "s", encoding: :tuple, match: pattern)
+      assert {:error, :invalid_tuple} = V.all(cursor)
+    end
+  end
+
   test "range reads preserve order across list chunks and sorted set nodes", %{s: s} do
     members = for i <- 0..4095, do: <<i::16>>
     scores = Enum.with_index(members, fn member, i -> {div(i, 2) * 1.0, member} end)

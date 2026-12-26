@@ -420,4 +420,5 @@ fn load_nif(env: rustler::Env, _: rustler::Term) -> bool {
         && env.register::<read_commands::LargeBinary>().is_ok()
         && env.register::<PrefixWatchTree>().is_ok()
         && env.register::<CompiledScript>().is_ok()
+        && env.register::<matcher::CompiledScan>().is_ok()
 }

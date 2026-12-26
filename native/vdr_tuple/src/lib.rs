@@ -19,7 +19,8 @@ pub enum Element<'a> {
 pub enum Scalar {
     Null,
     Bool(bool),
-    Integer(BigInt),
+    Integer(i64),
+    BigInteger(BigInt),
     Utf8(String),
     F32(u32),
     F64(u64),
@@ -32,7 +33,10 @@ impl Scalar {
         if n.bits() > 255 * 8 {
             return Err(InvalidTuple);
         }
-        Ok(Self::Integer(n))
+        Ok(match i64::try_from(&n) {
+            Ok(value) => Self::Integer(value),
+            Err(_) => Self::BigInteger(n),
+        })
     }
 
     pub fn decimal(bytes: &[u8]) -> Result<Self, InvalidTuple> {
@@ -68,10 +72,18 @@ impl Scalar {
             }
             Self::Bool(b) => out.push(0x26 + u8::from(*b)),
             Self::Integer(n) => {
-                if n.bits() == 0 {
-                    out.push(0x14);
-                    return Ok(());
-                }
+                let magnitude = n.unsigned_abs();
+                let start = (magnitude.leading_zeros() / 8) as usize;
+                let len = (8 - start) as u8;
+                let (tag, bits) = if *n < 0 {
+                    (0x14 - len, !magnitude)
+                } else {
+                    (0x14 + len, magnitude)
+                };
+                out.push(tag);
+                out.extend_from_slice(&bits.to_be_bytes()[start..]);
+            }
+            Self::BigInteger(n) => {
                 let (sign, bytes) = n.to_bytes_be();
                 let negative = sign == Sign::Minus;
                 let len = u8::try_from(bytes.len()).map_err(|_| InvalidTuple)?;
@@ -114,7 +126,7 @@ impl Scalar {
             2 => {
                 Self::Utf8(String::from_utf8(field(input)?.into_owned()).map_err(|_| InvalidTuple)?)
             }
-            0x14 => Self::Integer(BigInt::ZERO),
+            0x14 => Self::Integer(0),
             0x0b..=0x1d => {
                 let negative = tag < 0x14;
                 let len = match tag {
@@ -127,16 +139,26 @@ impl Scalar {
                 if bytes.is_empty() || bytes[0] == if negative { 255 } else { 0 } {
                     return Err(InvalidTuple);
                 }
-                let n = if negative {
-                    let mut magnitude = [0; 255];
+                let mut magnitude;
+                let bytes = if negative {
+                    magnitude = [0; 255];
                     for (dst, b) in magnitude.iter_mut().zip(bytes) {
                         *dst = !b;
                     }
-                    BigInt::from_bytes_be(Sign::Minus, &magnitude[..bytes.len()])
+                    &magnitude[..bytes.len()]
                 } else {
-                    BigInt::from_bytes_be(Sign::Plus, bytes)
+                    bytes
                 };
-                Self::Integer(n)
+                if bytes.len() <= 8 {
+                    let mut buf = [0; 8];
+                    buf[8 - bytes.len()..].copy_from_slice(bytes);
+                    let value = u64::from_be_bytes(buf) as i128;
+                    if let Ok(n) = i64::try_from(if negative { -value } else { value }) {
+                        return Ok(Self::Integer(n));
+                    }
+                }
+                let sign = if negative { Sign::Minus } else { Sign::Plus };
+                Self::BigInteger(BigInt::from_bytes_be(sign, bytes))
             }
             0x20 => Self::F32(u32::from_be_bytes(float_order(take(input)?, false))),
             0x21 => Self::F64(u64::from_be_bytes(float_order(take(input)?, false))),
@@ -198,6 +220,27 @@ fn field<'a>(input: &mut &'a [u8]) -> Result<Cow<'a, [u8]>, InvalidTuple> {
     }
 }
 
+fn leaf<'a>(tag: u8, input: &mut &'a [u8]) -> Result<Element<'a>, InvalidTuple> {
+    Ok(if tag == 1 {
+        Element::Binary(field(input)?)
+    } else {
+        Element::Scalar(Scalar::read(tag, input)?)
+    })
+}
+
+/// Decode a single top-level scalar or binary. Otherwise let the caller
+/// decode the full tuple, including any nested or trailing fields.
+pub fn single_field(bytes: &[u8]) -> Result<Option<Element<'_>>, InvalidTuple> {
+    let Some((&tag, mut rest)) = bytes.split_first() else {
+        return Ok(None);
+    };
+    if tag == OPEN {
+        return Ok(None);
+    }
+    let value = leaf(tag, &mut rest)?;
+    Ok(rest.is_empty().then_some(value))
+}
+
 /// Visit each element without recursion. The outer tuple has no delimiters.
 pub fn decode<'a>(
     mut bytes: &'a [u8],
@@ -207,7 +250,6 @@ pub fn decode<'a>(
     while let Some((&tag, rest)) = bytes.split_first() {
         bytes = rest;
         visit(match tag {
-            1 => Element::Binary(field(&mut bytes)?),
             OPEN => {
                 depth += 1;
                 Element::Open
@@ -221,7 +263,7 @@ pub fn decode<'a>(
                     Element::Close
                 }
             }
-            _ => Element::Scalar(Scalar::read(tag, &mut bytes)?),
+            _ => leaf(tag, &mut bytes)?,
         });
     }
     if depth != 0 {

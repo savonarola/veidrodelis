@@ -1,3 +1,23 @@
+//! Packed tuples with the same leading fields share a byte prefix. In an index
+//! ordered by key or member, those tuples occupy a contiguous range. The matcher
+//! uses leading literals to seek to that range. When returning only bindings,
+//! it can skip decoding whole fields that the range already guarantees.
+//!
+//! A match cursor owns the compiled pattern, its literals and the search bounds.
+//! While a page holds the read lock, decoded rows can borrow bytes from the store.
+//! The cursor saves a position between reads and releases all row references.
+//! Writes between pages can change subsequent results.
+//!
+//! The general matcher walks the pattern and the decoded row as flat sequences.
+//! Opening and closing markers preserve nesting. Each opening marker in the row
+//! records the size of its tuple, so a wildcard can skip a nested value in one
+//! step and a repeated variable can compare the entire value.
+//!
+//! For patterns containing only wildcards and distinct bindings, the compiler
+//! can determine the result positions in advance. Flat rows of the expected
+//! arity use those positions directly. A single scalar or binary binding can
+//! bypass row construction entirely.
+
 use crate::handle::Source;
 use crate::read_commands::{encode_score, field_binary, list, Results};
 use crate::storage::types::ZSet;
@@ -6,7 +26,7 @@ use crate::storage::{Bytes, LexRange, Score, StorageValue};
 use crate::write_commands::decode_score;
 use crate::{atoms, StorageInner};
 use rustler::types::tuple;
-use rustler::{Binary, Encoder, Env, NewBinary, Term};
+use rustler::{Binary, Encoder, Env, NewBinary, ResourceArc, Term};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::Bound::Included;
@@ -27,10 +47,10 @@ enum Kind {
     List,
 }
 
-enum Op<'a> {
+enum Op {
     Open,
     Close,
-    Binary(Cow<'a, [u8]>),
+    Binary(Vec<u8>),
     Scalar(Scalar),
     Score(Score),
     Any,
@@ -38,15 +58,27 @@ enum Op<'a> {
     Never,
 }
 
-struct Pattern<'a> {
-    ops: Vec<Op<'a>>,
+struct Pattern {
+    ops: Vec<Op>,
     variables: usize,
     range: LexRange,
     skip: usize,
+    projection: Projection,
 }
 
-impl<'a> Pattern<'a> {
-    fn compile(pattern: Term<'a>) -> Self {
+enum Projection {
+    General,
+    SingleField,
+    Flat(Vec<usize>),
+}
+
+impl Pattern {
+    // Flatten tuples into Open, their fields in order, and Close. Push fields
+    // in reverse so the stack visits them left to right. None marks a Close.
+    //
+    // A cursor can outlive this NIF call. Copy binary literals so the compiled
+    // pattern borrows nothing from the input term's environment.
+    fn compile(pattern: Term<'_>) -> Self {
         let mut ops = Vec::new();
         let mut pending = vec![Some(pattern)];
         while let Some(item) = pending.pop() {
@@ -61,7 +93,7 @@ impl<'a> Pattern<'a> {
                 pending.extend(fields.into_iter().rev().map(Some));
                 Op::Open
             } else if let Ok(b) = term.decode::<Binary>() {
-                Op::Binary(Cow::Borrowed(b.as_slice()))
+                Op::Binary(b.to_vec())
             } else if term.is_float() {
                 Op::Score(ordered_float::OrderedFloat(term.decode().unwrap()))
             } else if let Ok(name) = term.atom_to_string() {
@@ -83,7 +115,10 @@ impl<'a> Pattern<'a> {
         Self::new(ops)
     }
 
-    fn new(mut ops: Vec<Op<'a>>) -> Self {
+    // Both front ends supply variable numbers. Assign consecutive slots in
+    // numeric order so repeated variables share a slot and results follow
+    // variable order even when the pattern mentions a higher number first.
+    fn new(mut ops: Vec<Op>) -> Self {
         let mut variables: Vec<_> = ops
             .iter()
             .filter_map(|op| match op {
@@ -103,10 +138,48 @@ impl<'a> Pattern<'a> {
             variables: variables.len(),
             range: LexRange::default(),
             skip: 0,
+            projection: Projection::General,
         }
     }
 
-    // The ordered column is the first component of a hash or sorted set row.
+    // Choose a projection after seek removes the literals it can verify.
+    // The remaining ops describe the suffix that project_row will decode.
+    // Object queries need the entire row, including those literals.
+    fn prepare(&mut self, kind: Kind, packed: bool, object: bool) {
+        self.seek(kind, packed, object);
+        if object {
+            return;
+        }
+        let [Op::Open, fields @ .., Op::Close] = self.ops.as_slice() else {
+            return;
+        };
+        if packed
+            && matches!(kind, Kind::Set | Kind::Keys | Kind::List)
+            && matches!(fields, [Op::Bind(0)])
+        {
+            self.projection = Projection::SingleField;
+            return;
+        }
+        // The root occupies node zero. Record positions in binding order.
+        // Repeated variables require the general matcher's equality checks.
+        let mut positions = vec![0; self.variables];
+        for (i, op) in fields.iter().enumerate() {
+            match op {
+                Op::Any => (),
+                Op::Bind(slot) if positions[*slot] == 0 => positions[*slot] = i + 1,
+                _ => return,
+            }
+        }
+        self.projection = Projection::Flat(positions);
+    }
+
+    // Derive an exact key or a prefix range from leading literals. For hashes
+    // and sorted sets, the outer Open belongs to the field/value or member/score
+    // pair. Only the first column contributes bytes to the member range.
+    //
+    // The range can end inside a nested tuple. For {42, {"x", :_}}, use both
+    // 42 and "x" to narrow the range, but skip only the bytes for 42. The
+    // decoder needs the nested Open to interpret the remaining fields.
     fn seek(&mut self, kind: Kind, packed: bool, object: bool) {
         if matches!(kind, Kind::List) {
             return;
@@ -207,6 +280,9 @@ impl<'a> Row<'a> {
         self.0[start] = Node::Open(self.0.len() - start);
     }
 
+    // Append one column to the row. Packed bytes omit the outer tuple markers,
+    // so add them here. Each parent index points to an Open whose span becomes
+    // known when the decoder reaches its Close.
     fn column(&mut self, bytes: &'a [u8], packed: bool) -> Result<(), ()> {
         if !packed {
             self.0.push(Node::Binary(Cow::Borrowed(bytes)));
@@ -233,6 +309,9 @@ impl<'a> Row<'a> {
         &self.0[pos..pos + size]
     }
 
+    // Walk the ops and row together. A literal or delimiter consumes one node.
+    // A wildcard or binding consumes one complete value, even a nested tuple.
+    // Return node offsets by binding slot so projection can reuse the row.
     fn matches(&self, pattern: &Pattern) -> Option<SmallVec<[usize; 8]>> {
         let mut bindings = SmallVec::<[usize; 8]>::new();
         bindings.resize(pattern.variables, usize::MAX);
@@ -240,7 +319,7 @@ impl<'a> Row<'a> {
         for op in &pattern.ops {
             match (op, self.0.get(pos)?) {
                 (Op::Open, Node::Open(_)) | (Op::Close, Node::Close) => (),
-                (Op::Binary(b), Node::Binary(value)) if b == value => (),
+                (Op::Binary(b), Node::Binary(value)) if b.as_slice() == value.as_ref() => (),
                 (Op::Scalar(a), Node::Scalar(b)) if a == b => (),
                 (Op::Score(score), Node::Score(value)) if score == value => (),
                 (_, Node::Close) => return None,
@@ -323,7 +402,16 @@ impl<'e> Output for Beam<'e> {
     }
 }
 
+// Convert one binding or the whole row to an Elixir or Lua value. For nested
+// tuples, each Open saves the current value count. Close replaces all values
+// since that point with one tuple, leaving earlier siblings intact.
 fn project<O: Output>(out: &O, nodes: &[Node]) -> Result<O::Value, O::Error> {
+    match nodes {
+        [Node::Score(score)] => return Ok(out.score(*score)),
+        [Node::Binary(b)] => return out.binary(b),
+        [Node::Scalar(v)] => return out.scalar(v),
+        _ => (),
+    }
     let mut values = SmallVec::<[O::Value; 8]>::new();
     let mut parents = SmallVec::<[usize; 8]>::new();
     for node in nodes {
@@ -440,9 +528,9 @@ struct Query<'a> {
     bounds: Term<'a>,
 }
 
-struct Plan<'a> {
+struct Plan {
     kind: Kind,
-    pattern: Pattern<'a>,
+    pattern: Pattern,
     packed: bool,
     packed_value: bool,
     object: bool,
@@ -452,7 +540,7 @@ struct Plan<'a> {
 }
 
 struct Page<'a, O> {
-    plan: &'a Plan<'a>,
+    plan: &'a Plan,
     limit: usize,
     batch: usize,
     out: O,
@@ -466,6 +554,79 @@ enum Extra<'a> {
 }
 
 impl<O: Output> Page<'_, O> {
+    // The iterator or score filter has already checked the member range.
+    // Decode the suffix after the verified prefix. Ok(None) means a valid
+    // row failed to match. Invalid packed data must still return an error.
+    fn project_row<'a>(
+        &self,
+        row: &mut Row<'a>,
+        key: &'a Bytes,
+        extra: Extra<'a>,
+    ) -> Result<Option<O::Value>, O::Error> {
+        let plan = self.plan;
+        let pattern = &plan.pattern;
+        let bytes = &key.as_slice()[pattern.skip..];
+        // A single binding can also capture a tuple. Fall through for nested
+        // values or extra fields so the row decoder checks structure and arity.
+        if matches!(pattern.projection, Projection::SingleField) {
+            if let Some(field) =
+                vdr_tuple::single_field(bytes).map_err(|_| ScanError::InvalidTuple)?
+            {
+                let value = match field {
+                    Element::Binary(b) => self.out.binary(&b)?,
+                    Element::Scalar(v) => self.out.scalar(&v)?,
+                    _ => unreachable!("single fields exclude tuple delimiters"),
+                };
+                return self.out.bindings(&[value]).map(Some);
+            }
+        }
+
+        row.0.clear();
+        let pair = !matches!(extra, Extra::None);
+        if pair {
+            row.open();
+        }
+        row.column(bytes, plan.packed)
+            .map_err(|_| ScanError::InvalidTuple)?;
+        match extra {
+            Extra::None => (),
+            Extra::Value(value) => row
+                .column(value.as_slice(), plan.packed_value)
+                .map_err(|_| ScanError::InvalidTuple)?,
+            Extra::Score(score) => row.0.push(Node::Score(score)),
+        }
+        if pair {
+            row.close(0);
+        }
+        let bindings;
+        let positions = match &pattern.projection {
+            // Precomputed offsets assume one node per field. A nested tuple
+            // can occupy as many nodes as several flat fields, so check both
+            // the node count and the absence of nested Open markers.
+            Projection::Flat(indices)
+                if row.0.len() == pattern.ops.len()
+                    && !row.0[1..].iter().any(|n| matches!(n, Node::Open(_))) =>
+            {
+                indices.as_slice()
+            }
+            _ => {
+                let Some(found) = row.matches(pattern) else {
+                    return Ok(None);
+                };
+                if plan.object {
+                    return project(&self.out, &row.0).map(Some);
+                }
+                bindings = found;
+                bindings.as_slice()
+            }
+        };
+        let mut values = SmallVec::<[O::Value; 8]>::new();
+        for &index in positions {
+            values.push(project(&self.out, row.span(index))?);
+        }
+        self.out.bindings(&values).map(Some)
+    }
+
     fn ordered<'a>(
         &mut self,
         rows: impl DoubleEndedIterator<Item = (&'a Bytes, Extra<'a>)>,
@@ -477,6 +638,23 @@ impl<O: Output> Page<'_, O> {
         }
     }
 
+    // Stop after examining `batch` rows or returning `limit` matches. A page
+    // can be empty and still have a continuation. Ordered scans resume after
+    // the last examined key or score/member pair. Lists save the next index.
+    //
+    // A future streaming matcher could compile the remaining pattern after
+    // the prefix seek into instructions that consume packed fields directly.
+    // It could skip wildcards, check literals and record each binding as a
+    // borrowed byte range. The ranges would live only for the current row.
+    //
+    // On a successful match, decode the captured fields in binding order.
+    // Compare repeated bindings as bytes only when their encoding is canonical.
+    // Otherwise compare decoded values with the same rules as Row::matches.
+    //
+    // Skipping a field would still require validating lengths, escapes and
+    // nested delimiters. A mismatch must not hide a malformed trailing field.
+    // Keep the row matcher as a reference for errors, nested values, score
+    // comparisons and cursor positions when evaluating such a change.
     fn scan<'a>(
         &mut self,
         rows: impl Iterator<Item = (&'a Bytes, Extra<'a>)>,
@@ -505,34 +683,7 @@ impl<O: Output> Page<'_, O> {
                     Extra::Score(s) => self.out.tuple(&[first, self.out.score(s)])?,
                 })
             } else {
-                row.0.clear();
-                let pair = !matches!(extra, Extra::None);
-                if pair {
-                    row.open();
-                }
-                row.column(&key.as_slice()[plan.pattern.skip..], plan.packed)
-                    .map_err(|_| ScanError::InvalidTuple)?;
-                match extra {
-                    Extra::None => (),
-                    Extra::Value(value) => row
-                        .column(value.as_slice(), plan.packed_value)
-                        .map_err(|_| ScanError::InvalidTuple)?,
-                    Extra::Score(score) => row.0.push(Node::Score(score)),
-                }
-                if pair {
-                    row.close(0);
-                }
-                match row.matches(&plan.pattern) {
-                    None => None,
-                    Some(_) if plan.object => Some(project(&self.out, &row.0)?),
-                    Some(bindings) => {
-                        let mut values = SmallVec::<[O::Value; 8]>::new();
-                        for index in bindings {
-                            values.push(project(&self.out, row.span(index))?);
-                        }
-                        Some(self.out.bindings(&values)?)
-                    }
-                }
+                self.project_row(&mut row, key, extra)?
             };
             if let Some(result) = result {
                 self.out.push(result)?;
@@ -555,6 +706,9 @@ impl<O: Output> Page<'_, O> {
         Ok(Position::Done)
     }
 
+    // Rebuild the iterator for each page under the current read lock.
+    // Member order uses the pattern range and cursor together. Score order
+    // uses ranks, so scan must check the member range separately.
     fn read(
         &mut self,
         inner: &StorageInner,
@@ -629,14 +783,17 @@ impl<O: Output> Page<'_, O> {
     }
 }
 
-fn match_page<'a>(
-    source: Source,
-    db: u64,
-    query: Query<'a>,
-    cursor: Term<'a>,
-    limits: Limits,
-    wait: bool,
-) -> Term<'a> {
+// A cursor can outlive its creator. Only the query is shared across reads;
+// each page resolves the store and receives its own position.
+pub(crate) struct CompiledScan {
+    key: Option<Bytes>,
+    plan: Plan,
+}
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for CompiledScan {}
+
+fn scan_plan(query: Query) -> Result<(Option<Binary>, Plan), &'static str> {
     let Query {
         kind,
         key,
@@ -649,16 +806,16 @@ fn match_page<'a>(
         bounds,
     } = query;
     let env = term.get_env();
-    let mut pattern = Pattern::compile(term);
     let filter = bounds == atoms::nil().encode(env);
-    if !filter {
-        pattern.range = match crate::read_commands::lex_range(Some(&bounds)) {
-            Ok(range) => range,
-            Err(reason) => return (atoms::error(), reason).encode(env),
-        };
+    let pattern = if filter {
+        let mut pattern = Pattern::compile(term);
+        pattern.prepare(kind, packed, object);
+        pattern
     } else {
-        pattern.seek(kind, packed, object);
-    }
+        let mut pattern = Pattern::new(vec![Op::Any]);
+        pattern.range = crate::read_commands::lex_range(Some(&bounds))?;
+        pattern
+    };
     let scores = scores.map(|(min, max, from)| {
         let score = |term| decode_score(term).ok().map(ordered_float::OrderedFloat);
         (
@@ -677,8 +834,43 @@ fn match_page<'a>(
         scores,
         filter,
     };
+    Ok((key, plan))
+}
+
+#[rustler::nif]
+fn compile_scan(query: Query) -> rustler::NifResult<ResourceArc<CompiledScan>> {
+    let (key, plan) = scan_plan(query).map_err(|_| rustler::Error::BadArg)?;
+    Ok(ResourceArc::new(CompiledScan {
+        key: key.map(|k| Bytes::new(k.as_slice())),
+        plan,
+    }))
+}
+
+// Match cursors share a compiled resource across pages. Plain range scans
+// pass a query map so a single read can borrow the collection key and avoid
+// allocating a resource. Both paths use the same page reader.
+fn match_page<'a>(
+    source: Source,
+    db: u64,
+    query: Term<'a>,
+    cursor: Term<'a>,
+    limits: Limits,
+    wait: bool,
+) -> rustler::NifResult<Term<'a>> {
+    let env = cursor.get_env();
+    let local;
+    let (key, plan) = if query.is_map() {
+        local = match scan_plan(query.decode()?) {
+            Ok(pair) => pair,
+            Err(reason) => return Ok((atoms::error(), reason).encode(env)),
+        };
+        (local.0.as_ref().map(Binary::as_slice), &local.1)
+    } else {
+        let compiled = query.decode::<&CompiledScan>()?;
+        (compiled.key.as_ref().map(Bytes::as_slice), &compiled.plan)
+    };
     let mut page = Page {
-        plan: &plan,
+        plan,
         limit: limits.0.unwrap_or(usize::MAX),
         batch: limits.1.unwrap_or(usize::MAX),
         out: Beam {
@@ -686,13 +878,8 @@ fn match_page<'a>(
             results: Results::new(),
         },
     };
-    source.read(env, wait, |inner| {
-        match page.read(
-            inner,
-            db,
-            key.as_ref().map(Binary::as_slice),
-            &Position::decode(cursor),
-        ) {
+    Ok(source.read(env, wait, |inner| {
+        match page.read(inner, db, key, &Position::decode(cursor)) {
             Ok(next) => (atoms::ok(), list(env, &page.out.results), next.encode(env)).encode(env),
             Err(ScanError::InvalidTuple) => (atoms::error(), atoms::invalid_tuple()).encode(env),
             Err(ScanError::WrongType) => (
@@ -701,17 +888,17 @@ fn match_page<'a>(
             )
                 .encode(env),
         }
-    })
+    }))
 }
 
 #[rustler::nif]
 fn try_match_page<'a>(
     source: Source,
     db: u64,
-    query: Query<'a>,
+    query: Term<'a>,
     cursor: Term<'a>,
     limits: Limits,
-) -> Term<'a> {
+) -> rustler::NifResult<Term<'a>> {
     match_page(source, db, query, cursor, limits, false)
 }
 
@@ -719,10 +906,10 @@ fn try_match_page<'a>(
 fn match_page_wait<'a>(
     source: Source,
     db: u64,
-    query: Query<'a>,
+    query: Term<'a>,
     cursor: Term<'a>,
     limits: Limits,
-) -> Term<'a> {
+) -> rustler::NifResult<Term<'a>> {
     match_page(source, db, query, cursor, limits, true)
 }
 
@@ -734,11 +921,11 @@ fn nested_match_seeks_through_literals_inside_the_second_tuple() {
     let mut pattern = Pattern::new(vec![
         Op::Open,
         Op::Open,
-        Op::Binary(Cow::Borrowed(b"a")),
-        Op::Binary(Cow::Borrowed(b"b")),
+        Op::Binary(b"a".to_vec()),
+        Op::Binary(b"b".to_vec()),
         Op::Close,
         Op::Open,
-        Op::Binary(Cow::Borrowed(b"c")),
+        Op::Binary(b"c".to_vec()),
         Op::Bind(1),
         Op::Close,
         Op::Close,

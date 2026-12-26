@@ -3,6 +3,21 @@ defmodule Vdr.TupleTest do
   alias Vdr.Tuple, as: T
   doctest Vdr.Tuple
 
+  test "integer encodings agree at native and arbitrary precision boundaries" do
+    sign = Integer.pow(2, 63)
+    unsigned = Integer.pow(2, 64)
+    values = [-unsigned, -sign - 1, -sign, -sign + 1, sign - 1, sign, unsigned - 1, unsigned]
+    packed = Enum.map(values, &T.pack({&1}))
+    assert packed == Enum.sort(packed)
+    assert T.pack({-sign}) == <<0x0C, 0x7FFF_FFFF_FFFF_FFFF::64>>
+    assert T.pack({sign - 1}) == <<0x1C, 0x7FFF_FFFF_FFFF_FFFF::64>>
+    assert T.pack({sign}) == <<0x1C, 0x8000_0000_0000_0000::64>>
+
+    for n <- values do
+      assert T.unpack(T.pack({n, {n}})) === {n, {n}}
+    end
+  end
+
   test "round trips arbitrary binary bytes and nested tuples" do
     for i <- 0..255 do
       term = {"", <<i, 0, 0, 255, i>>, {{}, {<<0>>, {"", <<i>>}}}}

@@ -787,8 +787,10 @@ defmodule Veidrodelis do
   import Vdr.TS, only: [defread: 1]
 
   @doc """
-  Create a lazy cursor over database keys. Construction validates options
-  without reading the store. Read pages with `next/2` or all rows with `all/1`.
+  Create a lazy cursor over database keys. Construction validates options and
+  compiles any match pattern without reading the store. Read pages with `next/2` or
+  all rows with `all/1`. Keep the initial cursor to run the same query again
+  against the current data without recompiling the pattern.
 
   All scans accept `direction: :asc` (default) or `:desc` and at most one filter:
 

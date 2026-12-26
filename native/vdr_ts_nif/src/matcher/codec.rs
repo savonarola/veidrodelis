@@ -11,6 +11,9 @@ rustler::atoms! {
 
 pub(super) fn from_term(term: Term) -> Option<NifResult<Scalar>> {
     if term.is_integer() {
+        if let Ok(n) = term.decode::<i64>() {
+            return Some(Ok(Scalar::Integer(n)));
+        }
         return Some(
             term.decode::<BigInt>()
                 .and_then(|n| Scalar::integer(n).map_err(|_| BadArg)),
@@ -52,6 +55,10 @@ pub(super) fn to_term<'a>(value: &Scalar, out: &Beam<'a>) -> Result<Term<'a>, Sc
         Scalar::Null => atoms::nil().encode(env),
         Scalar::Bool(b) => b.encode(env),
         Scalar::Integer(n) => n.encode(env),
+        Scalar::BigInteger(n) => match u64::try_from(n) {
+            Ok(value) => value.encode(env),
+            Err(_) => n.encode(env),
+        },
         Scalar::Utf8(s) => (utf8(), out.binary(s.as_bytes())?).encode(env),
         Scalar::F32(bits) => {
             (float32(), encode_score(env, f32::from_bits(*bits) as f64)).encode(env)

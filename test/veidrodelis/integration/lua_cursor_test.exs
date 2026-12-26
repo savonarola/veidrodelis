@@ -8,6 +8,22 @@ defmodule Vdr.LuaCursorTest do
     %{s: store}
   end
 
+  test "Lua projections preserve exact integers around the Lua and native limits", %{s: s} do
+    small = Integer.pow(2, 53) - 1
+    large = [small + 1, Integer.pow(2, 63) - 1, Integer.pow(2, 63), Integer.pow(2, 80)]
+    {:ok, _} = V.sadd(s, 0, "s", Enum.map([small | large], &T.pack({1, &1})))
+    {:ok, _} = V.rpush(s, 0, "l", [T.pack({1, 2, 3}), T.pack({4, 5, 6})])
+
+    assert {:ok, [values, [[3, 1], [6, 4]]]} =
+             V.read_tx(s, 0, """
+             local a = ts.sscan("s", {encoding="tuple", match={{integer="1"}, ts.var(1)}})
+             local b = ts.lscan("l", {encoding="tuple", match={ts.var(2), ts.any, ts.var(1)}})
+             return {ts.all(a), ts.all(b)}
+             """)
+
+    assert values == [[small] | Enum.map(large, &[%{"integer" => to_string(&1)}])]
+  end
+
   test "Lua and Elixir share the ordered tuple format", %{s: s} do
     term = {"", <<0, 255, 0>>, {{}, {"_", "$1"}}}
     packed = T.pack(term)

@@ -84,6 +84,7 @@ defmodule Vdr.Cursor do
       bounds: bounds
     }
 
+    query = if is_nil(bounds), do: Vdr.TS.compile_scan(query), else: query
     %__MODULE__{source: source, db: db, query: query, position: position}
   end
 
