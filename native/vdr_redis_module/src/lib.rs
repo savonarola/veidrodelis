@@ -217,10 +217,8 @@ fn scalar_reply(request: &Request, value: Scalar) {
     match value {
         Scalar::Null => request.reply(Reply::Null),
         Scalar::Bool(b) => request.reply(Reply::Bool(b)),
-        Scalar::Integer(n) => match i64::try_from(&n) {
-            Ok(i) => request.reply(Reply::Integer(i)),
-            Err(_) => request.reply(Reply::BigNumber(&n.to_string())),
-        },
+        Scalar::Integer(n) => request.reply(Reply::Integer(n)),
+        Scalar::BigInteger(n) => request.reply(Reply::BigNumber(&n.to_string())),
         Scalar::Utf8(s) => request.reply(Reply::Bytes(s.as_bytes())),
         Scalar::F32(bits) => request.reply(Reply::Double(f32::from_bits(bits) as f64)),
         Scalar::F64(bits) => request.reply(Reply::Double(f64::from_bits(bits))),
@@ -248,6 +246,10 @@ fn typed_element(request: &Request, element: Element) -> usize {
             Scalar::Null => send(b":null"),
             Scalar::Bool(b) => send(if b { b":true" } else { b":false" }),
             Scalar::Integer(n) => {
+                send(b":int");
+                send(n.to_string().as_bytes());
+            }
+            Scalar::BigInteger(n) => {
                 send(b":int");
                 send(n.to_string().as_bytes());
             }

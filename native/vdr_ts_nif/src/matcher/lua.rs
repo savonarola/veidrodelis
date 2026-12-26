@@ -33,10 +33,11 @@ impl Output for Rows<'_> {
         let (key, payload) = match value {
             Scalar::Null => return Ok(Value::NULL),
             Scalar::Bool(b) => return Ok(Value::Boolean(*b)),
-            Scalar::Integer(n) if n.bits() <= 53 => {
-                return Ok(Value::Integer(i64::try_from(n).unwrap()));
+            Scalar::Integer(n) if n.unsigned_abs() < (1 << 53) => {
+                return Ok(Value::Integer(*n));
             }
             Scalar::Integer(n) => ("integer", self.binary(n.to_string().as_bytes())?),
+            Scalar::BigInteger(n) => ("integer", self.binary(n.to_string().as_bytes())?),
             Scalar::Utf8(s) => ("utf8", self.binary(s.as_bytes())?),
             Scalar::F32(bits) => ("f32", Value::Number(f32::from_bits(*bits) as f64)),
             Scalar::F64(bits) => ("f64", Value::Number(f64::from_bits(*bits))),
@@ -80,7 +81,7 @@ impl UserData for Variable {}
 
 struct Cursor {
     key: Option<mlua::String>,
-    plan: Arc<Plan<'static>>,
+    plan: Arc<Plan>,
     position: Position,
 }
 impl UserData for Cursor {}
@@ -179,9 +180,9 @@ fn scalar(value: &Value, budget: &mut usize) -> Result<Option<Scalar>> {
     let result = match value {
         v if v.is_null() => Scalar::Null,
         Value::Boolean(b) => Scalar::Bool(*b),
-        Value::Integer(i) if i.unsigned_abs() < (1 << 53) => Scalar::Integer((*i).into()),
+        Value::Integer(i) if i.unsigned_abs() < (1 << 53) => Scalar::Integer(*i),
         Value::Number(n) if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 => {
-            Scalar::Integer((*n as i64).into())
+            Scalar::Integer(*n as i64)
         }
         Value::Table(t) if t.raw_len() == 0 && !t.is_empty() => {
             let mut fields = t.pairs::<Value, Value>();
@@ -271,7 +272,7 @@ enum Column {
 fn compile(
     v: Value,
     ty: Column,
-    ops: &mut Vec<Op<'static>>,
+    ops: &mut Vec<Op>,
     depth: usize,
     budget: &mut usize,
 ) -> Result<()> {
@@ -309,7 +310,7 @@ fn compile(
         (Column::Score, v) => ops.push(Op::Score(score(&v)?)),
         (Column::Data(false) | Column::Element, Value::String(s)) => {
             charge(budget, s.as_bytes().len())?;
-            ops.push(Op::Binary(Cow::Owned(s.as_bytes().to_vec())));
+            ops.push(Op::Binary(s.as_bytes().to_vec()));
         }
         (Column::Data(true) | Column::Element, Value::Table(t)) => {
             ops.push(Op::Open);
@@ -427,7 +428,7 @@ fn cursor(kind: Kind, key: Option<mlua::String>, opts: Table, mut budget: usize)
                 let mut ops = Vec::new();
                 compile(v, ty, &mut ops, 0, &mut budget)?;
                 pattern = Pattern::new(ops);
-                pattern.seek(kind, packed, object);
+                pattern.prepare(kind, packed, object);
             }
         }
     }

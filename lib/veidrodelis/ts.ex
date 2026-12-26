@@ -211,11 +211,14 @@ defmodule Vdr.TS do
   @spec read_tx_wait(source(), non_neg_integer(), [tuple()]) :: {:ok, [term()]} | {:error, term()}
   defp read_tx_wait(_source, _db, _commands), do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec compile_scan(map()) :: reference()
+  def compile_scan(_query), do: :erlang.nif_error(:nif_not_loaded)
+
   @typep position :: binary() | integer() | {Veidrodelis.score(), binary()} | nil
   @spec match_page(
           source(),
           non_neg_integer(),
-          map(),
+          reference() | map(),
           position(),
           {pos_integer() | nil, pos_integer() | nil}
         ) ::
