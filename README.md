@@ -329,6 +329,26 @@ cursor = V.scan(store, 0, prefix: "user:", direction: :desc)
 {:ok, remaining} = V.all(rest, limit: 100)
 ```
 
+Use `V.cursor_inspect/1` to view the scan and its position. Use `V.cursor_to_binary/1` to save it, including a continuation from a one-shot scan. Supply the store or replica when restoring it. Exhausted cursors round-trip as `:done`.
+
+```elixir
+{:ok, rows, rest} = V.snext(store, 0, "users", encoding: :tuple, match: {"uk", :"$1"}, limit: 10)
+V.cursor_inspect(rest)
+# Example with more rows available:
+# %{status: :active, db: 0, kind: :set, key: "users",
+#   options: %{encoding: :tuple, match: {"uk", :"$1"}}, position: {"uk", 10}}
+
+bytes = V.cursor_to_binary(rest)
+cursor = V.cursor_from_binary(store, bytes)
+{:ok, next_rows, rest} = V.next(cursor, 10)
+```
+
+`Vdr.Tuple.pack/1` encodes the entire cursor as `{version, kind, {{field_id, value}, ...}}`. Readers ignore unknown field IDs in a supported version. Compatible extensions add optional fields. Breaking changes require a new version. Unsupported versions raise `ArgumentError`.
+
+Scan kinds and options use numeric codes. A pattern encodes a wildcard as `{0}`, a binding as `{1, number}`, a literal as `{2, value}` and a tuple as `{3, elements}`. For example, `:"$1"` becomes `{1, 1}` and the literal binary `"$1"` becomes `{2, "$1"}`.
+
+Only restore trusted binaries. They contain the query and its literal values. The decoder creates binding atoms `$0` through `$255` as needed. Higher-numbered binding atoms must already exist on the receiving VM. The restored cursor reads current data. Writes between pages can change the results, especially when list elements shift.
+
 `V.all/2` returns all remaining results. `limit:` sets the number of entries examined per storage read. It defaults to 512. Between reads, writes can change the results. Use `V.all(cursor, limit: :infinity)` to read the remaining range atomically under one read lock. Writers wait for the read to finish. Both `next` and `all` return `{:error, reason}` on failure.
 
 Choose at most one filter: `prefix:`, `from:`, `match:` or `match_object:`. The default direction is `:asc`. Use `from: {:inclusive, key}` to include the starting key or `from: {:exclusive, key}` to skip it. With `direction: :desc`, the scan proceeds toward smaller keys.

@@ -218,6 +218,166 @@ defmodule Vdr.CollectionTest do
     assert page == {1.0, field}
   end
 
+  defp restore(store, cursor) do
+    V.cursor_from_binary(store, V.cursor_to_binary(cursor))
+  end
+
+  test "saved matches rebuild the query and resume on a different store", %{s: s} do
+    {:ok, other} = V.standalone_storage()
+    opts = [encoding: :tuple, match: {{"uk", "london"}, :"$1", "active"}]
+    member = fn id -> T.pack({{"uk", "london"}, id, "active"}) end
+    V.sadd(s, 2, "users", [member.(1), member.(4)])
+    cursor = V.sscan(s, 2, "users", opts)
+    assert {:ok, [[1]], rest} = V.snext(s, 2, "users", [limit: 1] ++ opts)
+    assert V.cursor_to_binary(cursor) == V.cursor_to_binary(V.sscan(other, 2, "users", opts))
+
+    assert V.cursor_inspect(rest) == %{
+             status: :active,
+             db: 2,
+             kind: :set,
+             key: "users",
+             options: Map.new(opts),
+             position: {{"uk", "london"}, 1, "active"}
+           }
+
+    start = restore(other, cursor)
+    resumed = restore(other, rest)
+    assert is_reference(resumed.query) and resumed.query != rest.query
+
+    V.sadd(other, 2, "users", [
+      member.(0),
+      member.(3),
+      member.(5),
+      T.pack({{"uk", "london"}, 2, "inactive"}),
+      T.pack({{"uk", "oxford"}, 6, "active"})
+    ])
+
+    assert {:ok, [[0], [3], [5]]} = V.all(start)
+    assert {:ok, [[3], [5]]} = V.all(resumed, limit: 1)
+    assert {:ok, [[4]]} = V.all(rest)
+    assert :done = restore(other, :done)
+    assert V.cursor_inspect(:done) == %{status: :done}
+  end
+
+  test "cursor binaries preserve bounds, list indices and score ties", %{s: s} do
+    for k <- ~w(a b1 b2 c), do: V.set(s, 0, k, "")
+    assert {:ok, ["b2"], keys} = V.next(s, 0, direction: :desc, prefix: "b", limit: 1)
+    assert {:ok, ["b1"]} = V.all(restore(s, keys))
+
+    V.hset(s, 0, "h", [{T.pack({1}), "a"}, {T.pack({2}), "b"}])
+
+    assert {:ok, [{{1}, "a"}], hash} =
+             V.hnext(s, 0, "h", encoding: {:tuple, :binary}, match_object: :_, limit: 1)
+
+    assert {:ok, [{{2}, "b"}]} = V.all(restore(s, hash))
+
+    V.rpush(s, 0, "l", ~w(a b c d))
+    list = V.lscan(s, 0, "l", direction: :desc, from: {:exclusive, 3})
+    assert {:ok, ["c"], rest} = V.next(restore(s, list), 1)
+    assert {:ok, ~w(b a)} = V.all(restore(s, rest))
+
+    V.zadd(s, 0, "z", [{1, "a"}, {2, "b"}, {2, "c"}, {3, "d"}])
+
+    assert {:ok, [{"b", 2.0}], scores} =
+             V.znext(s, 0, "z", order_by: :score, min_score: 2, max_score: 2, limit: 1)
+
+    V.zrem(s, 0, "z", ["b"])
+    assert {:ok, [{"c", 2.0}]} = V.all(restore(s, scores))
+  end
+
+  test "cursor inspection decodes score positions and preserves typed literals", %{s: s} do
+    fields = {nil, true, {:utf8, "λ"}, {:f32, 1.25}, {:f64, :pos_inf}, Integer.pow(2, 100)}
+    members = for i <- 1..2, do: {2.5, T.pack({fields, i})}
+    V.zadd(s, 0, "scores", members)
+    opts = [order_by: :score, encoding: :tuple, min_score: 1.5, match: {{fields, :"$7"}, :_}]
+    assert {:ok, [[1]], rest} = V.znext(s, 0, "scores", [limit: 1] ++ opts)
+    saved = V.cursor_to_binary(rest)
+    resumed = V.cursor_from_binary(s, saved)
+    assert V.cursor_inspect(resumed).position == {2.5, {fields, 1}}
+    assert V.cursor_inspect(resumed).options === Map.new(opts)
+    assert V.cursor_to_binary(resumed) == saved
+    assert {:ok, [[2]]} = V.all(resumed)
+  end
+
+  test "packed cursor instructions distinguish bindings and wildcards from binaries", %{s: s} do
+    pattern = {"$1", "_", :_, {:"$7", :"$7"}}
+    cursor = V.sscan(s, 0, "s", encoding: :tuple, match: pattern)
+    saved = V.cursor_to_binary(cursor)
+    instructions = {3, {{2, "$1"}, {2, "_"}, {0}, {3, {{1, 7}, {1, 7}}}}}
+
+    assert T.unpack(saved) ==
+             {1, 2, {{1, 0}, {2, "s"}, {3, nil}, {10, 1}, {14, instructions}}}
+
+    V.sadd(s, 0, "s", [
+      T.pack({"$1", "_", 9, {1, 1}}),
+      T.pack({"$1", "_", 9, {1, 2}}),
+      T.pack({"$1", "other", 9, {3, 3}})
+    ])
+
+    restored = V.cursor_from_binary(s, saved)
+    assert V.cursor_inspect(restored).options.match == pattern
+    assert {:ok, [[1]]} = V.all(restored)
+  end
+
+  test "cursor decoding creates binding atoms only through $255", %{s: s} do
+    decode = fn id ->
+      saved = T.pack({1, 1, {{1, 0}, {3, nil}, {14, {1, id}}}})
+      V.cursor_from_binary(s, saved) |> V.cursor_inspect() |> get_in([:options, :match])
+    end
+
+    assert Atom.to_string(decode.(0)) == "$0"
+    assert Atom.to_string(decode.(255)) == "$255"
+    assert decode.(256) == :"$256"
+    assert_raise ArgumentError, fn -> decode.(0xFFFFFFFF) end
+    assert_raise ArgumentError, fn -> String.to_existing_atom("$4294967295") end
+  end
+
+  test "score literals remain distinct from tagged doubles in members", %{s: s} do
+    V.zadd(s, 0, "z", [{2.5, T.pack({{:f64, 2.5}})}])
+    opts = [encoding: :tuple, order_by: :score, match_object: {{{:f64, 2.5}}, 2.5}]
+    restored = restore(s, V.zscan(s, 0, "z", opts))
+    assert V.cursor_inspect(restored).options === Map.new(opts)
+    assert {:ok, [{{{:f64, 2.5}}, 2.5}]} = V.all(restored)
+    bounds = [order_by: :score, from: {:inclusive, 2.5}, max_score: :pos_inf]
+    assert V.cursor_inspect(restore(s, V.zscan(s, 0, "z", bounds))).options === Map.new(bounds)
+  end
+
+  test "schema 1 cursors ignore unknown field IDs and field order", %{s: s} do
+    extension = {1000, {"extra", <<0, 255>>, 1}}
+    saved = V.cursor_to_binary(V.scan(s, 2))
+    assert saved == T.pack({1, 1, {{1, 2}, {3, nil}}})
+    decoded = V.cursor_from_binary(s, T.pack({1, 1, {extension, {3, nil}, {1, 2}}}))
+    assert V.cursor_to_binary(decoded) == saved
+    assert V.cursor_to_binary(:done) == T.pack({1, 0, {}})
+    assert :done = V.cursor_from_binary(s, T.pack({1, 0, {extension}}))
+  end
+
+  test "cursor decoder rejects incompatible schemas, malformed tuples and invalid fields", %{s: s} do
+    assert_raise ArgumentError, ~r/unsupported cursor schema version/, fn ->
+      V.cursor_from_binary(s, T.pack({2, 1, {}}))
+    end
+
+    db = {1, 0}
+    start = {3, nil}
+
+    for binary <- [
+          <<>>,
+          <<5>>,
+          T.pack({1, 99, {}}),
+          T.pack({1, 1, {db}}),
+          T.pack({1, 1, {start}}),
+          T.pack({1, 1, {db, start, db}}),
+          T.pack({1, 1, {db, start, {9}}}),
+          T.pack({1, 1, {db, start, {2, ""}}}),
+          T.pack({1, 1, {db, start, {11, 2}}}),
+          T.pack({1, 1, {db, start, {14, {1, -1}}}}),
+          T.pack({1, 1, {db, start, {14, {4, "bad"}}}}),
+          T.pack({1, 1, {db, {3, 0}}})
+        ] do
+      assert_raise ArgumentError, fn -> V.cursor_from_binary(s, binary) end
+    end
+  end
+
   test "construction is lazy and cursors keep the original bounds", %{s: s} do
     c = V.sscan(s, 0, "missing", prefix: "b", direction: :desc)
     V.sadd(s, 0, "missing", ~w(a b1 b2 b3 c))

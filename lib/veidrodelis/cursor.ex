@@ -11,11 +11,66 @@ defmodule Vdr.Cursor do
   alias Veidrodelis, as: V
   alias Vdr.Tuple, as: T
 
-  @enforce_keys [:source, :db, :query]
-  defstruct [:source, :db, :query, :position]
+  @enforce_keys [:source, :db, :query, :scan]
+  defstruct [:source, :db, :query, :scan, :position]
   @opaque t :: %__MODULE__{}
   @type page :: {:ok, list(), t() | :done} | {:error, term()}
   @typep kind :: :keys | :set | :hash | :list | :zset
+
+  @doc false
+  @spec describe(t() | :done) :: map()
+  def describe(:done), do: %{status: :done}
+
+  def describe(%__MODULE__{db: db, scan: {kind, key, opts}, position: position}) do
+    {encoding, _} = encodings(kind, Keyword.get(opts, :encoding, :binary))
+
+    position =
+      case {encoding, position} do
+        {:tuple, {score, member}} -> {score, T.unpack(member)}
+        {:tuple, member} when is_binary(member) -> T.unpack(member)
+        _ -> position
+      end
+
+    %{status: :active, db: db, kind: kind, key: key, options: Map.new(opts), position: position}
+  end
+
+  @doc false
+  @spec restore(V.instance_id(), V.db(), kind(), V.key() | nil, keyword(), term()) :: t()
+  def restore(source, db, kind, key, opts, position) do
+    cursor = new(source, db, kind, key, opts)
+
+    unless position === cursor.position or valid_position?(kind, opts, position),
+      do: raise(ArgumentError, "invalid cursor position")
+
+    %{cursor | position: position}
+  end
+
+  defp valid_position?(:list, _, index),
+    do: is_integer(index) and index in 0..0xFFFF_FFFF_FFFF_FFFF
+
+  defp valid_position?(:zset, opts, position) do
+    if opts[:order_by] == :score do
+      case position do
+        {score, member} when is_float(score) or score in [:neg_inf, :pos_inf, :nan] ->
+          valid_member?(:zset, opts, member)
+
+        _ ->
+          false
+      end
+    else
+      valid_member?(:zset, opts, position)
+    end
+  end
+
+  defp valid_position?(kind, opts, member), do: valid_member?(kind, opts, member)
+
+  defp valid_member?(kind, opts, member) when is_binary(member) do
+    {encoding, _} = encodings(kind, Keyword.get(opts, :encoding, :binary))
+    if encoding == :tuple, do: T.unpack(member)
+    true
+  end
+
+  defp valid_member?(_, _, _), do: false
 
   @doc false
   @spec new(
@@ -54,6 +109,10 @@ defmodule Vdr.Cursor do
   end
 
   defp build(source, db, kind, key, opts) do
+    # A compiled query can discard prefix literals. Keep the original scan
+    # options so a saved cursor can rebuild the query on another VM.
+    scan = {kind, key, opts}
+
     {order, opts} =
       if kind == :zset,
         do: Keyword.split(opts, [:order_by, :min_score, :max_score]),
@@ -112,7 +171,7 @@ defmodule Vdr.Cursor do
       bounds: bounds
     }
 
-    %__MODULE__{source: source, db: db, query: query, position: position}
+    %__MODULE__{source: source, db: db, scan: scan, query: query, position: position}
   end
 
   defp score_bounds([], filter), do: {nil, filter}
