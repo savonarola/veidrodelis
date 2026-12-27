@@ -444,6 +444,65 @@ defmodule Vdr.CollectionTest do
     end
   end
 
+  test "score ranges seek to the prefix at both endpoints and filter intermediate scores", %{s: s} do
+    V.zadd(s, 0, "z", [
+      {10, "a"},
+      {10, "uk"},
+      {10, "us"},
+      {15, "b"},
+      {15, "uk1"},
+      {15, "zz"},
+      {20, "c"},
+      {20, "uk2"},
+      {20, "ul"}
+    ])
+
+    rows = [{"uk", 10.0}, {"uk1", 15.0}, {"uk2", 20.0}]
+    bounds = [order_by: :score, min_score: 10, max_score: 20, prefix: "uk"]
+
+    for direction <- [:asc, :desc] do
+      cursor = V.zscan(s, 0, "z", [direction: direction] ++ bounds)
+      [first | _] = expected = if direction == :asc, do: rows, else: Enum.reverse(rows)
+
+      assert {:ok, [^first], _, _} =
+               Vdr.TS.match_page(V.read_source(s), 0, cursor.query, nil, {1, 1})
+
+      assert {:ok, ^expected, :done} = V.next(cursor, 3)
+      assert {:ok, ^expected} = V.all(cursor, limit: 1)
+    end
+  end
+
+  test "literal scores seek within a tuple prefix and preserve the cursor order", %{s: s} do
+    for order <- [:member, :score], direction <- [:asc, :desc] do
+      key = "#{order}:#{direction}"
+
+      entries =
+        for {score, id} <- [{1, 0}, {2, 1}, {2, 2}, {3, 3}], do: {score, T.pack({"uk", id})}
+
+      V.zadd(s, 0, key, [{2, T.pack({"au", 1})}, {2, T.pack({"us", 2})} | entries])
+
+      opts = [
+        encoding: :tuple,
+        order_by: order,
+        direction: direction,
+        match: {{"uk", :"$1"}, 2.0}
+      ]
+
+      [first, last] = if direction == :asc, do: [1, 2], else: [2, 1]
+      assert {:ok, [[^first]], rest} = V.znext(s, 0, key, [limit: 1] ++ opts)
+      member = {"uk", first}
+      position = if order == :member, do: member, else: {2.0, member}
+      assert V.cursor_inspect(rest).position == position
+      V.zrem(s, 0, key, [T.pack(member)])
+      assert {:ok, [[^last]], :done} = V.next(restore(s, rest), 1)
+    end
+
+    opts = [order_by: :score, match_object: {T.pack({"uk", 2}), 2.0}]
+    assert {:ok, [_], :done} = V.znext(s, 0, "score:asc", [limit: 1] ++ opts)
+    assert {:ok, []} = V.zall(s, 0, "score:asc", [min_score: 3] ++ opts)
+    assert {:ok, []} = V.zall(s, 0, "score:asc", [max_score: 1] ++ opts)
+  end
+
   test "score pages span index nodes in both directions", %{s: s} do
     entries = for i <- 1..3000, do: {rem(i, 5) - 2, <<i::16>>}
     V.zadd(s, 0, "z", entries)

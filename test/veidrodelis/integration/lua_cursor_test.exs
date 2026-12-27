@@ -207,6 +207,21 @@ defmodule Vdr.LuaCursorTest do
              """)
   end
 
+  test "literal scores bound Lua scans within a member prefix", %{s: s} do
+    V.zadd(s, 0, "z", [
+      {2, T.pack({"uk", 1})},
+      {2, T.pack({"us", 2})},
+      {3, T.pack({"uk", 3})}
+    ])
+
+    assert {:ok, [[[1]], true]} =
+             V.read_tx(s, 0, """
+             local c = ts.zscan("z", {encoding="tuple", match={{"uk",ts.var(1)},2}})
+             local rows, rest = ts.next(c, 1)
+             return {rows, rest == nil}
+             """)
+  end
+
   test "lists preserve duplicates and positions across sparse match pages", %{s: s} do
     V.rpush(s, 0, "l", ["a", "a"] ++ List.duplicate("b", 600) ++ ["a"])
 
