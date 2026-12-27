@@ -8,6 +8,98 @@ defmodule Vdr.CollectionTest do
     %{s: store}
   end
 
+  test "one-shot scans select keys and collections with their usual options", %{s: s} do
+    for k <- ~w(a1 a2 b), do: V.set(s, 0, k, "")
+    assert {:ok, ["a2"], rest} = V.next(s, 0, direction: :desc, prefix: "a", limit: 1)
+    assert {:ok, ["a1"], :done} = V.next(rest, 1)
+    assert {:ok, ~w(a1 a2 b)} = V.all(s, 0, [])
+
+    V.hset(s, 0, "h", [{T.pack({"x", 1}), "ok"}, {T.pack({"x", 2}), "no"}])
+
+    assert {:ok, [[1]], :done} =
+             V.hnext(s, 0, "h",
+               encoding: {:tuple, :binary},
+               match: {{"x", :"$1"}, "ok"},
+               limit: 10
+             )
+
+    assert V.hall(s, 0, "h") == V.all(V.hscan(s, 0, "h"))
+    V.rpush(s, 0, "l", ~w(a b c))
+    assert {:ok, ~w(b c)} = V.lall(s, 0, "l", from: {:exclusive, 0}, limit: 1)
+    V.zadd(s, 0, "z", [{3, "a"}, {1, "b"}, {2, "c"}])
+
+    assert {:ok, [{"c", 2.0}, {"a", 3.0}]} =
+             V.zall(s, 0, "z",
+               order_by: :score,
+               min_score: 2,
+               match_object: :_,
+               limit: :infinity
+             )
+
+    assert {:ok, [{"b", 1.0}], rest} = V.znext(s, 0, "z", order_by: :score, limit: 1)
+    assert {:ok, [{"c", 2.0}, {"a", 3.0}]} = V.all(rest)
+    assert {:ok, [], :done} = V.snext(s, 0, "missing", limit: 1)
+    assert {:error, _} = V.sall(s, 0, "h")
+  end
+
+  test "one-shot match continuations own their literals and reuse the compiled query", %{s: s} do
+    literal = :binary.copy("x", 100)
+    key = :binary.copy("k", 100)
+    members = for i <- 1..4, do: T.pack({"g", i, if(i == 2, do: "skip", else: literal)})
+    {:ok, 4} = V.sadd(s, 0, key, members)
+
+    assert {:ok, [[1]], rest} =
+             Task.async(fn ->
+               V.snext(s, 0, :binary.copy("k", 100),
+                 encoding: :tuple,
+                 match: {"g", :"$1", :binary.copy("x", 100)},
+                 limit: 1
+               )
+             end)
+             |> Task.await()
+
+    assert is_reference(rest.query)
+    assert {:ok, [[3]], last} = V.next(rest, 1)
+    assert rest.query == last.query
+    assert {:ok, [[4]], :done} = V.next(last, 1)
+    assert {:ok, [[3], [4]]} = V.all(rest)
+  end
+
+  test "one-shot next counts matches across pages and all counts examined entries", %{s: s} do
+    rows = List.duplicate(T.pack({"skip", 0}), 512) ++ Enum.map(1..3, &T.pack({"ok", &1}))
+    {:ok, 515} = V.rpush(s, 0, "l", rows)
+    opts = [encoding: :tuple, match: {"ok", :"$1"}]
+    assert {:ok, [[1], [2]], rest} = V.lnext(s, 0, "l", [limit: 2] ++ opts)
+    assert {:ok, [[3]]} = V.all(rest)
+
+    for limit <- [1, 512, :infinity] do
+      assert {:ok, [[1], [2], [3]]} = V.lall(s, 0, "l", [limit: limit] ++ opts)
+    end
+
+    V.rpush(s, 0, "l", [<<5>>])
+    assert {:error, :invalid_tuple} = V.lall(s, 0, "l", opts)
+  end
+
+  test "one-shot scans reject invalid limits, keys and filters", %{s: s} do
+    for opts <- [[], [limit: 0], [limit: :infinity], [limit: 1, limit: 2]] do
+      assert_raise ArgumentError, fn -> V.next(s, 0, opts) end
+      assert_raise ArgumentError, fn -> V.snext(s, 0, "s", opts) end
+    end
+
+    assert_raise ArgumentError, fn -> V.lall(s, 0, "l", prefix: "a") end
+    assert_raise ArgumentError, fn -> V.sall(s, 0, nil) end
+
+    for opts <- [
+          [limit: -1],
+          [set: "s"],
+          [order_by: :score],
+          [prefix: "a", match: :_],
+          [unknown: 1]
+        ] do
+      assert_raise ArgumentError, fn -> V.all(s, 0, opts) end
+    end
+  end
+
   test "single field projections handle every scalar and fall back for nested fields", %{s: s} do
     fields = [
       nil,

@@ -293,11 +293,33 @@ The following functions work on both standalone stores and replicas:
 
 **Sorted set:** `zscore`, `zcard`, `zrange`, `zrangebyscore`, `zrank`, `zrevrank`, `zcount`, `zscan`
 
-Use `scan` for database keys. The `first`, `next`, `last` and `prev` functions that take a store or replica id are deprecated. Use a scan cursor with `next/2` or `all/2`.
+Use `scan` for database keys. The older `first`, `next`, `last` and `prev` functions with a positional count are deprecated. Use the scan APIs below.
 
 Negative counts for `hrandfield` and `srandmember` request samples with replacement. A request for more than one million entries returns an error.
 
+### One-shot scans
+
+Use `next` to fetch up to `limit:` results. Continue with the returned cursor. Use `all` to fetch all results. Its optional `limit:` controls how many entries each storage read examines (default 512). Set `limit: :infinity` for one atomic read.
+
+| Scan | First page | All results |
+|---|---|---|
+| Database keys | `V.next(store, db, opts)` | `V.all(store, db, opts)` |
+| Set | `V.snext(store, db, key, opts)` | `V.sall(store, db, key, opts)` |
+| Hash | `V.hnext(store, db, key, opts)` | `V.hall(store, db, key, opts)` |
+| List | `V.lnext(store, db, key, opts)` | `V.lall(store, db, key, opts)` |
+| Sorted set | `V.znext(store, db, key, opts)` | `V.zall(store, db, key, opts)` |
+
+```elixir
+{:ok, ids, rest} = V.snext(store, 0, "users", encoding: :tuple, match: {"uk", :"$1"}, limit: 10)
+{:ok, remaining} = V.all(rest)
+{:ok, ids} = V.sall(store, 0, "users", encoding: :tuple, match: {"uk", :"$1"})
+```
+
+Pass the binary collection key before the scan options. You can omit the options when reading an entire collection. One-shot scans compile a match pattern during the first read. They keep the compiled pattern only if another page exists.
+
 ### Scan cursors
+
+For repeated queries, keep the initial cursor. It reuses the compiled pattern and reads the current data each time.
 
 A scan creates an immutable cursor without reading the store. Read up to `n` results with `V.next(cursor, n)`. Continue with the returned cursor. `:done` marks the end. You can pass `:done` to `next` or `all` to get an empty result.
 

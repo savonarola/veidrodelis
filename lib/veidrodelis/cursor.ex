@@ -15,17 +15,45 @@ defmodule Vdr.Cursor do
   defstruct [:source, :db, :query, :position]
   @opaque t :: %__MODULE__{}
   @type page :: {:ok, list(), t() | :done} | {:error, term()}
+  @typep kind :: :keys | :set | :hash | :list | :zset
 
   @doc false
   @spec new(
           V.instance_id(),
           V.db(),
-          :keys | :set | :hash | :list | :zset,
+          kind(),
           V.key() | nil,
           keyword()
         ) ::
           t()
   def new(source, db, kind, key, opts) do
+    cursor = build(source, db, kind, key, opts)
+
+    if is_nil(cursor.query.bounds),
+      do: %{cursor | query: Vdr.TS.compile_scan(cursor.query)},
+      else: cursor
+  end
+
+  @doc false
+  @spec next(V.instance_id(), V.db(), kind(), V.key() | nil, keyword()) :: page()
+  def next(source, db, kind, key, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit)
+
+    unless is_integer(limit) and limit > 0,
+      do: raise(ArgumentError, "expected a positive integer :limit")
+
+    next(build(source, db, kind, key, opts), limit)
+  end
+
+  @doc false
+  @spec all(V.instance_id(), V.db(), kind(), V.key() | nil, keyword()) ::
+          {:ok, list()} | {:error, term()}
+  def all(source, db, kind, key, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit, 512)
+    all(build(source, db, kind, key, opts), limit)
+  end
+
+  defp build(source, db, kind, key, opts) do
     {order, opts} =
       if kind == :zset,
         do: Keyword.split(opts, [:order_by, :min_score, :max_score]),
@@ -84,7 +112,6 @@ defmodule Vdr.Cursor do
       bounds: bounds
     }
 
-    query = if is_nil(bounds), do: Vdr.TS.compile_scan(query), else: query
     %__MODULE__{source: source, db: db, query: query, position: position}
   end
 
@@ -229,10 +256,10 @@ defmodule Vdr.Cursor do
     results = if limit == :infinity, do: batch, else: min(limit, size)
 
     with source when is_reference(source) <- V.read_source(cursor.source),
-         {:ok, rows, position} <-
+         {:ok, rows, position, query} <-
            Vdr.TS.match_page(source, cursor.db, cursor.query, cursor.position, {results, batch}) do
       remaining = if limit == :infinity, do: :infinity, else: limit - length(rows)
-      next = if position == nil, do: :done, else: %{cursor | position: position}
+      next = if position == nil, do: :done, else: %{cursor | position: position, query: query}
 
       if next == :done or remaining == 0 do
         {:ok, Enum.reverse(acc, rows), next}

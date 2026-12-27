@@ -222,7 +222,7 @@ defmodule Vdr.TS do
           position(),
           {pos_integer() | nil, pos_integer() | nil}
         ) ::
-          {:ok, list(), position()} | {:error, term()}
+          {:ok, list(), position(), reference() | map()} | {:error, term()}
   def match_page(source, db, query, cursor, {_, batch} = limits)
       when is_nil(batch) or batch > 512,
       do: match_page_wait(source, db, query, cursor, limits)

@@ -81,7 +81,7 @@ impl UserData for Variable {}
 
 struct Cursor {
     key: Option<mlua::String>,
-    plan: Arc<Plan>,
+    plan: Arc<Plan<'static>>,
     position: Position,
 }
 impl UserData for Cursor {}
@@ -272,7 +272,7 @@ enum Column {
 fn compile(
     v: Value,
     ty: Column,
-    ops: &mut Vec<Op>,
+    ops: &mut Vec<Op<'static>>,
     depth: usize,
     budget: &mut usize,
 ) -> Result<()> {
@@ -310,7 +310,7 @@ fn compile(
         (Column::Score, v) => ops.push(Op::Score(score(&v)?)),
         (Column::Data(false) | Column::Element, Value::String(s)) => {
             charge(budget, s.as_bytes().len())?;
-            ops.push(Op::Binary(s.as_bytes().to_vec()));
+            ops.push(Op::Binary(Cow::Owned(s.as_bytes().to_vec())));
         }
         (Column::Data(true) | Column::Element, Value::Table(t)) => {
             ops.push(Op::Open);

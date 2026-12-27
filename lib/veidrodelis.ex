@@ -856,6 +856,16 @@ defmodule Veidrodelis do
   def next(cursor, limit) when is_integer(limit) and limit > 0, do: Vdr.Cursor.next(cursor, limit)
 
   @doc """
+  Scan database keys with the options from `scan/3`. Supply a positive integer
+  for `:limit` to cap the result count. Continue with `next/2` or `all/1` on
+  the returned cursor.
+
+      {:ok, keys, rest} = Veidrodelis.next(store, 0, prefix: "user:", limit: 10)
+  """
+  @spec next(instance_id(), db(), keyword()) :: Vdr.Cursor.page()
+  def next(id, db, opts), do: Vdr.Cursor.next(id, db, :keys, nil, opts)
+
+  @doc """
   Read all remaining results. Return an error if any page fails.
 
   `limit` controls the number of entries examined per storage read, not the
@@ -869,6 +879,47 @@ defmodule Veidrodelis do
   def all(cursor, opts \\ []) do
     opts = Keyword.validate!(opts, limit: 512)
     Vdr.Cursor.all(cursor, opts[:limit])
+  end
+
+  @doc """
+  Scan database keys and return all matches. Use the filters from `scan/3`.
+  As in `all/2`, `:limit` controls entries examined per storage read
+  (default 512). Use `limit: :infinity` for a single atomic read.
+
+      Veidrodelis.all(store, 0, prefix: "user:")
+  """
+  @spec all(instance_id(), db(), keyword()) :: {:ok, list()} | {:error, term()}
+  def all(id, db, opts), do: Vdr.Cursor.all(id, db, :keys, nil, opts)
+
+  for {prefix, kind, entries} <- [
+        {"s", :set, "set members"},
+        {"h", :hash, "hash entries"},
+        {"l", :list, "list elements"},
+        {"z", :zset, "sorted set entries"}
+      ] do
+    page = :"#{prefix}next"
+    all = :"#{prefix}all"
+
+    @doc """
+    Scan #{entries} with the options from `#{prefix}scan/4`. Supply a positive
+    integer `:limit` to cap the result count. Continue with `next/2` or `all/1`.
+
+        {:ok, rows, rest} = Veidrodelis.#{page}(store, 0, "items", limit: 10)
+    """
+    @spec unquote(page)(instance_id(), db(), key(), keyword()) :: Vdr.Cursor.page()
+    def unquote(page)(id, db, key, opts),
+      do: Vdr.Cursor.next(id, db, unquote(kind), key, opts)
+
+    @doc """
+    Return all matching #{entries} with the options from `#{prefix}scan/4`.
+    `:limit` controls entries examined per read (default 512). Use `:infinity`
+    to read the entire range atomically.
+
+        Veidrodelis.#{all}(store, 0, "items", direction: :desc)
+    """
+    @spec unquote(all)(instance_id(), db(), key(), keyword()) :: {:ok, list()} | {:error, term()}
+    def unquote(all)(id, db, key, opts \\ []),
+      do: Vdr.Cursor.all(id, db, unquote(kind), key, opts)
   end
 
   for {prefix, kind, type} <- [
