@@ -664,15 +664,15 @@ In a separate [standalone test](doc/benchmarks.md#batched-updates) with no reade
 
 ### Replication
 
-An earlier replication benchmark measured median and 99th-percentile latency for a single `GET` on the same host:
+We measured median and 99th-percentile latency for a single `GET` on the same host with Erlang/OTP 29:
 
 | Read path | p50 | p99 |
 |---|---:|---:|
-| Valkey primary over TCP | 41 µs | 84 µs |
-| Local Valkey replica over a Unix socket | 20 µs | 41 µs |
-| Veidrodelis replica | 1 µs | 3 µs |
+| Valkey primary over TCP | 42.4 µs | 92.4 µs |
+| Local Valkey replica over a Unix socket | 18.8 µs | 43.0 µs |
+| Veidrodelis replica | 181 ns | 491 ns |
 
-Replica reads can lag behind the primary. In a separate Redis test with 32 readers, the replica sustained 53k updates/s with 256 commands per pipeline and 109k with 4,096. After the last pipeline reply, the local counter took 42 ms and 86 ms respectively to catch up.
+Replica reads can lag behind the primary. In a separate Redis test with 32 readers, the replica sustained 52k updates/s with 256 commands per pipeline and 79k with 4,096. After the last pipeline reply, the local counter took 13.2 ms and 33.1 ms respectively to catch up.
 
 ## Project name
 

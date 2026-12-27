@@ -146,20 +146,22 @@ ETS accepts lists of objects in `:ets.insert/2`. The list form of `:ets.update_c
 
 ## Replication
 
-These earlier measurements used Erlang/OTP 27 and Elixir 1.18.3. We read a stable string 10,000 times and checked each result. Valkey 9.2.1 ran in Docker on the same Linux host. The TCP measurement excludes any network hop between hosts.
+We measured replication at `34fb79e` with release NIFs, Erlang/OTP 29.2.1 and Elixir 1.20.5. We report the median of three runs per workload. Each run used a fresh VM. Valkey 9.2.1 and Redis 7.2.17 ran in Docker on the same Linux host.
+
+For each read path, we warmed up with 100 reads, then timed 10,000 reads of a stable 16-byte string. We checked every result. We timed reads in nanoseconds to capture sub-microsecond latencies. The TCP measurement excludes any network hop between hosts.
 
 | Read path | p50 | p99 |
 |---|---:|---:|
-| Redix over TCP to the primary | 41 µs | 84 µs |
-| Redix over a Unix socket to a local Valkey replica | 20 µs | 41 µs |
-| Veidrodelis replica | 1 µs | 3 µs |
+| Redix over TCP to the Valkey primary | 42.4 µs | 92.4 µs |
+| Redix over a Unix socket to a local Valkey replica | 18.8 µs | 43.0 µs |
+| Veidrodelis replica | 181 ns | 491 ns |
 
 In a separate test, a Redix client in the same VM sent `INCR` pipelines to a local Redis 7.2 primary while 32 readers queried the Veidrodelis replica. We measured three one-second runs at the default 1 ms commit interval.
 
 | Commands per pipeline | Completed updates/s | Final catch-up time |
 |---:|---:|---:|
-| 256 | 53,037 | 41.8 ms |
-| 4,096 | 108,807 | 85.9 ms |
+| 256 | 52,321 | 13.2 ms |
+| 4,096 | 79,140 | 33.1 ms |
 
 Throughput includes the client, primary and replica. Catch-up time runs from the last pipeline reply until the local counter reaches the expected value. This includes polling and scheduling delays. Individual writes can have different replication delays.
 
@@ -207,11 +209,16 @@ for run in 1 2 3; do
 done
 ```
 
-Use a stable string in database 0 for the latency test. Replace the arguments with the primary host and port, the local replica socket and the key. For throughput, set `PORT` to a disposable local primary that allows replication. The script writes temporary keys there. Repeat each pipeline size three times.
+Use a stable 16-byte string in database 0 for the latency test. Replace the arguments with the primary host and port, the local replica socket and the key. For throughput, set `PORT` to a disposable local primary that allows replication. The script writes temporary keys there.
 
 ```sh
-mix run benchmark/read_latency.exs HOST PORT LOCAL_REPLICA_SOCKET STRING_KEY
-for size in 256 4096; do
-  env PORT=6379 PIPELINE="$size" MODES="" READERS=32 mix run benchmark/staged_writes.exs
+for run in 1 2 3; do
+  mix run --no-compile benchmark/read_latency.exs HOST PORT LOCAL_REPLICA_SOCKET STRING_KEY
+done
+for run in 1 2 3; do
+  for size in 256 4096; do
+    env PORT=6379 PIPELINE="$size" MODES="" READERS=32 MS=1000 INTERVAL=1 \
+      mix run --no-compile benchmark/staged_writes.exs
+  done
 done
 ```
