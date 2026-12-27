@@ -849,6 +849,42 @@ defmodule Veidrodelis do
   def zscan(id, db, key, opts \\ []), do: Vdr.Cursor.new(id, db, :zset, key, opts)
 
   @doc """
+  Inspect a cursor as a readable map. Tuple positions use decoded values.
+  The map omits the store and native resources. An exhausted cursor returns
+  `%{status: :done}`. Use `cursor_to_binary/1` for storage.
+
+      Veidrodelis.cursor_inspect(Veidrodelis.sscan(store, 0, "users", prefix: "uk:"))
+  """
+  @spec cursor_inspect(Vdr.Cursor.t() | :done) :: map()
+  defdelegate cursor_inspect(cursor), to: Vdr.Cursor, as: :describe
+
+  @doc """
+  Encode a cursor or `:done` with `Vdr.Tuple.pack/1`. The packed tuple holds
+  the schema version, scan kind and numbered fields for the database, collection,
+  scan options and position. It omits the store and native resources. Treat it
+  as sensitive if the query contains private data.
+
+      {:ok, rows, rest} = Veidrodelis.snext(store, 0, "users", limit: 10)
+      saved = Veidrodelis.cursor_to_binary(rest)
+  """
+  @spec cursor_to_binary(Vdr.Cursor.t() | :done) :: binary()
+  defdelegate cursor_to_binary(cursor), to: Vdr.Cursor.Codec, as: :encode
+
+  @doc """
+  Restore a saved cursor against the supplied store or replica. Rebuild the
+  query without reading the store. Subsequent reads see the current data.
+  Pass only trusted binaries from `cursor_to_binary/1`. The decoder skips
+  unknown fields in a supported schema version. Invalid formats and
+  unsupported versions raise `ArgumentError`. Pattern binding atoms must
+  already exist on the receiving VM.
+
+      cursor = Veidrodelis.cursor_from_binary(store, saved)
+      Veidrodelis.next(cursor, 10)
+  """
+  @spec cursor_from_binary(instance_id(), binary()) :: Vdr.Cursor.t() | :done
+  defdelegate cursor_from_binary(id, binary), to: Vdr.Cursor.Codec, as: :decode
+
+  @doc """
   Read up to `limit` results. The returned cursor resumes after the last
   examined entry. `:done` marks exhaustion. Reading `:done` returns an empty page.
   """
