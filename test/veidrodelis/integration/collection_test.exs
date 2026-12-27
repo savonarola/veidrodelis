@@ -17,28 +17,29 @@ defmodule Vdr.CollectionTest do
     V.hset(s, 0, "h", [{T.pack({"x", 1}), "ok"}, {T.pack({"x", 2}), "no"}])
 
     assert {:ok, [[1]], :done} =
-             V.next(s, 0,
-               hash: "h",
+             V.hnext(s, 0, "h",
                encoding: {:tuple, :binary},
                match: {{"x", :"$1"}, "ok"},
                limit: 10
              )
 
+    assert V.hall(s, 0, "h") == V.all(V.hscan(s, 0, "h"))
     V.rpush(s, 0, "l", ~w(a b c))
-    assert {:ok, ~w(b c)} = V.all(s, 0, list: "l", from: {:exclusive, 0}, limit: 1)
+    assert {:ok, ~w(b c)} = V.lall(s, 0, "l", from: {:exclusive, 0}, limit: 1)
     V.zadd(s, 0, "z", [{3, "a"}, {1, "b"}, {2, "c"}])
 
     assert {:ok, [{"c", 2.0}, {"a", 3.0}]} =
-             V.all(s, 0,
-               zset: "z",
+             V.zall(s, 0, "z",
                order_by: :score,
                min_score: 2,
                match_object: :_,
                limit: :infinity
              )
 
-    assert {:ok, [], :done} = V.next(s, 0, set: "missing", limit: 1)
-    assert {:error, _} = V.all(s, 0, set: "h")
+    assert {:ok, [{"b", 1.0}], rest} = V.znext(s, 0, "z", order_by: :score, limit: 1)
+    assert {:ok, [{"c", 2.0}, {"a", 3.0}]} = V.all(rest)
+    assert {:ok, [], :done} = V.snext(s, 0, "missing", limit: 1)
+    assert {:error, _} = V.sall(s, 0, "h")
   end
 
   test "one-shot match continuations own their literals and reuse the compiled query", %{s: s} do
@@ -49,8 +50,7 @@ defmodule Vdr.CollectionTest do
 
     assert {:ok, [[1]], rest} =
              Task.async(fn ->
-               V.next(s, 0,
-                 set: :binary.copy("k", 100),
+               V.snext(s, 0, :binary.copy("k", 100),
                  encoding: :tuple,
                  match: {"g", :"$1", :binary.copy("x", 100)},
                  limit: 1
@@ -68,29 +68,30 @@ defmodule Vdr.CollectionTest do
   test "one-shot next counts matches across pages and all counts examined entries", %{s: s} do
     rows = List.duplicate(T.pack({"skip", 0}), 512) ++ Enum.map(1..3, &T.pack({"ok", &1}))
     {:ok, 515} = V.rpush(s, 0, "l", rows)
-    opts = [list: "l", encoding: :tuple, match: {"ok", :"$1"}]
-    assert {:ok, [[1], [2]], rest} = V.next(s, 0, [limit: 2] ++ opts)
+    opts = [encoding: :tuple, match: {"ok", :"$1"}]
+    assert {:ok, [[1], [2]], rest} = V.lnext(s, 0, "l", [limit: 2] ++ opts)
     assert {:ok, [[3]]} = V.all(rest)
 
     for limit <- [1, 512, :infinity] do
-      assert {:ok, [[1], [2], [3]]} = V.all(s, 0, [limit: limit] ++ opts)
+      assert {:ok, [[1], [2], [3]]} = V.lall(s, 0, "l", [limit: limit] ++ opts)
     end
 
     V.rpush(s, 0, "l", [<<5>>])
-    assert {:error, :invalid_tuple} = V.all(s, 0, opts)
+    assert {:error, :invalid_tuple} = V.lall(s, 0, "l", opts)
   end
 
-  test "one-shot scans reject invalid limits, selectors and filters", %{s: s} do
+  test "one-shot scans reject invalid limits, keys and filters", %{s: s} do
     for opts <- [[], [limit: 0], [limit: :infinity], [limit: 1, limit: 2]] do
       assert_raise ArgumentError, fn -> V.next(s, 0, opts) end
+      assert_raise ArgumentError, fn -> V.snext(s, 0, "s", opts) end
     end
+
+    assert_raise ArgumentError, fn -> V.lall(s, 0, "l", prefix: "a") end
+    assert_raise ArgumentError, fn -> V.sall(s, 0, nil) end
 
     for opts <- [
           [limit: -1],
-          [set: "s", list: "l"],
-          [hash: "a", hash: "b"],
-          [list: "l", prefix: "a"],
-          [set: nil],
+          [set: "s"],
           [order_by: :score],
           [prefix: "a", match: :_],
           [unknown: 1]

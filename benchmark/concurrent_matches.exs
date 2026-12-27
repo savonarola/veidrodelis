@@ -6,7 +6,7 @@ defmodule ConcurrentMatches do
       READERS=1,4 CASES=prefix,nested KINDS=set MS=500 mix run benchmark/concurrent_matches.exs
 
   GROUPS=100 and ROWS=20 control the dataset. PAGE=512 controls paged reads.
-  Compare `one_shot` (all/3) with `paged` (a fresh cursor and all/2).
+  Compare `one_shot` (sall, hall or zall) with `paged` (a fresh cursor and all/2).
   Both examine up to PAGE entries per storage read.
   MS=250 sets the duration per measurement. Increase it for tail latency.
   READERS, CASES, KINDS and LOADS accept comma-separated subsets of the defaults.
@@ -217,14 +217,22 @@ defmodule ConcurrentMatches do
     pattern = pattern(scenario, key)
     filter = if scenario == "object", do: :match_object, else: :match
 
-    opts =
+    {:ok, results} =
       case kind do
-        "set" -> [{filter, pattern}, set: kind, encoding: :tuple, limit: page]
-        "hash" -> [{filter, {pattern, :_}}, hash: kind, encoding: {:tuple, :binary}, limit: page]
-        "zset" -> [{filter, {pattern, :_}}, zset: kind, encoding: :tuple, limit: page]
+        "set" ->
+          V.sall(store, 0, kind, [{filter, pattern}, encoding: :tuple, limit: page])
+
+        "hash" ->
+          V.hall(store, 0, kind, [
+            {filter, {pattern, :_}},
+            encoding: {:tuple, :binary},
+            limit: page
+          ])
+
+        "zset" ->
+          V.zall(store, 0, kind, [{filter, {pattern, :_}}, encoding: :tuple, limit: page])
       end
 
-    {:ok, results} = V.all(store, 0, opts)
     results
   end
 

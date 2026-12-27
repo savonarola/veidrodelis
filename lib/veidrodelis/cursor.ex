@@ -15,12 +15,13 @@ defmodule Vdr.Cursor do
   defstruct [:source, :db, :query, :position]
   @opaque t :: %__MODULE__{}
   @type page :: {:ok, list(), t() | :done} | {:error, term()}
+  @typep kind :: :keys | :set | :hash | :list | :zset
 
   @doc false
   @spec new(
           V.instance_id(),
           V.db(),
-          :keys | :set | :hash | :list | :zset,
+          kind(),
           V.key() | nil,
           keyword()
         ) ::
@@ -34,13 +35,22 @@ defmodule Vdr.Cursor do
   end
 
   @doc false
-  @spec one_shot(V.instance_id(), V.db(), keyword()) :: t()
-  def one_shot(source, db, opts) do
-    case Keyword.split(opts, [:set, :hash, :list, :zset]) do
-      {[], opts} -> build(source, db, :keys, nil, opts)
-      {[{kind, key}], opts} -> build(source, db, kind, key, opts)
-      _ -> raise ArgumentError, "expected at most one collection selector"
-    end
+  @spec next(V.instance_id(), V.db(), kind(), V.key() | nil, keyword()) :: page()
+  def next(source, db, kind, key, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit)
+
+    unless is_integer(limit) and limit > 0,
+      do: raise(ArgumentError, "expected a positive integer :limit")
+
+    next(build(source, db, kind, key, opts), limit)
+  end
+
+  @doc false
+  @spec all(V.instance_id(), V.db(), kind(), V.key() | nil, keyword()) ::
+          {:ok, list()} | {:error, term()}
+  def all(source, db, kind, key, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit, 512)
+    all(build(source, db, kind, key, opts), limit)
   end
 
   defp build(source, db, kind, key, opts) do
