@@ -77,13 +77,13 @@ Each node keeps a full copy and reads it in-process, like ETS.
 
 | Option | Read time | Data on the node | Reads can be stale |
 | --- | --- | --- | --- |
-| Redix to the primary | 41 µs + network | none | no |
-| Local Valkey replica, Unix socket | 20 µs | all | yes, by replication lag |
+| Redix to the primary | 42.4 µs + network | none | no |
+| Local Valkey replica, Unix socket | 18.8 µs | all | yes, by replication lag |
 | Client-side caching (`CLIENT TRACKING`) | local on hit, network on miss | keys read before | briefly, until invalidation |
 | ETS or Cachex with TTL | local on hit, network on miss | keys read before | up to the TTL |
 | ETS updated through pub/sub | local | all, loaded by your code | yes; lost messages leave wrong values |
 | `:persistent_term` | local | all, loaded by your code | yes; each update triggers a global GC |
-| **Veidrodelis** | **local** | **all** | **yes, by replication lag** |
+| **Veidrodelis** | **181 ns** | **all** | **yes, by replication lag** |
 
 Avoid replication when:
 

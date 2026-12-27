@@ -31,12 +31,14 @@ defmodule ReadLatency do
 
     samples =
       for _ <- 1..10_000 do
-        {us, ^expected} = :timer.tc(read)
-        us
+        {ns, ^expected} = :timer.tc(read, :nanosecond)
+        ns
       end
       |> Enum.sort()
 
-    IO.puts("#{label}: p50 #{Enum.at(samples, 4999)} µs, p99 #{Enum.at(samples, 9899)} µs")
+    p50 = Enum.at(samples, 4999) / 1000
+    p99 = Enum.at(samples, 9899) / 1000
+    IO.puts("#{label}: p50 #{p50} µs, p99 #{p99} µs")
   end
 end
 
