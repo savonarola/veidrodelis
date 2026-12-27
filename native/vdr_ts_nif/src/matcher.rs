@@ -29,7 +29,7 @@ use rustler::types::tuple;
 use rustler::{Binary, Encoder, Env, NewBinary, ResourceArc, Term};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::ops::Bound::Included;
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 
 mod codec;
@@ -495,34 +495,46 @@ impl Position {
 fn score_range(
     set: &ZSet,
     (min, max, from): ScoreBounds,
+    members: &LexRange,
     cursor: &Position,
     reverse: bool,
 ) -> Option<std::ops::RangeInclusive<usize>> {
     let index = &set.index;
-    let boundary = |score, after| {
-        let key = if after {
-            ZSetIndexKey::max_score_key(score)
-        } else {
-            ZSetIndexKey::min_score_key(score)
+    if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+        return None;
+    }
+    // Ranks form a half-open interval. Advance past an inclusive upper
+    // bound or an exclusive lower bound only if the pair still exists.
+    let boundary = |score, member: Bound<&Bytes>, upper| {
+        let key = match member {
+            Included(m) | Excluded(m) => ZSetIndexKey::create(score, m.clone()),
+            Unbounded if upper => ZSetIndexKey::max_score_key(score),
+            Unbounded => ZSetIndexKey::min_score_key(score),
         };
-        index.rank(&key)
-    };
-    let mut lo = min.map_or(0, |s| boundary(s, false));
-    let mut hi = max.map_or(index.len(), |s| boundary(s, true));
-    if let Position::Score(score, member) = cursor {
-        let key = ZSetIndexKey::create(*score, member.clone());
         let rank = index.rank(&key);
+        let after = matches!((member, upper), (Included(_), true) | (Excluded(_), false));
+        rank + usize::from(after && rank < index.len() && index.get_index(rank) == Some(&key))
+    };
+    let mut lo = min.map_or(0, |s| boundary(s, members.min.as_ref(), false));
+    let mut hi = max.map_or(index.len(), |s| boundary(s, members.max.as_ref(), true));
+    let resume = match cursor {
+        Position::Score(score, member) => Some((*score, member)),
+        // A literal score lets a member-ordered scan use the same index.
+        Position::Member(member) => Some((min?, member)),
+        _ => None,
+    };
+    if let Some((score, member)) = resume {
+        let rank = boundary(score, Excluded(member), reverse);
         if reverse {
             hi = hi.min(rank);
         } else {
-            let present = rank < index.len() && index.get_index(rank) == Some(&key);
-            lo = lo.max(rank + usize::from(present));
+            lo = lo.max(rank);
         }
     } else if let Some((score, inclusive)) = from {
         if reverse {
-            hi = hi.min(boundary(score, inclusive));
+            hi = hi.min(boundary(score, Unbounded, inclusive));
         } else {
-            lo = lo.max(boundary(score, !inclusive));
+            lo = lo.max(boundary(score, Unbounded, !inclusive));
         }
     }
     (lo < hi).then(|| lo..=hi - 1)
@@ -552,6 +564,22 @@ struct Plan<'a> {
     reverse: bool,
     scores: Option<ScoreBounds>,
     filter: bool,
+}
+
+impl Plan<'_> {
+    // Within a single score the index orders rows by member. Keep `scores`
+    // unchanged so member-ordered cursors still save just the member.
+    fn score_bounds(&self) -> Option<ScoreBounds> {
+        let [.., Op::Score(score), Op::Close] = self.pattern.ops.as_slice() else {
+            return self.scores;
+        };
+        let (min, max, from) = self.scores.unwrap_or_default();
+        Some((
+            Some(min.map_or(*score, |s| s.max(*score))),
+            Some(max.map_or(*score, |s| s.min(*score))),
+            from,
+        ))
+    }
 }
 
 struct Page<'a, O> {
@@ -684,8 +712,8 @@ impl<O: Output> Page<'_, O> {
             let Some((key, extra)) = rows.next() else {
                 break;
             };
-            // A score seek does not constrain the member prefix. Check it
-            // before skipping any literal fields in the packed member.
+            // Composite bounds constrain only the endpoints. Intermediate
+            // scores can still contain members outside the prefix.
             let result = if plan.scores.is_some()
                 && !RangeBounds::<[u8]>::contains(&members, key.as_slice())
             {
@@ -761,8 +789,10 @@ impl<O: Output> Page<'_, O> {
                 self.ordered(hash.range(bounds).map(|(f, v)| (f, Extra::Value(v))))
             }
             (Kind::Zset, Some(StorageValue::ZSet(zset))) => {
-                if let Some(scores) = plan.scores {
-                    let Some(ranks) = score_range(zset, scores, cursor, plan.reverse) else {
+                if let Some(scores) = plan.score_bounds() {
+                    let Some(ranks) =
+                        score_range(zset, scores, &plan.pattern.range, cursor, plan.reverse)
+                    else {
                         return Ok(Position::Done);
                     };
                     self.ordered(zset.index.range_idx(ranks).map(|key| {
