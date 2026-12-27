@@ -3,10 +3,49 @@ defmodule PointReads do
   Run with `mix do compile --force + run benchmark/point_reads.exs`.
   Set KEYS, BYTES, FIELDS, BATCH, COMMAND, READERS (comma-separated), OPS,
   HIT_PERCENT, SAMPLES and HOT=1 to change the workload.
+  COMMAND=member compares random tuple hits in an ETS ordered_set with
+  sismember using prepacked members or packing on each call.
   """
   alias Vdr.{Registry, TS}
 
   def run do
+    if System.get_env("COMMAND") == "member", do: membership(), else: points()
+  end
+
+  defp membership do
+    {:ok, store} = Veidrodelis.standalone_storage()
+    table = :ets.new(:members, [:ordered_set, read_concurrency: true])
+    member = fn i -> {div(i, 1000), rem(i, 1000)} end
+
+    for group <- 0..99 do
+      terms = for id <- 0..999, do: {group, id}
+      true = :ets.insert(table, Enum.map(terms, &{&1}))
+      {:ok, 1000} = Veidrodelis.sadd(store, 0, "s", Enum.map(terms, &Vdr.Tuple.pack/1))
+    end
+
+    :rand.seed(:exsss, {1, 2, 3})
+    terms = for _ <- 1..4096, do: member.(:rand.uniform(100_000) - 1)
+    packed = Enum.map(terms, &Vdr.Tuple.pack/1)
+    lookup = fn bytes -> Veidrodelis.sismember(store, 0, "s", bytes) end
+    ets = fn term -> {:ok, :ets.member(table, term)} end
+
+    for term <- [{100, 0} | terms] do
+      expected = ets.(term)
+      ^expected = lookup.(Vdr.Tuple.pack(term))
+    end
+
+    for n <- String.split(System.get_env("READERS", "1,8"), ",") do
+      readers = String.to_integer(n)
+      ops = integer("OPS", 300_000)
+      inputs = List.to_tuple(terms)
+      IO.puts("#{readers} readers, 100000 members")
+      measure("ETS member", readers, ops, inputs, {:ok, true}, ets)
+      measure("V prepacked", readers, ops, List.to_tuple(packed), {:ok, true}, lookup)
+      measure("V pack + lookup", readers, ops, inputs, {:ok, true}, &lookup.(Vdr.Tuple.pack(&1)))
+    end
+  end
+
+  defp points do
     count = integer("KEYS", 100_000)
     batch = integer("BATCH", 8)
     fields = integer("FIELDS", 32)

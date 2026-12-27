@@ -610,12 +610,24 @@ Millions of queries per second across eight readers, with no writers. ETS used a
 
 | Query | ETS | Veidrodelis |
 |---|---:|---:|
-| `get` | 48.66 | 47.60 |
-| `hget` | 42.10 | 33.01 |
-| `hmget` (8 fields) | 5.35 | 11.23 |
-| 8 keys (ETS loop vs. `read_tx`) | 7.20 | 8.29 |
+| `get` | 48.71 | 44.47 |
+| `hget` | 42.48 | 31.55 |
+| `hmget` (8 fields) | 5.16 | 11.10 |
+| 8 keys (ETS loop vs. `read_tx`) | 6.58 | 8.10 |
 
 For both eight-item rows, ETS calls `:ets.lookup_element/4` eight times and collects the results. The loop counts as one query. Each lookup is atomic, but a writer can change data between lookups. Veidrodelis holds one read lock across all eight reads.
+
+### Ordered tuple scans
+
+Eight readers repeatedly fetched one group from 100,000 set members. Rates count complete queries per second. ETS used `:ordered_set`. Veidrodelis used 512-entry pages.
+
+| Results | ETS `match` | Veidrodelis, new cursor | Veidrodelis, reused cursor |
+|---:|---:|---:|---:|
+| 10 integer IDs | 5,638,119 | 3,533,291 | 8,534,493 |
+| 100 integer IDs | 1,384,849 | 1,346,599 | 1,748,364 |
+| 1,000 integer IDs | 101,757 | 172,990 | 178,338 |
+
+Reusing the initial cursor helped most on short queries. The pattern and field types matter: for 100 binary IDs in nested tuples, ETS reached 663,047 queries/s and Veidrodelis reached 457,920 with a new cursor. See [tuple scans](doc/benchmarks.md#tuple-scans) for more patterns and [tuple membership](doc/benchmarks.md#tuple-membership) for the cost of packing a key.
 
 ### Concurrent reads and writes
 
@@ -623,12 +635,12 @@ Eight readers and one or four producers. ETS enabled both read and write concurr
 
 | Workload | Producers | ETS reads/s | Veidrodelis reads/s | ETS writes/s | Veidrodelis writes/s |
 |---|---:|---:|---:|---:|---:|
-| `get` / `set` | 1 | 39.56M | 33.38M | 2.54M | 1.31M |
-| `get` / `set` | 4 | 31.30M | 25.17M | 10.49M | 1.27M |
-| `hget` / `hset` | 1 | 29.61M | 23.41M | 1.97M | 1.25M |
-| `hget` / `hset` | 4 | 23.58M | 17.29M | 8.16M | 1.24M |
+| `get` / `set` | 1 | 38.58M | 31.03M | 2.68M | 1.32M |
+| `get` / `set` | 4 | 32.26M | 25.82M | 10.46M | 1.26M |
+| `hget` / `hset` | 1 | 28.89M | 23.07M | 2.37M | 1.29M |
+| `hget` / `hset` | 4 | 22.55M | 16.93M | 7.75M | 1.21M |
 
-In a separate [standalone test](doc/benchmarks.md#batched-updates) with no readers, one producer sustained 13.19M updates/s by submitting transactions of 64 `set` commands on distinct keys with 16-byte values.
+In a separate [standalone test](doc/benchmarks.md#batched-updates) with no readers, one producer sustained 13.51M updates/s by submitting transactions of 64 `set` commands on distinct keys with 16-byte values.
 
 ### Replication
 

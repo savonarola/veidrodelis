@@ -12,7 +12,8 @@ defmodule ConcurrentMatches do
   READERS, CASES, KINDS and LOADS accept comma-separated subsets of the defaults.
   One reader is always measured first to calculate scaling.
 
-  Each operation builds a pattern and returns all results. ETS uses ordered_set
+  Each operation builds a pattern and returns all results. The integer case
+  also measures a reused paged cursor for fixed prefixes. ETS uses ordered_set
   with read_concurrency. Set ETS_WRITE_CONCURRENCY=true to enable concurrent
   writes. The set baseline wraps each key in a one-element row.
   Hash and sorted set baselines store the value or score in the second column.
@@ -33,7 +34,7 @@ defmodule ConcurrentMatches do
     readers = String.split(System.get_env("READERS", "1,2,4,8,16,32"), ",")
     readers = Enum.uniq([1 | Enum.map(readers, &String.to_integer/1)])
     if Enum.any?(readers, &(&1 < 1)), do: raise("READERS must be positive")
-    cases = select("CASES", ~w(prefix nested repeated full projection object miss))
+    cases = select("CASES", ~w(integer prefix nested repeated full projection object miss))
     kinds = select("KINDS", ~w(set hash zset))
     loads = select("LOADS", ~w(hot random hot+writer random+writer))
     writers = positive("WRITERS", 1)
@@ -55,7 +56,7 @@ defmodule ConcurrentMatches do
       "kind,case,load,readers,engine,reads_s,writes_s,p50_us,p95_us,p99_us,scale,vs_ets,samples,writers"
     )
 
-    for kind <- kinds, {nested, scenarios} <- Enum.group_by(cases, &(&1 == "nested")) do
+    for kind <- kinds, {shape, scenarios} <- Enum.group_by(cases, &shape/1) do
       table =
         :ets.new(:matches, [
           :ordered_set,
@@ -65,7 +66,7 @@ defmodule ConcurrentMatches do
         ])
 
       {:ok, store} = V.standalone_storage()
-      load(store, table, kind, groups, rows, nested)
+      load(store, table, kind, groups, rows, shape)
       keys = for id <- 1..writers, do: {"writer:#{id}"}
       write = for key <- keys, do: writer(store, kind, mode, T.pack(key))
 
@@ -82,24 +83,33 @@ defmodule ConcurrentMatches do
       for scenario <- scenarios do
         engines = [
           {"ets", fn key -> ets(table, kind, scenario, key) end, ets_write},
-          {"paged", fn key -> scan(store, kind, scenario, key, page) end, write},
-          {"atomic", fn key -> scan(store, kind, scenario, key, :infinity) end, write}
+          {"paged", fn key -> read(cursor(store, kind, scenario, key), page) end, write},
+          {"atomic", fn key -> read(cursor(store, kind, scenario, key), :infinity) end, write}
         ]
 
         direct = fn key -> one_shot(store, kind, scenario, key, page) end
         engines = engines ++ [{"one_shot", direct, write}]
         hot = Integer.to_string(div(groups + 1, 2))
-        verify(engines, kind, scenario, hot, groups, rows)
 
         for load <- loads, scenario != "projection" or not String.starts_with?(load, "random") do
           writing = String.ends_with?(load, "+writer")
+          fixed = if String.starts_with?(load, "hot"), do: hot
+
+          engines =
+            if scenario == "integer" and fixed != nil do
+              prepared = cursor(store, kind, scenario, hot)
+              engines ++ [{"reused", fn ^hot -> read(prepared, page) end, write}]
+            else
+              engines
+            end
+
+          verify(engines, kind, scenario, hot, groups, rows)
 
           for n <- readers, reduce: %{} do
             singles ->
               results =
                 for {name, read, update} <- engines do
                   producers = if writing, do: update, else: []
-                  fixed = if String.starts_with?(load, "hot"), do: hot
                   {name, measure(n, duration, read, producers, fixed, groups)}
                 end
 
@@ -148,14 +158,21 @@ defmodule ConcurrentMatches do
   defp entry("hash", key), do: {key, "v"}
   defp entry("zset", key), do: {key, 1.0}
 
-  defp load(store, table, kind, groups, rows, nested) do
+  defp shape("integer"), do: :integer
+  defp shape("nested"), do: :nested
+  defp shape(_), do: :flat
+
+  defp load(store, table, kind, groups, rows, shape) do
     for i <- 1..groups do
       group = to_string(i)
 
       terms =
         for j <- 1..rows do
-          id = to_string(j)
-          if nested, do: {{"a", "b"}, {group, id}}, else: {group, id, id, group}
+          case shape do
+            :integer -> {group, j}
+            :nested -> {{"a", "b"}, {group, to_string(j)}}
+            :flat -> {group, to_string(j), to_string(j), group}
+          end
         end
 
       true = :ets.insert(table, Enum.map(terms, &entry(kind, &1)))
@@ -205,6 +222,7 @@ defmodule ConcurrentMatches do
     end
   end
 
+  defp pattern("integer", key), do: {key, :"$1"}
   defp pattern("nested", key), do: {{"a", "b"}, {key, :"$1"}}
   defp pattern("repeated", key), do: {key, :"$1", :"$1", :_}
   defp pattern("full", key), do: {:_, :"$1", :_, key}
@@ -242,17 +260,18 @@ defmodule ConcurrentMatches do
     if scenario == "object", do: :ets.match_object(table, row), else: :ets.match(table, row)
   end
 
-  defp scan(store, kind, scenario, key, limit) do
+  defp cursor(store, kind, scenario, key) do
     p = pattern(scenario, key)
     filter = if scenario == "object", do: :match_object, else: :match
 
-    cursor =
-      case kind do
-        "set" -> V.sscan(store, 0, kind, [{filter, p}, encoding: :tuple])
-        "hash" -> V.hscan(store, 0, kind, [{filter, {p, :_}}, encoding: {:tuple, :binary}])
-        "zset" -> V.zscan(store, 0, kind, [{filter, {p, :_}}, encoding: :tuple])
-      end
+    case kind do
+      "set" -> V.sscan(store, 0, kind, [{filter, p}, encoding: :tuple])
+      "hash" -> V.hscan(store, 0, kind, [{filter, {p, :_}}, encoding: {:tuple, :binary}])
+      "zset" -> V.zscan(store, 0, kind, [{filter, {p, :_}}, encoding: :tuple])
+    end
+  end
 
+  defp read(cursor, limit) do
     {:ok, results} = V.all(cursor, limit: limit)
     results
   end

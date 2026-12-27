@@ -31,7 +31,7 @@ defmodule Writes do
     end
 
     :rand.seed(:exsss, {1, 2, 3})
-    inputs = for _ <- 1..max(batch, 4096), do: "key:#{:rand.uniform(keys)}"
+    inputs = Enum.map(Enum.take_random(1..keys, min(keys, max(batch, 4096))), &"key:#{&1}")
     singles = List.to_tuple(inputs)
     measure("ETS insert", ops, 1, singles, fn k -> true = :ets.insert(table, {k, value}) end)
     measure("V set", ops, 1, singles, fn k -> {:ok, true} = V.set(store, 0, k, value) end)
@@ -58,12 +58,14 @@ defmodule Writes do
       {:ok, _} = V.write_tx(store, 0, items)
     end)
 
-    increments = List.duplicate({:incr, "n"}, batch)
-    counters = List.duplicate({2, 1}, batch)
-
-    measure("ETS counter list", ops, batch, {counters}, fn items ->
-      :ets.update_counter(table, "n", items)
-    end)
+    # ETS update_counter accepts a list only for updates to one object.
+    increments =
+      for i <- 1..batch do
+        key = "counter:#{i}"
+        true = :ets.insert(table, {key, 0})
+        {:ok, true} = V.set(store, 0, key, "0")
+        {:incr, key}
+      end
 
     measure("ETS incr loop", ops, batch, {increments}, fn items ->
       {:ok, Enum.map(items, fn {:incr, k} -> {:ok, :ets.update_counter(table, k, 1)} end)}
@@ -73,7 +75,15 @@ defmodule Writes do
       {:ok, _} = V.write_tx(store, 0, items)
     end)
 
-    expected_count = :ets.lookup_element(table, "n", 2) - batch * calls(div(ops, batch))
+    expected = calls(div(ops, batch))
+
+    for {:incr, key} <- increments do
+      ^expected = :ets.lookup_element(table, key, 2)
+      {:ok, value} = V.get(store, 0, key)
+      ^expected = String.to_integer(value)
+    end
+
+    expected_count = :ets.lookup_element(table, "n", 2)
     {:ok, count} = V.get(store, 0, "n")
     ^expected_count = String.to_integer(count)
 
