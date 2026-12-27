@@ -6,6 +6,8 @@ defmodule ConcurrentMatches do
       READERS=1,4 CASES=prefix,nested KINDS=set MS=500 mix run benchmark/concurrent_matches.exs
 
   GROUPS=100 and ROWS=20 control the dataset. PAGE=512 controls paged reads.
+  Compare `one_shot` (all/3) with `paged` (a fresh cursor and all/2).
+  Both examine up to PAGE entries per storage read.
   MS=250 sets the duration per measurement. Increase it for tail latency.
   READERS, CASES, KINDS and LOADS accept comma-separated subsets of the defaults.
   One reader is always measured first to calculate scaling.
@@ -84,6 +86,8 @@ defmodule ConcurrentMatches do
           {"atomic", fn key -> scan(store, kind, scenario, key, :infinity) end, write}
         ]
 
+        direct = fn key -> one_shot(store, kind, scenario, key, page) end
+        engines = engines ++ [{"one_shot", direct, write}]
         hot = Integer.to_string(div(groups + 1, 2))
         verify(engines, kind, scenario, hot, groups, rows)
 
@@ -208,6 +212,21 @@ defmodule ConcurrentMatches do
   defp pattern("miss", key), do: {key <> "!", :"$1", :_, :_}
   defp pattern("object", key), do: {key, :_, :_, :_}
   defp pattern("prefix", key), do: {key, :"$1", :_, :_}
+
+  defp one_shot(store, kind, scenario, key, page) do
+    pattern = pattern(scenario, key)
+    filter = if scenario == "object", do: :match_object, else: :match
+
+    opts =
+      case kind do
+        "set" -> [{filter, pattern}, set: kind, encoding: :tuple, limit: page]
+        "hash" -> [{filter, {pattern, :_}}, hash: kind, encoding: {:tuple, :binary}, limit: page]
+        "zset" -> [{filter, {pattern, :_}}, zset: kind, encoding: :tuple, limit: page]
+      end
+
+    {:ok, results} = V.all(store, 0, opts)
+    results
+  end
 
   defp ets(table, kind, scenario, key) do
     p = pattern(scenario, key)

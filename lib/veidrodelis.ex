@@ -856,6 +856,28 @@ defmodule Veidrodelis do
   def next(cursor, limit) when is_integer(limit) and limit > 0, do: Vdr.Cursor.next(cursor, limit)
 
   @doc """
+  Start a scan and return up to `limit` results. Supply a positive integer
+  for `:limit`. Continue with `next/2` or `all/1` on the returned cursor.
+
+  Omit the collection selector to scan database keys. Use `set: key`,
+  `hash: key`, `list: key` or `zset: key` to scan one collection. The other
+  options are the same as for `scan/3` and the corresponding collection scan.
+
+      {:ok, keys, rest} = Veidrodelis.next(store, 0, prefix: "user:", limit: 10)
+      {:ok, rows, rest} = Veidrodelis.next(store, 0, set: "users", limit: 20,
+        encoding: :tuple, match: {"uk", :"$1"})
+  """
+  @spec next(instance_id(), db(), keyword()) :: Vdr.Cursor.page()
+  def next(id, db, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit)
+
+    unless is_integer(limit) and limit > 0,
+      do: raise(ArgumentError, "next/3 requires a positive integer :limit")
+
+    Vdr.Cursor.next(Vdr.Cursor.one_shot(id, db, opts), limit)
+  end
+
+  @doc """
   Read all remaining results. Return an error if any page fails.
 
   `limit` controls the number of entries examined per storage read, not the
@@ -869,6 +891,20 @@ defmodule Veidrodelis do
   def all(cursor, opts \\ []) do
     opts = Keyword.validate!(opts, limit: 512)
     Vdr.Cursor.all(cursor, opts[:limit])
+  end
+
+  @doc """
+  Start a scan and return all matches. Use the same selectors and filters as
+  `next/3`. As in `all/2`, `:limit` controls entries examined per storage read
+  (default 512). Use `limit: :infinity` for a single atomic read.
+
+      Veidrodelis.all(store, 0, hash: "users", prefix: "active:")
+      Veidrodelis.all(store, 0, zset: "scores", order_by: :score, min_score: 100)
+  """
+  @spec all(instance_id(), db(), keyword()) :: {:ok, list()} | {:error, term()}
+  def all(id, db, opts) do
+    {limit, opts} = Keyword.pop_first(opts, :limit, 512)
+    Vdr.Cursor.all(Vdr.Cursor.one_shot(id, db, opts), limit)
   end
 
   for {prefix, kind, type} <- [

@@ -293,11 +293,25 @@ The following functions work on both standalone stores and replicas:
 
 **Sorted set:** `zscore`, `zcard`, `zrange`, `zrangebyscore`, `zrank`, `zrevrank`, `zcount`, `zscan`
 
-Use `scan` for database keys. The `first`, `next`, `last` and `prev` functions that take a store or replica id are deprecated. Use a scan cursor with `next/2` or `all/2`.
+Use `scan` for database keys. The older `first`, `next`, `last` and `prev` functions with a positional count are deprecated. Use the scan APIs below.
 
 Negative counts for `hrandfield` and `srandmember` request samples with replacement. A request for more than one million entries returns an error.
 
+### One-shot scans
+
+Use `V.next/3` to fetch up to `limit:` results. Continue with the returned cursor. Use `V.all/3` to fetch all results. Its optional `limit:` controls how many entries each storage read examines (default 512). Set `limit: :infinity` for one atomic read.
+
+```elixir
+{:ok, keys, rest} = V.next(store, 0, prefix: "user:", limit: 10)
+{:ok, remaining} = V.all(rest)
+{:ok, ids} = V.all(store, 0, set: "users", encoding: :tuple, match: {"uk", :"$1"})
+```
+
+Omit the collection selector for database keys. Specify one of `set:`, `hash:`, `list:` or `zset:` with a binary collection key to use the corresponding scan options. One-shot scans compile a match pattern during the first read. They keep the compiled pattern only if another page exists.
+
 ### Scan cursors
+
+For repeated queries, keep the initial cursor. It reuses the compiled pattern and reads the current data each time.
 
 A scan creates an immutable cursor without reading the store. Read up to `n` results with `V.next(cursor, n)`. Continue with the returned cursor. `:done` marks the end. You can pass `:done` to `next` or `all` to get an empty result.
 

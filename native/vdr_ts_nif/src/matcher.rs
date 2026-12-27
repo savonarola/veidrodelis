@@ -47,10 +47,10 @@ enum Kind {
     List,
 }
 
-enum Op {
+enum Op<'a> {
     Open,
     Close,
-    Binary(Vec<u8>),
+    Binary(Cow<'a, [u8]>),
     Scalar(Scalar),
     Score(Score),
     Any,
@@ -58,8 +58,23 @@ enum Op {
     Never,
 }
 
-struct Pattern {
-    ops: Vec<Op>,
+impl Op<'_> {
+    fn into_owned(self) -> Op<'static> {
+        match self {
+            Self::Binary(b) => Op::Binary(Cow::Owned(b.into_owned())),
+            Self::Scalar(v) => Op::Scalar(v),
+            Self::Score(s) => Op::Score(s),
+            Self::Bind(i) => Op::Bind(i),
+            Self::Open => Op::Open,
+            Self::Close => Op::Close,
+            Self::Any => Op::Any,
+            Self::Never => Op::Never,
+        }
+    }
+}
+
+struct Pattern<'a> {
+    ops: Vec<Op<'a>>,
     variables: usize,
     range: LexRange,
     skip: usize,
@@ -72,13 +87,13 @@ enum Projection {
     Flat(Vec<usize>),
 }
 
-impl Pattern {
+impl<'a> Pattern<'a> {
     // Flatten tuples into Open, their fields in order, and Close. Push fields
     // in reverse so the stack visits them left to right. None marks a Close.
     //
-    // A cursor can outlive this NIF call. Copy binary literals so the compiled
-    // pattern borrows nothing from the input term's environment.
-    fn compile(pattern: Term<'_>) -> Self {
+    // Borrow literals until we know the plan must survive this call. The
+    // prefix seek can remove some literals before we need to copy them.
+    fn compile(pattern: Term<'a>) -> Self {
         let mut ops = Vec::new();
         let mut pending = vec![Some(pattern)];
         while let Some(item) = pending.pop() {
@@ -93,7 +108,7 @@ impl Pattern {
                 pending.extend(fields.into_iter().rev().map(Some));
                 Op::Open
             } else if let Ok(b) = term.decode::<Binary>() {
-                Op::Binary(b.to_vec())
+                Op::Binary(Cow::Borrowed(b.as_slice()))
             } else if term.is_float() {
                 Op::Score(ordered_float::OrderedFloat(term.decode().unwrap()))
             } else if let Ok(name) = term.atom_to_string() {
@@ -118,7 +133,7 @@ impl Pattern {
     // Both front ends supply variable numbers. Assign consecutive slots in
     // numeric order so repeated variables share a slot and results follow
     // variable order even when the pattern mentions a higher number first.
-    fn new(mut ops: Vec<Op>) -> Self {
+    fn new(mut ops: Vec<Op<'a>>) -> Self {
         let mut variables: Vec<_> = ops
             .iter()
             .filter_map(|op| match op {
@@ -319,7 +334,7 @@ impl<'a> Row<'a> {
         for op in &pattern.ops {
             match (op, self.0.get(pos)?) {
                 (Op::Open, Node::Open(_)) | (Op::Close, Node::Close) => (),
-                (Op::Binary(b), Node::Binary(value)) if b.as_slice() == value.as_ref() => (),
+                (Op::Binary(b), Node::Binary(value)) if b == value => (),
                 (Op::Scalar(a), Node::Scalar(b)) if a == b => (),
                 (Op::Score(score), Node::Score(value)) if score == value => (),
                 (_, Node::Close) => return None,
@@ -528,9 +543,9 @@ struct Query<'a> {
     bounds: Term<'a>,
 }
 
-struct Plan {
+struct Plan<'a> {
     kind: Kind,
-    pattern: Pattern,
+    pattern: Pattern<'a>,
     packed: bool,
     packed_value: bool,
     object: bool,
@@ -540,7 +555,7 @@ struct Plan {
 }
 
 struct Page<'a, O> {
-    plan: &'a Plan,
+    plan: &'a Plan<'a>,
     limit: usize,
     batch: usize,
     out: O,
@@ -787,13 +802,13 @@ impl<O: Output> Page<'_, O> {
 // each page resolves the store and receives its own position.
 pub(crate) struct CompiledScan {
     key: Option<Bytes>,
-    plan: Plan,
+    plan: Plan<'static>,
 }
 
 #[rustler::resource_impl(register = false)]
 impl rustler::Resource for CompiledScan {}
 
-fn scan_plan(query: Query) -> Result<(Option<Binary>, Plan), &'static str> {
+fn scan_plan<'a>(query: Query<'a>) -> Result<(Option<Binary<'a>>, Plan<'a>), &'static str> {
     let Query {
         kind,
         key,
@@ -837,18 +852,27 @@ fn scan_plan(query: Query) -> Result<(Option<Binary>, Plan), &'static str> {
     Ok((key, plan))
 }
 
+// Only the key and remaining binary literals can borrow from the NIF
+// environment. Move the range, binding slots and projection into the cursor.
+fn persist(key: Option<Binary>, plan: Plan) -> ResourceArc<CompiledScan> {
+    let pattern = Pattern {
+        ops: plan.pattern.ops.into_iter().map(Op::into_owned).collect(),
+        ..plan.pattern
+    };
+    ResourceArc::new(CompiledScan {
+        key: key.map(|k| Bytes::new(k.as_slice())),
+        plan: Plan { pattern, ..plan },
+    })
+}
+
 #[rustler::nif]
 fn compile_scan(query: Query) -> rustler::NifResult<ResourceArc<CompiledScan>> {
     let (key, plan) = scan_plan(query).map_err(|_| rustler::Error::BadArg)?;
-    Ok(ResourceArc::new(CompiledScan {
-        key: key.map(|k| Bytes::new(k.as_slice())),
-        plan,
-    }))
+    Ok(persist(key, plan))
 }
 
-// Match cursors share a compiled resource across pages. Plain range scans
-// pass a query map so a single read can borrow the collection key and avoid
-// allocating a resource. Both paths use the same page reader.
+// One-shot scans pass a query map for the first page. Explicit match cursors
+// and subsequent match pages already have a compiled resource.
 fn match_page<'a>(
     source: Source,
     db: u64,
@@ -858,13 +882,16 @@ fn match_page<'a>(
     wait: bool,
 ) -> rustler::NifResult<Term<'a>> {
     let env = cursor.get_env();
-    let local;
-    let (key, plan) = if query.is_map() {
-        local = match scan_plan(query.decode()?) {
-            Ok(pair) => pair,
+    let local = if query.is_map() {
+        match scan_plan(query.decode()?) {
+            Ok(pair) => Some(pair),
             Err(reason) => return Ok((atoms::error(), reason).encode(env)),
-        };
-        (local.0.as_ref().map(Binary::as_slice), &local.1)
+        }
+    } else {
+        None
+    };
+    let (key, plan) = if let Some((key, plan)) = &local {
+        (key.as_ref().map(Binary::as_slice), plan)
     } else {
         let compiled = query.decode::<&CompiledScan>()?;
         (compiled.key.as_ref().map(Bytes::as_slice), &compiled.plan)
@@ -878,9 +905,13 @@ fn match_page<'a>(
             results: Results::new(),
         },
     };
-    Ok(source.read(env, wait, |inner| {
+    let mut position = None;
+    let result = source.read(env, wait, |inner| {
         match page.read(inner, db, key, &Position::decode(cursor)) {
-            Ok(next) => (atoms::ok(), list(env, &page.out.results), next.encode(env)).encode(env),
+            Ok(next) => {
+                position = Some(next);
+                list(env, &page.out.results)
+            }
             Err(ScanError::InvalidTuple) => (atoms::error(), atoms::invalid_tuple()).encode(env),
             Err(ScanError::WrongType) => (
                 atoms::error(),
@@ -888,7 +919,18 @@ fn match_page<'a>(
             )
                 .encode(env),
         }
-    }))
+    });
+    let Some(next) = position else {
+        return Ok(result);
+    };
+    // Release the read lock before copying a plan for the continuation.
+    let query = match local {
+        Some((key, plan)) if plan.filter && !matches!(next, Position::Done) => {
+            persist(key, plan).encode(env)
+        }
+        _ => query,
+    };
+    Ok((atoms::ok(), result, next.encode(env), query).encode(env))
 }
 
 #[rustler::nif]
@@ -921,11 +963,11 @@ fn nested_match_seeks_through_literals_inside_the_second_tuple() {
     let mut pattern = Pattern::new(vec![
         Op::Open,
         Op::Open,
-        Op::Binary(b"a".to_vec()),
-        Op::Binary(b"b".to_vec()),
+        Op::Binary(Cow::Borrowed(b"a")),
+        Op::Binary(Cow::Borrowed(b"b")),
         Op::Close,
         Op::Open,
-        Op::Binary(b"c".to_vec()),
+        Op::Binary(Cow::Borrowed(b"c")),
         Op::Bind(1),
         Op::Close,
         Op::Close,

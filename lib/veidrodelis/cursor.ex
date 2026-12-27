@@ -26,6 +26,24 @@ defmodule Vdr.Cursor do
         ) ::
           t()
   def new(source, db, kind, key, opts) do
+    cursor = build(source, db, kind, key, opts)
+
+    if is_nil(cursor.query.bounds),
+      do: %{cursor | query: Vdr.TS.compile_scan(cursor.query)},
+      else: cursor
+  end
+
+  @doc false
+  @spec one_shot(V.instance_id(), V.db(), keyword()) :: t()
+  def one_shot(source, db, opts) do
+    case Keyword.split(opts, [:set, :hash, :list, :zset]) do
+      {[], opts} -> build(source, db, :keys, nil, opts)
+      {[{kind, key}], opts} -> build(source, db, kind, key, opts)
+      _ -> raise ArgumentError, "expected at most one collection selector"
+    end
+  end
+
+  defp build(source, db, kind, key, opts) do
     {order, opts} =
       if kind == :zset,
         do: Keyword.split(opts, [:order_by, :min_score, :max_score]),
@@ -84,7 +102,6 @@ defmodule Vdr.Cursor do
       bounds: bounds
     }
 
-    query = if is_nil(bounds), do: Vdr.TS.compile_scan(query), else: query
     %__MODULE__{source: source, db: db, query: query, position: position}
   end
 
@@ -229,10 +246,10 @@ defmodule Vdr.Cursor do
     results = if limit == :infinity, do: batch, else: min(limit, size)
 
     with source when is_reference(source) <- V.read_source(cursor.source),
-         {:ok, rows, position} <-
+         {:ok, rows, position, query} <-
            Vdr.TS.match_page(source, cursor.db, cursor.query, cursor.position, {results, batch}) do
       remaining = if limit == :infinity, do: :infinity, else: limit - length(rows)
-      next = if position == nil, do: :done, else: %{cursor | position: position}
+      next = if position == nil, do: :done, else: %{cursor | position: position, query: query}
 
       if next == :done or remaining == 0 do
         {:ok, Enum.reverse(acc, rows), next}
