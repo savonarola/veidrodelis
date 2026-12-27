@@ -875,7 +875,8 @@ defmodule Veidrodelis do
   query without reading the store. Subsequent reads see the current data.
   Pass only trusted binaries from `cursor_to_binary/1`. The decoder skips
   unknown fields in a supported schema version. Invalid formats and
-  unsupported versions raise `ArgumentError`. Pattern binding atoms must
+  unsupported versions raise `ArgumentError`. The decoder creates binding
+  atoms `$0` through `$255` as needed. Higher-numbered binding atoms must
   already exist on the receiving VM.
 
       cursor = Veidrodelis.cursor_from_binary(store, saved)

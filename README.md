@@ -347,7 +347,7 @@ cursor = V.cursor_from_binary(store, bytes)
 
 Scan kinds and options use numeric codes. A pattern encodes a wildcard as `{0}`, a binding as `{1, number}`, a literal as `{2, value}` and a tuple as `{3, elements}`. For example, `:"$1"` becomes `{1, 1}` and the literal binary `"$1"` becomes `{2, "$1"}`.
 
-Only restore trusted binaries. They contain the query and its literal values. Pattern binding atoms must already exist on the receiving VM. The restored cursor reads current data. Writes between pages can change the results, especially when list elements shift.
+Only restore trusted binaries. They contain the query and its literal values. The decoder creates binding atoms `$0` through `$255` as needed. Higher-numbered binding atoms must already exist on the receiving VM. The restored cursor reads current data. Writes between pages can change the results, especially when list elements shift.
 
 `V.all/2` returns all remaining results. `limit:` sets the number of entries examined per storage read. It defaults to 512. Between reads, writes can change the results. Use `V.all(cursor, limit: :infinity)` to read the remaining range atomically under one read lock. Writers wait for the read to finish. Both `next` and `all` return `{:error, reason}` on failure.
 

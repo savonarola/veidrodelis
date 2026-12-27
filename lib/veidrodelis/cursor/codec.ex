@@ -147,7 +147,9 @@ defmodule Vdr.Cursor.Codec do
 
   defp read_pattern({0}, _), do: :_
 
-  defp read_pattern({1, id}, _) when is_integer(id) and id in 0..0xFFFFFFFF,
+  defp read_pattern({1, id}, _) when id in 0..255, do: String.to_atom("$#{id}")
+
+  defp read_pattern({1, id}, _) when id in 256..0xFFFFFFFF,
     do: String.to_existing_atom("$#{id}")
 
   defp read_pattern({2, literal}, :score), do: decode_number(literal)

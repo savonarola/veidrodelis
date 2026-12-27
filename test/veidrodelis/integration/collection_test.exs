@@ -319,6 +319,19 @@ defmodule Vdr.CollectionTest do
     assert {:ok, [[1]]} = V.all(restored)
   end
 
+  test "cursor decoding creates binding atoms only through $255", %{s: s} do
+    decode = fn id ->
+      saved = T.pack({1, 1, {{1, 0}, {3, nil}, {14, {1, id}}}})
+      V.cursor_from_binary(s, saved) |> V.cursor_inspect() |> get_in([:options, :match])
+    end
+
+    assert Atom.to_string(decode.(0)) == "$0"
+    assert Atom.to_string(decode.(255)) == "$255"
+    assert decode.(256) == :"$256"
+    assert_raise ArgumentError, fn -> decode.(0xFFFFFFFF) end
+    assert_raise ArgumentError, fn -> String.to_existing_atom("$4294967295") end
+  end
+
   test "score literals remain distinct from tagged doubles in members", %{s: s} do
     V.zadd(s, 0, "z", [{2.5, T.pack({{:f64, 2.5}})}])
     opts = [encoding: :tuple, order_by: :score, match_object: {{{:f64, 2.5}}, 2.5}]
