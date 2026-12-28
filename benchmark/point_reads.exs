@@ -80,7 +80,7 @@ defmodule PointReads do
 
     :ok =
       Registry.register(self(), :bench, %Vdr.Handle{
-        callback_module: Vdr.TSProj,
+        callback_module: Vdr.Projection.Storage,
         pid: self(),
         handle_state: %{pid: self(), ts_storage: storage, ready: true}
       })

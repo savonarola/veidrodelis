@@ -530,7 +530,7 @@ defmodule Vdr.Redis.ParserIntegrationTest do
   defp wait_for_pending(_, 0), do: flunk("expected a staged write")
 
   defp wait_for_pending(pid, attempts) do
-    if Vdr.Redis.Replica.get_callback_state(pid).pending == [] do
+    if Vdr.Redis.Replica.get_callback_state(pid).storage.pending == [] do
       Process.sleep(5)
       wait_for_pending(pid, attempts - 1)
     end

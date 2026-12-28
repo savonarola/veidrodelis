@@ -3,8 +3,11 @@ defmodule Veidrodelis.Postgres do
   Project a PostgreSQL 15+ publication. Supply `:publication`, `:slot`, a
   `Vdr.Postgres.Projection` module and Postgrex connection options.
 
-  Each connection owns a temporary logical slot. Reconnection starts a new
-  consistent snapshot. PostgreSQL releases the old slot when the session ends.
+  `:slot_type` defaults to `:temporary`. Each connection takes a new snapshot.
+  Set `slot_type: :persistent` to resume after a connection loss. Dedicate
+  the named slot to this projection. A fresh process replaces an inactive
+  `pgoutput` slot in the same database. The projection tries to drop its
+  slot on shutdown. Persistent slots retain WAL during downtime.
   """
   alias Postgrex.ReplicationConnection, as: Connection
   @behaviour Vdr.Projection.Backend
@@ -23,20 +26,27 @@ defmodule Veidrodelis.Postgres do
 
   defmodule State do
     @moduledoc false
-    defstruct [:projection_pid, :opts, :config, :decoder, :info]
+    defstruct [:projection_pid, :opts, :config, :decoder, :info, :previous, :step, :cleanup]
 
     @type t :: %__MODULE__{
-            projection_pid: pid(),
+            projection_pid: pid() | nil,
             opts: keyword(),
-            config: keyword(),
+            config: keyword() | nil,
             decoder: PgOutput.t() | nil,
-            info: map()
+            info: map(),
+            previous: map() | nil,
+            step: :identify | :lock | :inspect | :drop | :create | nil,
+            cleanup: {tuple(), Range.t()} | nil
           }
   end
 
   @doc "Return the slot, phase, snapshot row count, applied LSN and observed WAL lag in bytes."
   @spec status(term()) :: Vdr.Projection.diagnostic(status())
-  def status(id), do: Vdr.Projection.diagnostic(id, :postgres)
+  def status(id) do
+    with {:ok, info} <- Vdr.Projection.diagnostic(id, :postgres) do
+      {:ok, Map.delete(info, :source)}
+    end
+  end
 
   @connection [
     :hostname,
@@ -52,7 +62,8 @@ defmodule Veidrodelis.Postgres do
   def required_callbacks, do: [init: 1, handle_record: 3]
 
   @impl true
-  def recovery(_, _), do: :rebuild
+  def recovery(_, :diverged), do: :rebuild
+  def recovery(_, :valid), do: :resume
 
   @impl true
   def dispatch(callback, :event_snapshot_end, status, state) do
@@ -75,12 +86,16 @@ defmodule Veidrodelis.Postgres do
           [
             :slot,
             :publication,
+            slot_type: :temporary,
             snapshot_batch: 500,
             snapshot_timeout: 300_000,
             transaction_limit: 100_000,
             transaction_bytes: 64 * 1024 * 1024
           ]
       )
+
+    unless opts[:slot_type] in [:temporary, :persistent],
+      do: raise(ArgumentError, "expected :temporary or :persistent for :slot_type")
 
     for key <- [:slot, :publication] do
       unless is_binary(opts[key]) and Regex.match?(~r/\A[a-z_][a-z0-9_]{0,62}\z/, opts[key]),
@@ -95,45 +110,192 @@ defmodule Veidrodelis.Postgres do
   end
 
   @impl true
-  def start_link(projection_pid, opts, _progress, _interval) do
+  def start_link(projection_pid, opts, progress, _interval) do
     config =
       Keyword.take(opts, @connection) ++
         [parameters: [DateStyle: "ISO", TimeZone: "UTC", bytea_output: "hex"]]
 
     Connection.start_link(
       __MODULE__,
-      {projection_pid, opts, config},
+      {projection_pid, opts, config, progress},
       [sync_connect: false] ++ config
     )
   end
 
-  @doc "Initialize the replication connection before creating its temporary slot."
-  def init({projection_pid, opts, config}) do
+  @impl true
+  def cleanup(opts, {source, start}, progress) do
+    last = progress[:applied_lsn] || start
+    config = Keyword.take(opts, @connection)
+
+    # The projection traps exits. Bound the entire connection and command
+    # sequence, including DNS, authentication and waiting for PostgreSQL.
+    case Connection.start_link(
+           __MODULE__,
+           {:cleanup, opts, source, start..last},
+           [sync_connect: false] ++ config
+         ) do
+      {:ok, pid} ->
+        receive do
+          {:EXIT, ^pid, :normal} -> :ok
+          {:EXIT, ^pid, reason} when is_atom(reason) -> {:error, reason}
+          {:EXIT, ^pid, _} -> {:error, :connection_failed}
+        after
+          1750 ->
+            Process.exit(pid, :kill)
+            {:error, :timeout}
+        end
+
+      {:error, _} ->
+        {:error, :connection_failed}
+    end
+  end
+
+  @doc "Initialize the replication connection with the last locally committed progress."
+  def init({:cleanup, opts, source, range}) do
+    {:ok, %State{opts: opts, info: %{}, cleanup: {source, range}}}
+  end
+
+  def init({projection_pid, opts, config, progress}) do
     {:ok,
      %State{
        projection_pid: projection_pid,
        opts: opts,
        config: config,
+       previous: progress,
        info: %{slot: opts[:slot], phase: :snapshot, rows: 0, applied_lsn: nil, lag_bytes: nil}
      }}
   end
 
-  @doc "Ask PostgreSQL for a temporary logical slot and its exported snapshot."
+  @doc "Check persistent slot continuity or start a new temporary snapshot."
   def handle_connect(state) do
-    {:query,
-     "CREATE_REPLICATION_SLOT #{state.opts[:slot]} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
-     state}
+    case state.opts[:slot_type] do
+      :temporary ->
+        if state.previous != %{}, do: :ok = Server.rebuild(state.projection_pid)
+        create_slot(state)
+
+      :persistent ->
+        {:query, "IDENTIFY_SYSTEM", %{state | step: :identify}}
+    end
   end
 
-  @doc "Copy the exported snapshot and start replication from its consistent point."
-  def handle_result([%{rows: [[_, point, snapshot, "pgoutput"]]}], state) do
+  @doc "Resume the committed projection or copy a new exported snapshot."
+  def handle_result([%{rows: [[system, timeline, _, database]]}], %{
+        step: :identify,
+        cleanup: {source, _}
+      })
+      when source != {system, timeline, database}, do: {:disconnect, :source_changed}
+
+  def handle_result([%{rows: [[system, timeline, _, database]]}], %{step: :identify} = state) do
+    info = Map.put(state.info, :source, {system, timeline, database})
+    slot = state.opts[:slot]
+
+    # Hold the lock on this replication session across slot creation, the
+    # snapshot and streaming. A persistent slot is inactive during the copy.
+    {:query, "SELECT pg_try_advisory_lock(hashtextextended('veidrodelis:#{slot}', 0))::text",
+     %{state | info: info, step: :lock}}
+  end
+
+  def handle_result([%{rows: [["false"]]}], %{step: :lock}), do: {:disconnect, :slot_busy}
+
+  def handle_result([%{rows: [["true"]]}], %{step: :lock} = state) do
+    sql = """
+    SELECT CASE WHEN active THEN 'active'
+                WHEN temporary OR two_phase OR slot_type <> 'logical' OR plugin <> 'pgoutput'
+                  OR database <> current_database() THEN 'incompatible'
+                WHEN wal_status = 'lost' OR restart_lsn IS NULL
+                  OR confirmed_flush_lsn IS NULL
+                  OR to_jsonb(s)->>'invalidation_reason' IS NOT NULL THEN 'lost'
+                ELSE 'valid' END,
+           confirmed_flush_lsn::text
+    FROM pg_catalog.pg_replication_slots s WHERE slot_name = '#{state.opts[:slot]}'
+    """
+
+    {:query, sql, %{state | step: :inspect}}
+  end
+
+  def handle_result([%{rows: [["active", _]]}], %{step: :inspect}), do: {:disconnect, :slot_busy}
+
+  def handle_result([%{rows: [["incompatible", _]]}], %{step: :inspect}),
+    do: {:disconnect, :incompatible_slot}
+
+  def handle_result([%{rows: []}], %{step: :inspect, cleanup: {_, _}}), do: {:disconnect, :normal}
+
+  def handle_result([%{rows: [[_, confirmed]]}], %{step: :inspect, cleanup: {_, range}} = state) do
+    with true <- is_binary(confirmed),
+         {:ok, lsn} <- Connection.decode_lsn(confirmed),
+         true <- lsn in range do
+      drop_slot(state)
+    else
+      _ -> {:disconnect, :slot_changed}
+    end
+  end
+
+  def handle_result([%{rows: [["valid", confirmed]]}], %{step: :inspect} = state) do
+    {:ok, confirmed} = Connection.decode_lsn(confirmed)
+    source = state.info.source
+
+    case state.previous do
+      %{phase: :streaming, source: ^source, applied_lsn: lsn} = info
+      when is_integer(lsn) and confirmed <= lsn ->
+        {:ok, point} = Connection.encode_lsn(lsn)
+        tables = with_connection(state, &publication(&1, state.opts[:publication]))
+        Server.deliver!(state.projection_pid, [], info)
+        stream(state, tables, info, point)
+
+      _ ->
+        replace_slot(state)
+    end
+  end
+
+  def handle_result([%{rows: [["lost", _]]}], %{step: :inspect} = state), do: replace_slot(state)
+
+  def handle_result([%{rows: []}], %{step: :inspect} = state) do
+    reset_projection(state)
+    create_slot(state)
+  end
+
+  def handle_result([%{command: _}], %{step: :drop, cleanup: {_, _}}), do: {:disconnect, :normal}
+  def handle_result([%{command: _}], %{step: :drop} = state), do: create_slot(state)
+
+  def handle_result([%{rows: [[_, point, snapshot, "pgoutput"]]}], %{step: :create} = state) do
     {:ok, lsn} = Connection.decode_lsn(point)
+
+    if state.opts[:slot_type] == :persistent do
+      :ok = Server.claim(state.projection_pid, {state.info.source, lsn})
+    end
+
     true = Regex.match?(~r/\A[0-9A-Fa-f-]+\z/, snapshot)
     Server.deliver!(state.projection_pid, [], state.info)
     {tables, info} = copy_snapshot(state, snapshot)
     info = %{info | phase: :streaming, applied_lsn: lsn}
     Server.deliver!(state.projection_pid, [:event_snapshot_end], info)
+    stream(state, tables, info, point)
+  end
 
+  def handle_result(_, _), do: {:disconnect, :slot_creation_failed}
+
+  defp reset_projection(state) do
+    if state.previous != %{}, do: :ok = Server.rebuild(state.projection_pid, :invalidate)
+  end
+
+  defp replace_slot(state) do
+    reset_projection(state)
+    drop_slot(state)
+  end
+
+  defp drop_slot(state) do
+    {:query, "DROP_REPLICATION_SLOT #{state.opts[:slot]}", %{state | step: :drop}}
+  end
+
+  defp create_slot(state) do
+    mode = if state.opts[:slot_type] == :temporary, do: "TEMPORARY ", else: ""
+
+    {:query,
+     "CREATE_REPLICATION_SLOT #{state.opts[:slot]} #{mode}LOGICAL pgoutput (SNAPSHOT 'export')",
+     %{state | step: :create}}
+  end
+
+  defp stream(state, tables, info, point) do
     sql =
       "START_REPLICATION SLOT #{state.opts[:slot]} LOGICAL #{point} (proto_version '1', publication_names '#{state.opts[:publication]}')"
 
@@ -146,12 +308,18 @@ defmodule Veidrodelis.Postgres do
     {:stream, sql, [], %{state | decoder: decoder, info: info}}
   end
 
-  def handle_result(_, _), do: {:disconnect, :slot_creation_failed}
-
-  defp copy_snapshot(state, snapshot) do
+  defp with_connection(state, fun) do
     {:ok, pid} = Postgrex.start_link(state.config)
 
     try do
+      fun.(pid)
+    after
+      GenServer.stop(pid)
+    end
+  end
+
+  defp copy_snapshot(state, snapshot) do
+    with_connection(state, fn pid ->
       {:ok, result} =
         Postgrex.transaction(
           pid,
@@ -160,9 +328,7 @@ defmodule Veidrodelis.Postgres do
         )
 
       result
-    after
-      GenServer.stop(pid)
-    end
+    end)
   end
 
   defp copy_tables(conn, state, snapshot) do

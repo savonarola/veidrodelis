@@ -25,7 +25,7 @@ defmodule IntegrationHelpers do
 
   @doc """
   Standard setup for integration tests with Veidrodelis instance.
-  Starts Veidrodelis with TSProj and waits for streaming state.
+  Starts the Redis projection and waits for streaming state.
   """
   def setup_veidrodelis(redis) do
     {:ok, vdr} =

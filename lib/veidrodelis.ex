@@ -535,7 +535,7 @@ defmodule Veidrodelis do
           :transaction_limit
         ])
 
-        Vdr.TSProj.start_link(common ++ options)
+        Vdr.Redis.Projection.start_link(common ++ options)
 
       :kafka ->
         Vdr.Projection.Server.start_link(:kafka, Veidrodelis.Kafka, options, common)

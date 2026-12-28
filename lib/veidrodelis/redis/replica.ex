@@ -17,8 +17,7 @@ defmodule Vdr.Redis.Replica do
   However, be aware that the RDB snapshot parser currently skips data entries that are not
   related to string, list, set, sorted set or hash data types.
 
-  In this project, this module is used with `Vdr.TSProj` callback module that builds an in-memory
-  projection of the Redis data related to the string, list, set, sorted set or hash data types.
+  `Vdr.Redis.Projection` applies snapshots and live commands to the in-memory store.
 
   ### Simple Logging Replica
 
@@ -88,6 +87,7 @@ defmodule Vdr.Redis.Replica do
   require Logger
 
   alias Vdr.Redis.Parser
+  alias Vdr.Redis.Projection
   alias Vdr.Redis.CommandFilter
 
   @default_port 6379
@@ -392,12 +392,6 @@ defmodule Vdr.Redis.Replica do
 
     case callback_module.init(callback_opts) do
       {:ok, callback_state} ->
-        # Custom filters expect post_handle to observe the applied commands.
-        callback_state =
-          if callback_module == Vdr.TSProj and not Keyword.has_key?(opts, :command_filter),
-            do: %{callback_state | buffered: true},
-            else: callback_state
-
         state = %{
           # Instance identification
           vdr: vdr,
@@ -1155,7 +1149,10 @@ defmodule Vdr.Redis.Replica do
     end
   end
 
-  defp schedule_commit(%{callback_state: %Vdr.TSProj{pending: [_ | _]}} = state, false) do
+  defp schedule_commit(
+         %{callback_state: %Projection{storage: %{pending: [_ | _]}}} = state,
+         false
+       ) do
     timer = state.commit_timer || :erlang.start_timer(state.commit_interval, self(), :commit)
     {:ok, %{state | commit_timer: timer}}
   end
@@ -1167,8 +1164,8 @@ defmodule Vdr.Redis.Replica do
     state = %{state | commit_timer: nil}
 
     case state.callback_state do
-      %Vdr.TSProj{} = projection ->
-        case Vdr.TSProj.commit(projection) do
+      %Projection{} = projection ->
+        case Projection.commit(projection) do
           {:ok, projection} ->
             # PSYNC CONTINUE retains an open MULTI buffer and its selected DB.
             advance_offset(%{state | callback_state: projection})

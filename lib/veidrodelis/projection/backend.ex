@@ -11,6 +11,9 @@ defmodule Vdr.Projection.Backend do
               {:ok, pid()} | {:error, term()}
   @doc "Choose how to recover after a worker exits or a projection fails."
   @callback recovery(term(), :valid | :diverged) :: :resume | :rebuild | :stop
+  @doc "Release a resource claimed by this projection after stopping its worker."
+  @callback cleanup(keyword(), term(), map()) :: :ok | {:error, atom()}
+  @optional_callbacks cleanup: 3
   @doc "Dispatch one event to the application callback."
   @callback dispatch(module(), term(), Vdr.Projection.status(), term()) ::
               Vdr.Projection.result()
