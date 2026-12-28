@@ -2,13 +2,15 @@ defmodule Veidrodelis.ReadHandleTest do
   use ExUnit.Case, async: false
   use CommandMatchers
 
-  alias Vdr.{Registry, TS, TSProj}
+  alias Vdr.{Registry, TS}
+  alias Vdr.Projection.Storage
+  alias Vdr.Redis.Projection
   alias Veidrodelis, as: V
 
   defp snapshot(state, value) do
-    {:ok, loading} = TSProj.begin_rebuild(state)
+    {:ok, loading} = Storage.begin_rebuild(state)
     fill(loading.new_ts_storage, value)
-    {:ok, ready} = TSProj.declare_ready(loading)
+    {:ok, ready} = Storage.declare_ready(loading)
     ready
   end
 
@@ -20,24 +22,28 @@ defmodule Veidrodelis.ReadHandleTest do
   test "handles follow full snapshots and reject diverged data" do
     id = make_ref()
     assert {:error, :not_connected} = V.handle(id)
-    {:ok, state} = TSProj.init(id: id, transaction_limit: 1)
+    {:ok, projection} = Projection.init(id: id, transaction_limit: 1)
     {:ok, handle} = V.handle(id)
     assert {:error, :not_ready} = V.get(handle, 3, "k")
-    state = snapshot(state, "old")
-    {:ok, loading} = TSProj.begin_rebuild(state)
+    state = snapshot(projection.storage, "old")
+    {:ok, loading} = Storage.begin_rebuild(state)
     fill(loading.new_ts_storage, "new")
     assert {:ok, "old"} = V.get(handle, 3, "k")
-    {:ok, state} = TSProj.declare_ready(loading)
+    {:ok, state} = Storage.declare_ready(loading)
     assert {:ok, "new"} = V.get(handle, 3, "k")
 
     cmd = %{db: 3, command: {:set, "k", "unexpected"}}
 
     assert {:resync, _, diverged} =
-             TSProj.handle_commands(state, [%{command: {:multi}}, cmd, cmd])
+             Projection.handle_commands(%{projection | storage: state}, [
+               %{command: {:multi}},
+               cmd,
+               cmd
+             ])
 
     assert {:error, :diverged} = V.get(handle, 3, "k")
     assert {:error, :diverged} = V.read_tx(handle, 3, [])
-    snapshot(diverged, "recovered")
+    snapshot(diverged.storage, "recovered")
     assert {:ok, "recovered"} = V.hget(handle, 3, "h", "f")
   end
 
@@ -47,7 +53,7 @@ defmodule Veidrodelis.ReadHandleTest do
 
     owner =
       spawn(fn ->
-        {:ok, state} = TSProj.init(id: id)
+        {:ok, state} = Storage.init(id, :redis)
         snapshot(state, "old")
         send(parent, :ready)
         Process.sleep(:infinity)
@@ -74,7 +80,7 @@ defmodule Veidrodelis.ReadHandleTest do
       assert :not_found = Registry.lookup(id)
     end
 
-    {:ok, state} = TSProj.init(id: id)
+    {:ok, state} = Storage.init(id, :redis)
     assert {:error, :not_ready} = V.read_tx(handle, 3, [])
     snapshot(state, "replacement")
     assert {:ok, "replacement"} = V.get(handle, 3, "k")
@@ -84,7 +90,7 @@ defmodule Veidrodelis.ReadHandleTest do
 
   test "standalone reads match command lists for IDs and handles" do
     id = make_ref()
-    {:ok, state} = TSProj.init(id: id)
+    {:ok, state} = Storage.init(id, :redis)
     ready = snapshot(state, "value")
     {:ok, handle} = V.handle(id)
 
@@ -156,7 +162,7 @@ defmodule Veidrodelis.ReadHandleTest do
 
   test "fast reads preserve result shapes, errors and command order" do
     id = make_ref()
-    {:ok, state} = TSProj.init(id: id)
+    {:ok, state} = Storage.init(id, :redis)
     value = :binary.copy(<<0, 255>>, 2048)
     ready = snapshot(state, value)
     {:ok, handle} = V.handle(id)
@@ -200,7 +206,7 @@ defmodule Veidrodelis.ReadHandleTest do
     registration = fn pid, storage ->
       %Vdr.Handle{
         pid: pid,
-        callback_module: TSProj,
+        callback_module: Storage,
         handle_state: %{pid: pid, ts_storage: storage, ready: true}
       }
     end
@@ -236,7 +242,7 @@ defmodule Veidrodelis.ReadHandleTest do
 
   test "returned large binaries survive writes, deletion and snapshot retirement" do
     id = make_ref()
-    {:ok, state} = TSProj.init(id: id)
+    {:ok, state} = Storage.init(id, :redis)
     original = :binary.copy("a", 16_384)
     ready = snapshot(state, original)
     {:ok, handle} = V.handle(id)
@@ -259,7 +265,7 @@ defmodule Veidrodelis.ReadHandleTest do
 
   test "concurrent readers never mix versions within one command list" do
     id = make_ref()
-    {:ok, state} = TSProj.init(id: id)
+    {:ok, state} = Storage.init(id, :redis)
     ready = snapshot(state, "0")
     {:ok, handle} = V.handle(id)
     commands = List.duplicate([{:get, "k"}, {:hget, "h", "f"}], 12) |> List.flatten()

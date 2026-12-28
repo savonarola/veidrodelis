@@ -12,10 +12,10 @@ The project is implemented in **Elixir** with **Rust NIFs** for critical parts:
 
 ### Key Features
 - Full Redis replication protocol support (PSYNC)
-- High-performance Rust-based storage backend (TSProj)
+- High-performance Rust-based storage backend (`Vdr.TS`)
 - Replica-side transaction support via `MULTI` and `EXEC`
 - Batch command execution for atomic multi-operation updates
-- Direct NIF access for high-performance reads (TSProj)
+- Direct NIF access for high-performance reads (`Vdr.TS`)
 - Support for all Redis data types: strings, lists, sets, sorted sets, hashes
 - Efficient sorted set iteration without loading entire sets
 - Automatic reconnection with exponential backoff
@@ -75,15 +75,17 @@ cargo fmt
 
 ## Architecture
 
-Veidrodelis uses a Rust-based storage backend (TSProj) for high-performance, thread-safe data access.
+Veidrodelis uses a Rust-based storage backend (`Vdr.TS`) for high-performance, thread-safe data access.
 
 ### Replication Flow
 
 ```
 Redis Primary or Replica → TCP/SSL → Vdr.Redis.Replica →
   RDB/Command Stream → Vdr.Redis.Parser (Rust) →
-  Commands → Callback (TSProj) →
-  Storage (TS Rust NIF)
+  Commands → Vdr.Redis.Projection → Vdr.Projection.Storage → Vdr.TS
+
+Kafka, MQTT or PostgreSQL → Vdr.Projection.Server →
+  Vdr.Projection.Storage → Vdr.TS
 ```
 
 ### Read Path
@@ -109,14 +111,17 @@ Veidrodelis API → Registry Lookup →
 - **Read operations** via `read_tx/3` with a list of command tuples
 - Rust dependencies: `im` (immutable data structures), `indexset`, `ordered-float`, `mlua` (LuaJIT)
 
-**Vdr.TSProj - TS-based Projection ([lib/veidrodelis/ts_proj.ex](lib/veidrodelis/ts_proj.ex))**
+**Vdr.Projection.Storage ([lib/veidrodelis/projection/storage.ex](lib/veidrodelis/projection/storage.ex))**
+- Manages storage, publication, commits and watches for all projections.
+- Builds replacement stores and switches readers when the replacement is ready.
+
+**Vdr.Redis.Projection ([lib/veidrodelis/redis/projection.ex](lib/veidrodelis/redis/projection.ex))**
 - Redis replication processor using Rust-native TS storage
 - **Replica-side transaction support** via replication stream boundaries:
   - `MULTI` begins buffering commands.
   - Commands buffered during transaction
   - `EXEC` applies all buffered commands atomically via `Vdr.TS.tx/2`.
-- Double-buffering during RDB transfer (new_ts_storage/ts_storage swap)
-- Direct TS storage access for reads (no GenServer calls)
+- Starts and publishes replacement stores at RDB boundaries.
 - All Redis command types supported
 
 **Vdr.Redis.Replica - Replication Client ([lib/veidrodelis/redis/replica.ex](lib/veidrodelis/redis/replica.ex))**

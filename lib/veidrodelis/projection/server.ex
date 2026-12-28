@@ -2,7 +2,7 @@ defmodule Vdr.Projection.Server do
   @moduledoc false
   use GenServer
   require Logger
-  alias Vdr.TSProj
+  alias Vdr.Projection.Storage
 
   @doc "Start a projection and its linked backend worker."
   def start_link(name, backend, opts, common) do
@@ -38,6 +38,7 @@ defmodule Vdr.Projection.Server do
       max_delay: max_delay,
       reconnect: Keyword.get(common, :reconnect, true),
       worker: nil,
+      resource: nil,
       progress: %{},
       projection: nil,
       user: nil,
@@ -54,9 +55,8 @@ defmodule Vdr.Projection.Server do
     Process.flag(:trap_exit, true)
     Logger.metadata(vdr: state.id)
 
-    with {:ok, projection} <- TSProj.init(id: state.id, backend: state.name, lua_opts: state.lua),
-         {:ok, state} <-
-           reset(%{state | projection: %{projection | buffered: state.interval > 0}}) do
+    with {:ok, projection} <- Storage.init(state.id, state.name, state.lua, state.interval > 0),
+         {:ok, state} <- reset(%{state | projection: projection}) do
       {:ok, state, {:continue, :connect}}
     else
       {:error, reason} -> {:stop, reason}
@@ -64,7 +64,7 @@ defmodule Vdr.Projection.Server do
   end
 
   defp reset(state) do
-    {:ok, projection} = TSProj.begin_rebuild(state.projection)
+    {:ok, projection} = Storage.begin_rebuild(state.projection)
 
     case state.callback.init(state.args) do
       {action, user} when action in [:ok, :ready] ->
@@ -93,10 +93,23 @@ defmodule Vdr.Projection.Server do
   end
 
   @doc "Start a fresh store and reset callback state when the source cannot resume."
-  def rebuild(projection_pid), do: GenServer.call(projection_pid, :rebuild, :infinity)
+  def rebuild(projection_pid, reads \\ :keep) when reads in [:keep, :invalidate],
+    do: GenServer.call(projection_pid, {:rebuild, reads}, :infinity)
+
+  @doc "Remember a backend resource across worker exits and projection resets."
+  def claim(projection_pid, resource), do: GenServer.call(projection_pid, {:claim, resource})
 
   @impl true
-  def handle_call(:rebuild, {worker, _}, %{worker: worker} = state) do
+  def handle_call({:claim, resource}, {worker, _}, %{worker: worker} = state) do
+    {:reply, :ok, %{state | resource: resource}}
+  end
+
+  def handle_call({:rebuild, reads}, {worker, _}, %{worker: worker} = state) do
+    state =
+      if reads == :invalidate and state.projection.ready,
+        do: %{state | projection: Storage.invalidate(state.projection)},
+        else: state
+
     case reset(state) do
       {:ok, state} -> {:reply, :ok, state}
       {:error, reason} -> {:stop, reason, state}
@@ -119,7 +132,7 @@ defmodule Vdr.Projection.Server do
 
       {:error, reason} ->
         Logger.error("Projection failed for #{state.name}: #{inspect(reason)}")
-        projection = TSProj.invalidate(state.projection)
+        projection = Storage.invalidate(state.projection)
         Process.exit(worker, :shutdown)
 
         {:noreply,
@@ -132,7 +145,7 @@ defmodule Vdr.Projection.Server do
   end
 
   def handle_call({:callback_call, msg}, _, state) do
-    {:reply, result, projection} = TSProj.handle_call(state.projection, msg)
+    {:reply, result, projection} = Storage.handle_call(state.projection, msg)
     {:reply, result, %{state | projection: projection}}
   end
 
@@ -171,7 +184,7 @@ defmodule Vdr.Projection.Server do
   defp accumulate_ready(:ok, action), do: action
 
   defp dispatch(state, event) do
-    status = TSProj.build_status(state.projection)
+    status = Storage.build_status(state.projection)
 
     case state.backend.dispatch(state.callback, event, status, state.user) do
       {action, ops, user} when action in [:ok, :ready] and is_list(ops) ->
@@ -186,7 +199,7 @@ defmodule Vdr.Projection.Server do
   end
 
   defp write(state, ops, action) do
-    case TSProj.project(state.projection, ops) do
+    case Storage.project(state.projection, ops) do
       {:ok, projection} ->
         {:ok, projection} = declare_ready(projection, action)
         %{state | projection: projection}
@@ -196,12 +209,12 @@ defmodule Vdr.Projection.Server do
     end
   end
 
-  defp declare_ready(projection, :ready), do: TSProj.declare_ready(flush(projection))
+  defp declare_ready(projection, :ready), do: Storage.declare_ready(flush(projection))
 
   defp declare_ready(projection, :ok), do: {:ok, projection}
 
   defp flush(projection) do
-    case TSProj.commit(projection) do
+    case Storage.commit(projection) do
       {:ok, projection} -> projection
       _ -> throw(:write_failed)
     end
@@ -223,7 +236,7 @@ defmodule Vdr.Projection.Server do
   end
 
   def handle_info(msg, state) do
-    {:noreply, projection} = TSProj.handle_info(state.projection, msg)
+    {:noreply, projection} = Storage.handle_info(state.projection, msg)
     {:noreply, %{state | projection: projection}}
   end
 
@@ -243,6 +256,28 @@ defmodule Vdr.Projection.Server do
   @impl true
   def terminate(_, state) do
     if state.worker, do: Process.exit(state.worker, :shutdown)
-    TSProj.handle_destroy(state.projection)
+    if state.resource, do: cleanup(state)
+    Storage.destroy(state.projection)
+  end
+
+  defp cleanup(%{worker: worker} = state) do
+    if worker do
+      receive do
+        {:EXIT, ^worker, _} -> :ok
+      after
+        250 -> throw(:worker_timeout)
+      end
+    end
+
+    case state.backend.cleanup(state.opts, state.resource, state.progress) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("#{state.name} cleanup failed: #{reason}")
+    end
+  catch
+    :throw, :worker_timeout ->
+      Logger.warning("#{state.name} cleanup skipped: worker still running")
+
+    _, _ ->
+      Logger.warning("#{state.name} cleanup failed")
   end
 end

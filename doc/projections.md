@@ -142,11 +142,11 @@ end
 Veidrodelis.start_link(id: :products, backend: {:postgres, [
   hostname: "db", database: "shop", username: "reader",
   password: System.fetch_env!("PGPASSWORD"), publication: "catalog",
-  slot: "catalog_1", callback_module: Catalog
+  slot: "catalog_1", slot_type: :persistent, callback_module: Catalog
 ]})
 ```
 
-This example dedicates database 0 to one table. Use distinct keys or databases for additional tables. Configure TLS through Postgrex `:ssl`. Choose a unique lowercase slot name. Each connection creates a temporary `pgoutput` slot and exports a snapshot. A second connection imports it in a read-only repeatable-read transaction. After copying the rows, replication starts at the slot's consistent point. Writes made during the copy arrive in commit order.
+This example dedicates database 0 to one table. Use distinct keys or databases for additional tables. Configure TLS through Postgrex `:ssl`. Choose a unique lowercase slot name. On startup, the projection creates a `pgoutput` slot and exports a snapshot. A second connection imports it in a read-only repeatable-read transaction. After copying the rows, replication starts at the slot's consistent point. Writes made during the copy arrive in commit order.
 
 `handle_snapshot_end(status, state)` defaults to `{:ready, [], state}`. The snapshot can still lag behind current writes. Each subsequent transaction commits all its local writes together. A readiness request inside a transaction waits for commit.
 
@@ -154,7 +154,25 @@ This example dedicates database 0 to one table. Use distinct keys or databases f
 
 Avoid row filters, column lists and partitioned tables. Restart after schema or publication changes. `:snapshot_batch` defaults to 500 rows and `:snapshot_timeout` to 300,000 ms. A transaction can contain up to `:transaction_limit` rows and as many local operations (default 100,000). `:transaction_bytes` limits incoming row data to 64 MiB by default. Raise the limits before replaying larger transactions.
 
-Check `Veidrodelis.Postgres.status/1` for the slot, rows copied, applied log sequence number and observed lag. Monitor retained WAL in `pg_replication_slots`, especially during long snapshots. PostgreSQL releases the temporary slot when the session ends. Every reconnect takes a fresh snapshot.
+### PostgreSQL reconnects and slot ownership
+
+`slot_type: :temporary` is the default. PostgreSQL releases the slot when the connection ends. Every reconnect takes a fresh snapshot. Readers can use the previous store during the copy.
+
+Use `slot_type: :persistent` to resume after a connection loss. **Dedicate the named slot to this projection.** A fresh projection process drops and recreates an inactive, compatible `pgoutput` slot with that name in the current database. PostgreSQL does not record which application owns a slot. Veidrodelis refuses active or incompatible slots. A session advisory lock prevents another Veidrodelis instance from replacing the slot during the snapshot.
+
+While disconnected, a published projection stays readable and can lag behind PostgreSQL. On reconnect, the same projection process resumes from the last locally committed log sequence number (LSN). It preserves callback state and skips transactions already applied. It does not call `handle_snapshot_end/2` again.
+
+If the slot is missing, has lost required WAL, or has advanced beyond the local LSN, the projection blocks reads with `{:error, :diverged}` until the replacement store is ready. A change of PostgreSQL system or timeline also forces a fresh snapshot. An interrupted snapshot starts over. A process restart always requires a new snapshot because the store and callback state live in memory.
+
+Check `Veidrodelis.Postgres.status/1` for the slot, rows copied, applied LSN and observed lag. Monitor `pg_replication_slots` and set `max_slot_wal_keep_size` to limit disk use during downtime. If PostgreSQL removes required write-ahead log (WAL) files, the next connection needs a fresh snapshot.
+
+Stopping the projection stops its worker and attempts to drop the persistent slot within two seconds. A worker disconnect alone retains the slot. Cleanup checks the PostgreSQL system, timeline, database, advisory lock and slot configuration. The confirmed LSN must fall between the slot's starting LSN and the last locally applied LSN. These checks cannot distinguish every replacement, so never reuse a slot name while its projection is running.
+
+A crash, connection failure or failed check can leave a slot retaining WAL. When retiring a projection, disable automatic restarts and stop it. If the slot remains, verify that it is inactive and belongs to the retired projection before dropping it:
+
+```sql
+SELECT pg_drop_replication_slot('catalog_1');
+```
 
 ## Migrating Redis and Valkey
 
