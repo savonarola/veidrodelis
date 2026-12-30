@@ -449,7 +449,57 @@ fn cursor(kind: Kind, key: Option<mlua::String>, opts: Table, mut budget: usize)
     })
 }
 
-fn read(lua: &Lua, value: Value, limit: usize, batch: usize) -> Result<(Table, Option<Cursor>)> {
+#[derive(Clone, Copy)]
+pub struct ScanWindow<'a> {
+    key: Option<&'a [u8]>,
+    #[cfg(feature = "rocksdb")]
+    plan: &'a Plan<'a>,
+    position: &'a Position,
+}
+
+#[cfg(feature = "rocksdb")]
+impl ScanWindow<'_> {
+    pub fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let key = self.key.map(|bytes| {
+            let mut k = NewBinary::new(env, bytes.len());
+            k.as_mut_slice().copy_from_slice(bytes);
+            Binary::from(k).encode(env)
+        });
+        window(env, key, self.plan, self.position)
+    }
+}
+
+pub trait Backend: 'static {
+    fn commands(lua: &Lua) -> Result<(Table, mlua::Function)>;
+
+    fn page<T>(
+        lua: &Lua,
+        window: ScanWindow,
+        read: impl FnOnce(ScanSource, usize) -> Result<T>,
+    ) -> Result<T>;
+}
+
+impl Backend for StorageInner {
+    fn commands(lua: &Lua) -> Result<(Table, mlua::Function)> {
+        crate::storage::lua::memory_commands(lua)
+    }
+
+    fn page<T>(
+        lua: &Lua,
+        _: ScanWindow,
+        read: impl FnOnce(ScanSource, usize) -> Result<T>,
+    ) -> Result<T> {
+        let (storage, db) = get_tx_ctx(lua)?;
+        read(ScanSource::Memory(storage, db), usize::MAX)
+    }
+}
+
+fn read<B: Backend>(
+    lua: &Lua,
+    value: Value,
+    limit: usize,
+    batch: usize,
+) -> Result<(Table, Option<Cursor>)> {
     let out = Rows {
         lua,
         table: lua.create_table()?,
@@ -470,12 +520,25 @@ fn read(lua: &Lua, value: Value, limit: usize, batch: usize) -> Result<(Table, O
         batch,
         out,
     };
-    let (storage, db) = get_tx_ctx(lua)?;
-    let mut next = page.read(storage, db, key.as_deref(), &c.position)?;
-    while page.out.count < limit && !matches!(next, Position::Done) {
+    let mut next = None;
+    let next = loop {
+        let position = next.as_ref().unwrap_or(&c.position);
+        let request = ScanWindow {
+            key: key.as_deref(),
+            #[cfg(feature = "rocksdb")]
+            plan: &c.plan,
+            position,
+        };
+        let result = B::page(lua, request, |source, capacity| {
+            page.batch = batch.min(capacity);
+            page.read_source(source, request.key, request.position)
+        })?;
+        if matches!(result, Position::Done) || page.out.count >= limit {
+            break result;
+        }
         page.limit = limit - page.out.count;
-        next = page.read(storage, db, key.as_deref(), &next)?;
-    }
+        next = Some(result);
+    };
     let rest = (!matches!(next, Position::Done)).then(|| Cursor {
         key: c.key.clone(),
         plan: c.plan.clone(),
@@ -487,7 +550,7 @@ fn read(lua: &Lua, value: Value, limit: usize, batch: usize) -> Result<(Table, O
     Ok((page.out.table, rest))
 }
 
-pub(crate) fn register(
+pub(crate) fn register<B: Backend>(
     lua: &Lua,
     ts: &Table,
     legacy_next: mlua::Function,
@@ -570,7 +633,7 @@ pub(crate) fn register(
                 return Err(Error::runtime("expected a cursor and a limit"));
             }
             let cursor = args.pop_front().unwrap();
-            let (rows, rest) = read(lua, cursor, positive(&args[0])?, usize::MAX)?;
+            let (rows, rest) = read::<B>(lua, cursor, positive(&args[0])?, usize::MAX)?;
             Ok(MultiValue::from_vec(vec![
                 Value::Table(rows),
                 lua.pack(rest)?,
@@ -592,7 +655,7 @@ pub(crate) fn register(
                     Ok(())
                 })?;
             }
-            Ok(read(lua, c, usize::MAX, batch)?.0)
+            Ok(read::<B>(lua, c, usize::MAX, batch)?.0)
         })?,
     )?;
     Ok(())

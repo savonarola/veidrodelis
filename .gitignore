@@ -4,6 +4,7 @@ deps/
 *.beam
 *.ez
 *.plt
+/tmp/Vdr.TS.RocksDB*/
 
 # Coverage reports
 cover/

@@ -3,7 +3,7 @@ use mlua::{Lua, Value as LuaValue};
 use ordered_float::OrderedFloat;
 use std::cell::Cell;
 
-fn lex_range(opts: Option<mlua::Table>) -> mlua::Result<super::LexRange> {
+pub fn lex_range(opts: Option<mlua::Table>) -> mlua::Result<super::LexRange> {
     use super::{Bytes, LexRange};
     use std::ops::Bound;
     let Some(opts) = opts else {
@@ -41,7 +41,7 @@ fn lex_range(opts: Option<mlua::Table>) -> mlua::Result<super::LexRange> {
 thread_local! {
     static ACTIVE_READ: Cell<Option<(*const StorageInner, u64)>> = const { Cell::new(None) };
     static ACTIVE_WRITE: Cell<Option<(*mut StorageInner, u64)>> = const { Cell::new(None) };
-    static INSTRUCTION_BLOCKS: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static INSTRUCTION_BLOCKS: Cell<u64> = const { Cell::new(0) };
 }
 
 struct ActiveTransaction;
@@ -121,8 +121,17 @@ fn register_writes(lua: &Lua, ts: &mlua::Table) -> mlua::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rocksdb")]
+pub fn start_script(instructions: u64) {
+    INSTRUCTION_BLOCKS.set(instructions.div_ceil(10_000).saturating_sub(1));
+}
+
 /// Create and initialize a new Lua VM with all ts.* functions
 pub fn new_lua(memory: usize) -> Lua {
+    build_lua::<StorageInner>(memory)
+}
+
+pub fn build_lua<B: crate::Backend>(memory: usize) -> Lua {
     let lua = Lua::new_with(
         mlua::StdLib::TABLE | mlua::StdLib::STRING | mlua::StdLib::MATH | mlua::StdLib::JIT,
         mlua::LuaOptions::default(),
@@ -131,6 +140,86 @@ pub fn new_lua(memory: usize) -> Lua {
     // Compiled traces can skip instruction hooks.
     lua.load("jit.off()").exec().expect("Failed to disable JIT");
 
+    let (ts_table, next_fn) = B::commands(&lua).expect("register storage commands");
+    crate::matcher::lua::register::<B>(&lua, &ts_table, next_fn, memory)
+        .expect("register cursor commands");
+    lua.globals()
+        .set("ts", ts_table)
+        .expect("Failed to set ts global");
+
+    let globals: mlua::Table = lua
+        .load(
+            r#"
+        local base = {
+            assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
+            select = select, tonumber = tonumber, tostring = tostring, type = type,
+            unpack = unpack, setmetatable = setmetatable
+        }
+        local function library(original)
+            local proxy = newproxy(true)
+            local meta = getmetatable(proxy)
+            meta.__index = original
+            meta.__metatable = false
+            return proxy
+        end
+        base.ts, base.math = library(ts), library(math)
+        base.table, base.string = library(table), library(string)
+        base._G = base
+        return base
+    "#,
+        )
+        .eval()
+        .expect("Failed to initialize script globals");
+    lua.set_globals(globals)
+        .expect("Failed to install script globals");
+    lua.set_global_hook(
+        mlua::HookTriggers::new().every_nth_instruction(10_000),
+        |_, _| {
+            let remaining = INSTRUCTION_BLOCKS.get();
+            if remaining == 0 {
+                return Err(mlua::Error::runtime("Lua instruction limit exceeded"));
+            }
+            INSTRUCTION_BLOCKS.set(remaining - 1);
+            Ok(mlua::VmState::Continue)
+        },
+    )
+    .expect("Failed to install Lua instruction hook");
+
+    lua.set_memory_limit(memory)
+        .expect("Failed to limit Lua memory");
+    lua
+}
+
+impl StorageInner {
+    /// Execute a script while the storage lock is held.
+    pub fn tx(
+        &self,
+        db: u64,
+        lua: &Lua,
+        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
+        let _active = ActiveTransaction;
+        ACTIVE_READ.set(Some((self, db)));
+        run(lua).map_err(|e| e.to_string())
+    }
+
+    pub fn write_tx(
+        &mut self,
+        db: u64,
+        lua: &Lua,
+        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
+    ) -> Result<LuaValue, String> {
+        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
+        let _active = ActiveTransaction;
+        let ptr = self as *mut StorageInner;
+        ACTIVE_READ.set(Some((ptr, db)));
+        ACTIVE_WRITE.set(Some((ptr, db)));
+        run(lua).map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn memory_commands(lua: &Lua) -> mlua::Result<(mlua::Table, mlua::Function)> {
     // Create ts.get function once
     let get_fn = lua
         .create_function(|lua_ctx, key: mlua::String| {
@@ -966,8 +1055,6 @@ pub fn new_lua(memory: usize) -> Lua {
         .set("first", first_fn)
         .expect("Failed to set first");
     ts_table.set("last", last_fn).expect("Failed to set last");
-    crate::matcher::lua::register(&lua, &ts_table, next_fn, memory)
-        .expect("Failed to register scan functions");
     ts_table.set("prev", prev_fn).expect("Failed to set prev");
 
     // List functions
@@ -1089,79 +1176,6 @@ pub fn new_lua(memory: usize) -> Lua {
         .set("zprev", zprev_fn)
         .expect("Failed to set zprev");
 
-    register_writes(&lua, &ts_table).expect("Failed to register writes");
-    lua.globals()
-        .set("ts", ts_table)
-        .expect("Failed to set ts global");
-
-    let globals: mlua::Table = lua
-        .load(
-            r#"
-        local base = {
-            assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
-            select = select, tonumber = tonumber, tostring = tostring, type = type,
-            unpack = unpack, setmetatable = setmetatable
-        }
-        local function library(original)
-            local proxy = newproxy(true)
-            local meta = getmetatable(proxy)
-            meta.__index = original
-            meta.__metatable = false
-            return proxy
-        end
-        base.ts, base.math = library(ts), library(math)
-        base.table, base.string = library(table), library(string)
-        base._G = base
-        return base
-    "#,
-        )
-        .eval()
-        .expect("Failed to initialize script globals");
-    lua.set_globals(globals)
-        .expect("Failed to install script globals");
-    lua.set_hook(
-        mlua::HookTriggers::new().every_nth_instruction(10_000),
-        |_, _| {
-            let remaining = INSTRUCTION_BLOCKS.get();
-            if remaining == 0 {
-                return Err(mlua::Error::runtime("Lua instruction limit exceeded"));
-            }
-            INSTRUCTION_BLOCKS.set(remaining - 1);
-            Ok(mlua::VmState::Continue)
-        },
-    )
-    .expect("Failed to install Lua instruction hook");
-
-    lua.set_memory_limit(memory)
-        .expect("Failed to limit Lua memory");
-    lua
-}
-
-impl StorageInner {
-    /// Execute a script while the storage lock is held.
-    pub fn tx(
-        &self,
-        db: u64,
-        lua: &Lua,
-        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
-    ) -> Result<LuaValue, String> {
-        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
-        let _active = ActiveTransaction;
-        ACTIVE_READ.set(Some((self, db)));
-        run(lua).map_err(|e| e.to_string())
-    }
-
-    pub fn write_tx(
-        &mut self,
-        db: u64,
-        lua: &Lua,
-        run: impl FnOnce(&Lua) -> mlua::Result<LuaValue>,
-    ) -> Result<LuaValue, String> {
-        INSTRUCTION_BLOCKS.set(self.instruction_blocks.saturating_sub(1));
-        let _active = ActiveTransaction;
-        let ptr = self as *mut StorageInner;
-        ACTIVE_READ.set(Some((ptr, db)));
-        ACTIVE_WRITE.set(Some((ptr, db)));
-        run(lua).map_err(|e| e.to_string())
-    }
+    register_writes(lua, &ts_table).expect("Failed to register writes");
+    Ok((ts_table, next_fn))
 }

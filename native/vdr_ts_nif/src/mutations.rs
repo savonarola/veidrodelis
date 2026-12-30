@@ -120,13 +120,13 @@ impl<'a> Arg<'a> {
         ))
     }
 
-    fn bytes(&self) -> Result<&[u8]> {
+    pub fn bytes(&self) -> Result<&[u8]> {
         match self {
             Self::Bin(v) => Ok(v),
             _ => Err(INVALID),
         }
     }
-    fn text(&self) -> Result<&str> {
+    pub fn text(&self) -> Result<&str> {
         match self {
             Self::Atom(a) => Ok(a),
             _ => std::str::from_utf8(self.bytes()?).map_err(|_| INVALID),
@@ -145,19 +145,19 @@ impl<'a> Arg<'a> {
             Err(INVALID)
         }
     }
-    fn boolean(&self) -> Result<bool> {
+    pub fn boolean(&self) -> Result<bool> {
         self.choice("true", "false")
     }
-    fn int(&self) -> Result<i64> {
+    pub fn int(&self) -> Result<i64> {
         match self {
             Self::Int(n) => Ok(*n),
             _ => Err(INVALID),
         }
     }
-    fn unsigned<T: TryFrom<i64>>(&self) -> Result<T> {
+    pub fn unsigned<T: TryFrom<i64>>(&self) -> Result<T> {
         self.int()?.try_into().map_err(|_| INVALID)
     }
-    fn score(&self) -> Result<f64> {
+    pub fn score(&self) -> Result<f64> {
         match self {
             Self::Int(n) => Ok(*n as f64),
             Self::Float(n) if !n.is_nan() => Ok(*n),
@@ -168,13 +168,13 @@ impl<'a> Arg<'a> {
             },
         }
     }
-    fn array(&self) -> Result<&[Self]> {
+    pub fn array(&self) -> Result<&[Self]> {
         match self {
             Self::Array(v) => Ok(v),
             _ => Err(INVALID),
         }
     }
-    fn items(&self) -> Result<&[Self]> {
+    pub fn items(&self) -> Result<&[Self]> {
         let items = self.array()?;
         if items.is_empty() {
             Err(INVALID)
@@ -182,10 +182,10 @@ impl<'a> Arg<'a> {
             Ok(items)
         }
     }
-    fn strings(&self) -> Result<Vec<&[u8]>> {
+    pub fn strings(&self) -> Result<Vec<&[u8]>> {
         self.items()?.iter().map(Self::bytes).collect()
     }
-    fn pairs(&self) -> Result<Vec<(&[u8], &[u8])>> {
+    pub fn pairs(&self) -> Result<Vec<(&[u8], &[u8])>> {
         self.items()?
             .iter()
             .map(|item| {
@@ -241,7 +241,7 @@ pub enum Reply {
 }
 
 impl Reply {
-    fn term<'a>(self, env: Env<'a>) -> Term<'a> {
+    pub(crate) fn term<'a>(self, env: Env<'a>) -> Term<'a> {
         let binary = |v: Bytes| read_commands::field_binary(env, &v);
         match self {
             Self::Bool(b) => b.encode(env),
@@ -317,6 +317,11 @@ impl Reply {
 }
 
 pub fn execute<'a>(env: Env<'a>, s: &mut StorageInner, db: u64, cmd: Term<'a>) -> Result<Term<'a>> {
+    let (op, args) = decode(cmd)?;
+    Ok(apply(s, db, &op, &args)?.term(env))
+}
+
+pub(crate) fn decode(cmd: Term<'_>) -> Result<(String, Vec<Arg<'_>>)> {
     let parts = tuple::get_tuple(cmd).map_err(|_| INVALID)?;
     let (name, args) = parts.split_first().ok_or(INVALID)?;
     let op = name.atom_to_string().map_err(|_| INVALID)?;
@@ -324,7 +329,7 @@ pub fn execute<'a>(env: Env<'a>, s: &mut StorageInner, db: u64, cmd: Term<'a>) -
         .iter()
         .map(|t| Arg::decode(*t, 0))
         .collect::<Result<Vec<_>>>()?;
-    Ok(apply(s, db, &op, &args)?.term(env))
+    Ok((op, args))
 }
 
 pub fn apply(s: &mut StorageInner, db: u64, op: &str, args: &[Arg]) -> Result<Reply> {
@@ -434,25 +439,7 @@ pub fn apply(s: &mut StorageInner, db: u64, op: &str, args: &[Arg]) -> Result<Re
             return Ok(Count(s.get(db, dest)?.map_or(0, Vec::len)));
         }
         ("bitfield", [k, ops]) => {
-            let mut writes = Vec::new();
-            for entry in ops.items()? {
-                let [increment, signed, width, offset, operand, overflow] = entry.array()? else {
-                    return Err(INVALID);
-                };
-                let width = width.unsigned::<u8>()?;
-                let offset = offset.unsigned::<usize>()?;
-                if offset.saturating_add(width as usize) > 1usize << 32 {
-                    return Err("bit offset out of range");
-                }
-                writes.push(BitfieldWrite {
-                    increment: increment.boolean()?,
-                    signed: signed.boolean()?,
-                    width,
-                    offset,
-                    operand: operand.int()?,
-                    overflow: overflow.text()?.to_ascii_uppercase(),
-                });
-            }
+            let writes = bitfield_writes(ops)?;
             let mut results = Vec::with_capacity(writes.len());
             s.bitfield_results(db, k.bytes()?, writes, |r| results.push(r))?;
             return Ok(Fields(results));
@@ -791,4 +778,27 @@ fn check_increment(s: &StorageInner, db: u64, k: &[u8], m: &[u8], n: Score) -> R
         return Err("resulting score is NaN");
     }
     Ok(new.0)
+}
+
+pub(crate) fn bitfield_writes(ops: &Arg) -> Result<Vec<BitfieldWrite>> {
+    let mut writes = Vec::new();
+    for entry in ops.items()? {
+        let [increment, signed, width, offset, operand, overflow] = entry.array()? else {
+            return Err(INVALID);
+        };
+        let width = width.unsigned::<u8>()?;
+        let offset = offset.unsigned::<usize>()?;
+        if offset.saturating_add(width as usize) > 1usize << 32 {
+            return Err("bit offset out of range");
+        }
+        writes.push(BitfieldWrite {
+            increment: increment.boolean()?,
+            signed: signed.boolean()?,
+            width,
+            offset,
+            operand: operand.int()?,
+            overflow: overflow.text()?.to_ascii_uppercase(),
+        });
+    }
+    Ok(writes)
 }

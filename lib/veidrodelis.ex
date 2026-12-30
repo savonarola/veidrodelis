@@ -74,7 +74,7 @@ defmodule Veidrodelis do
   @type instance_id :: term()
   @opaque read_handle :: {Vdr.ReadHandle, Vdr.TS.reader()}
   @opaque store :: {Vdr.Store, Vdr.TS.storage()}
-  @opaque ticket :: {pid(), pos_integer(), reference()}
+  @opaque ticket :: {pid(), pos_integer(), Vdr.TS.ticket()}
   @type key :: binary()
   @type hash_key :: binary()
   @typedoc """
@@ -94,7 +94,13 @@ defmodule Veidrodelis do
   Creates a local store without a replication connection.
 
   Pass the handle to any read or write function. Elixir processes in the same
-  BEAM VM can share it. The VM releases the store when it collects the last reference.
+  BEAM VM can share it. Both storage engines stay available after the creator
+  exits while another process holds a handle.
+  Use `storage: {:rocksdb, path: "/var/lib/my_app/scores"}` for persistent storage.
+  Enable `config :veidrodelis, rocksdb: true` at compile time. When the VM collects
+  the last handle, the RocksDB writer drains pending writes and closes the database.
+  Set `sync: true` inside the RocksDB options to sync the write-ahead log on each commit.
+  Check for `{:error, :conflict}` before relying on a write.
   The options `:lua_instruction_limit` and `:lua_memory_limit` apply to scripts.
   `:commit_interval` delays the first queued write by 1 ms by default.
   Set it to `0` to schedule a commit immediately. Small synchronous writes
@@ -107,14 +113,26 @@ defmodule Veidrodelis do
       {:ok, true} = Veidrodelis.set(store, 0, "name", "Alice")
       {:ok, "Alice"} = Veidrodelis.get(store, 0, "name")
   """
-  @spec standalone_storage(keyword()) :: {:ok, store()}
+  @spec standalone_storage(keyword()) :: {:ok, store()} | {:error, term()}
   def standalone_storage(opts \\ []) do
-    Keyword.validate!(opts, [:lua_instruction_limit, :lua_memory_limit, :commit_interval])
-    interval = Vdr.TS.Committer.interval(opts)
-    store = Vdr.TS.create(opts)
-    :ok = Vdr.TS.Committer.start(store, interval)
-    {:ok, {Vdr.Store, store}}
+    Keyword.validate!(opts, [
+      :lua_instruction_limit,
+      :lua_memory_limit,
+      :commit_interval,
+      :storage
+    ])
+
+    with {:ok, storage} <- Vdr.TS.standalone(opts), do: {:ok, {Vdr.Store, storage}}
   end
+
+  @doc """
+  Commit pending writes and close a standalone store for all holders.
+  Reopen a RocksDB directory after this call returns. Check ticket results
+  for individual write errors. Use `stop/1` for projections.
+  """
+  @spec close(store()) :: :ok | {:error, term()}
+  def close({Vdr.Store, store}), do: Vdr.TS.close(store)
+  def close(_), do: {:error, :read_only}
 
   @doc """
   Submits one write. Dropping its ticket does not cancel the write.
@@ -420,7 +438,7 @@ defmodule Veidrodelis do
   See `Veidrodelis.Redis`, `Veidrodelis.Kafka`, `Veidrodelis.MQTT` and
   `Veidrodelis.Postgres` for source options and diagnostics.
 
-  Keep `:commit_interval`, `:lua_instruction_limit`, `:lua_memory_limit`,
+  Keep `:storage`, `:commit_interval`, `:lua_instruction_limit`, `:lua_memory_limit`,
   `:reconnect`, `:reconnect_delay_ms` and `:max_reconnect_delay_ms` at the
   top level. Place Redis-specific options inside `{:redis, [...]}`.
 
@@ -509,6 +527,7 @@ defmodule Veidrodelis do
       Keyword.validate!(opts, [
         :id,
         :backend,
+        :storage,
         :commit_interval,
         :lua_instruction_limit,
         :lua_memory_limit,
@@ -1368,19 +1387,12 @@ defmodule Veidrodelis do
   """
   @spec read_tx(instance_id(), db(), [command()] | lua_script() | lua_compiled_script()) ::
           {:ok, term() | [{:ok, term()} | {:error, term()}]} | {:error, term()}
-  def read_tx({kind, reader}, db, commands) when kind in [Vdr.ReadHandle, Vdr.Store] do
-    Vdr.TS.read_tx(reader, db, commands)
-  end
-
-  def read_tx(id, db, commands) when is_list(commands) do
+  def read_tx(id, db, commands)
+      when is_list(commands) or is_binary(commands) or is_reference(commands) do
     case read_source(id) do
-      source when is_reference(source) -> Vdr.TS.read_tx(source, db, commands)
-      reason -> {:error, reason}
+      :not_connected -> {:error, :not_connected}
+      source -> Vdr.TS.read_tx(source, db, commands)
     end
-  end
-
-  def read_tx(id, db, script) when is_binary(script) or is_reference(script) do
-    with_handle(id, :read_tx, [db, script])
   end
 
   @doc """
@@ -1406,17 +1418,10 @@ defmodule Veidrodelis do
   end
 
   def lua_load(id, script) when is_binary(script) do
-    with_handle(id, :lua_load, [script])
-  end
-
-  defp with_handle(id, fun_name, fun_args, check_ready \\ false) do
+    # Compilation can use the projection VM before the first snapshot is ready.
     case Vdr.Registry.lookup(id) do
-      {:ok, %Vdr.Handle{handle_state: handle_state, callback_module: callback_module}} ->
-        if check_ready and not handle_state.ready do
-          {:error, :not_ready}
-        else
-          Kernel.apply(callback_module, fun_name, [handle_state | fun_args])
-        end
+      {:ok, %Vdr.Handle{handle_state: state, callback_module: module}} ->
+        module.lua_load(state, script)
 
       :not_found ->
         {:error, :not_connected}
@@ -1424,8 +1429,7 @@ defmodule Veidrodelis do
   end
 
   @doc false
-  @spec read_source(instance_id() | read_handle()) ::
-          Vdr.TS.source() | :not_connected | :diverged | :not_ready
+  @spec read_source(instance_id() | read_handle()) :: Vdr.TS.source() | :not_connected
   def read_source({Vdr.ReadHandle, reader}), do: reader
   def read_source({Vdr.Store, store}), do: store
   def read_source(id), do: Vdr.Registry.read_source(id)

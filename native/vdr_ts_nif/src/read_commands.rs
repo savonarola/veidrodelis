@@ -83,7 +83,7 @@ macro_rules! direct_read {
         direct_read!(@nif $name, $handler, |inner, db| (inner, db), $($arg),+);
     };
     (@nif $name:ident, $handler:ident, |$inner:ident, $db:ident| ($($ctx:expr),+), $($arg:ident),+) => {
-        #[rustler::nif]
+#[rustler::nif]
         fn $name<'a>(env: Env<'a>, source: crate::handle::Source, $db: u64, $($arg: Term<'a>),+) -> Term<'a> {
             source.read(env, false, |$inner| {
                 $handler(env, $($ctx),+, &[$($arg),+])
@@ -353,7 +353,7 @@ fn handle_get<'a>(
 }
 
 // Key commands
-pub(crate) fn lex_range(opts: Option<&Term>) -> Result<crate::storage::LexRange, &'static str> {
+pub fn lex_range(opts: Option<&Term>) -> Result<crate::storage::LexRange, &'static str> {
     use crate::storage::LexRange;
     use crate::write_commands::decode_lex_bound;
     let Some(opts) = opts else {
@@ -1341,10 +1341,10 @@ fn handle_zcount<'a>(
 
     let (Ok(key), Ok(min), Ok(max)) = (
         args[0].decode::<rustler::Binary>(),
-        args[1].decode::<f64>(),
-        args[2].decode::<f64>(),
+        decode_range_score(args[1]),
+        decode_range_score(args[2]),
     ) else {
-        return Err("ZCOUNT key must be a binary, min and max must be floats");
+        return Err("ZCOUNT requires a binary key and score bounds");
     };
 
     match inner.zcount(db, key.as_slice(), OrderedFloat(min), OrderedFloat(max)) {

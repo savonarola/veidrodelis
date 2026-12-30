@@ -35,6 +35,17 @@ defmodule Vdr.Redis.Projection do
       do: raise(ArgumentError, "transaction_limit must be positive")
 
     lua_opts = Keyword.take(opts, [:lua_instruction_limit, :lua_memory_limit])
+    storage = Keyword.get_lazy(opts, :storage, &Vdr.TS.default_storage/0)
+
+    if storage != :memory and (Keyword.has_key?(opts, :command_filter) or policy != :resync),
+      do:
+        raise(
+          ArgumentError,
+          "persistent Redis projections require unfiltered replication and :resync"
+        )
+
+    source = {id, opts[:host] || "localhost", opts[:port] || 6379}
+    lua_opts = Keyword.put(lua_opts, :storage, Storage.options(storage, :redis, source))
     Vdr.TS.lua_limits(lua_opts)
 
     redis_opts =
@@ -118,6 +129,35 @@ defmodule Vdr.Redis.Projection do
 
   @impl true
   def handle_commands(state, commands), do: process_commands(commands, state)
+
+  def restore(%{storage: %{recovered: {true, progress, bytes}}} = state) do
+    %{repl_id: id, offset: offset, db: db} = progress
+    {open, buffer} = :erlang.binary_to_term(bytes, [:safe])
+    storage = Storage.restored(state.storage, true)
+
+    {%{
+       state
+       | storage: storage,
+         in_transaction: open,
+         tx_buffer: buffer,
+         transaction_size: length(buffer)
+     }, id, offset, db}
+  end
+
+  def restore(state), do: {state, nil, 0, 0}
+
+  def persist(state, id, offset, db) do
+    progress = %{repl_id: id, offset: offset, db: db}
+    bytes = :erlang.term_to_binary({state.in_transaction, state.tx_buffer})
+
+    case Storage.persist(state.storage, progress, bytes) do
+      {:ok, storage} ->
+        {:ok, %{state | storage: storage}}
+
+      {:error, reason} ->
+        request_resync(state, %{db: db, command: "COMMIT", keys: [], reason: reason})
+    end
+  end
 
   defp process_commands([], %{in_transaction: true} = state), do: {:ok, state}
   defp process_commands([], state), do: flush_tx_buffer(state)

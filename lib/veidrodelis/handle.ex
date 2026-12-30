@@ -7,4 +7,11 @@ defmodule Vdr.Handle do
           pid: pid(),
           backend: Veidrodelis.backend() | nil
         }
+
+  @doc false
+  @spec publication(term()) :: Vdr.TS.storage() | :diverged | :not_ready | nil
+  def publication(%__MODULE__{handle_state: %{ts_storage: _, diverged: true}}), do: :diverged
+  def publication(%__MODULE__{handle_state: %{ts_storage: store, ready: true}}), do: store
+  def publication(%__MODULE__{handle_state: %{ts_storage: _, ready: false}}), do: :not_ready
+  def publication(_), do: nil
 end

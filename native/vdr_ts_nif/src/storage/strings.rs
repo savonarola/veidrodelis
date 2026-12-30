@@ -22,38 +22,14 @@ impl StorageInner {
         dest: &[u8],
         keys: &[&[u8]],
     ) -> Result<(), &'static str> {
-        if keys.is_empty()
-            || (op == "NOT" && keys.len() != 1)
-            || !matches!(op, "AND" | "OR" | "NOT" | "XOR")
-        {
-            return Err("invalid BITOP operation or source count");
-        }
         let sources = keys
             .iter()
             .map(|key| self.get(db, key))
             .collect::<Result<Vec<_>, _>>()?;
-        let len = sources
-            .iter()
-            .flatten()
-            .map(|bytes| bytes.len())
-            .max()
-            .unwrap_or(0);
-        if len == 0 {
+        let result = combine_bits(op, &sources)?;
+        if result.is_empty() {
             self.del(db, dest);
             return Ok(());
-        }
-        let mut result = vec![if op == "AND" { 255 } else { 0 }; len];
-        for source in sources {
-            let bytes = source.map(Vec::as_slice).unwrap_or_default();
-            for (index, byte) in result.iter_mut().enumerate() {
-                let src = bytes.get(index).copied().unwrap_or(0);
-                *byte = match op {
-                    "AND" => *byte & src,
-                    "OR" => *byte | src,
-                    "XOR" => *byte ^ src,
-                    _ => !src,
-                };
-            }
         }
         self.map
             .entry(db)
@@ -76,27 +52,11 @@ impl StorageInner {
         db: u64,
         key: &[u8],
         writes: Vec<BitfieldWrite>,
-        mut emit: impl FnMut(Option<i64>),
+        emit: impl FnMut(Option<i64>),
     ) -> Result<(), &'static str> {
         if writes.is_empty() {
             return Ok(());
         }
-        let mut end = 0;
-        for write in &writes {
-            if write.width == 0
-                || write.width > (if write.signed { 64 } else { 63 })
-                || !matches!(write.overflow.as_str(), "WRAP" | "SAT" | "FAIL")
-            {
-                return Err("invalid BITFIELD encoding");
-            }
-            end = end.max(
-                write
-                    .offset
-                    .checked_add(write.width as usize)
-                    .ok_or("invalid BITFIELD offset")?,
-            );
-        }
-        let len = end.div_ceil(8);
         let entry = self.map.entry(db).or_default().entry(Bytes::new(key));
         let mut new_value = Vec::new();
         let (bytes, vacant) = match entry {
@@ -108,62 +68,7 @@ impl StorageInner {
             },
             Entry::Vacant(entry) => (&mut new_value, Some(entry)),
         };
-        if bytes.len() < len {
-            bytes
-                .try_reserve(len - bytes.len())
-                .map_err(|_| "BITFIELD allocation failed")?;
-            bytes.resize(len, 0);
-        }
-        for BitfieldWrite {
-            increment,
-            signed,
-            width,
-            offset: start,
-            operand,
-            overflow,
-        } in writes
-        {
-            let modulus = 1_i128 << width;
-            let min = if signed { -modulus / 2 } else { 0 };
-            let max = min + modulus - 1;
-            // Redis interprets SET operands as unsigned before it checks overflow.
-            let mut value = if !increment && !signed {
-                i128::from(operand as u64)
-            } else {
-                i128::from(operand)
-            };
-            let mut old = 0_i128;
-            for bit in start..start + width as usize {
-                old = old * 2 + i128::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
-            }
-            if old > max {
-                old -= modulus;
-            }
-            if increment {
-                value += old;
-            }
-            if !(min..=max).contains(&value) {
-                match overflow.as_str() {
-                    "FAIL" => {
-                        emit(None);
-                        continue;
-                    }
-                    "SAT" => value = value.clamp(min, max),
-                    _ => value = (value - min).rem_euclid(modulus) + min,
-                }
-            }
-            emit(Some(if increment { value } else { old } as i64));
-            for bit in (start..start + width as usize).rev() {
-                let mask = 1 << (7 - bit % 8);
-                let byte = &mut bytes[bit / 8];
-                *byte = if value & 1 == 1 {
-                    *byte | mask
-                } else {
-                    *byte & !mask
-                };
-                value >>= 1;
-            }
-        }
+        update_bits(bytes, writes, emit)?;
         if let Some(entry) = vacant {
             entry.insert(StorageValue::String(Arc::new(new_value)));
         }
@@ -564,4 +469,115 @@ impl StorageInner {
 
         Ok(())
     }
+}
+
+pub(crate) fn combine_bits(
+    op: &str,
+    sources: &[Option<&Vec<u8>>],
+) -> Result<Vec<u8>, &'static str> {
+    if sources.is_empty()
+        || (op == "NOT" && sources.len() != 1)
+        || !matches!(op, "AND" | "OR" | "NOT" | "XOR")
+    {
+        return Err("invalid BITOP operation or source count");
+    }
+    let len = sources
+        .iter()
+        .flatten()
+        .map(|bytes| bytes.len())
+        .max()
+        .unwrap_or(0);
+    let mut result = vec![if op == "AND" { 255 } else { 0 }; len];
+    for source in sources {
+        let bytes = source.map(Vec::as_slice).unwrap_or_default();
+        for (index, byte) in result.iter_mut().enumerate() {
+            let src = bytes.get(index).copied().unwrap_or(0);
+            *byte = match op {
+                "AND" => *byte & src,
+                "OR" => *byte | src,
+                "XOR" => *byte ^ src,
+                _ => !src,
+            };
+        }
+    }
+    Ok(result)
+}
+pub(crate) fn update_bits(
+    bytes: &mut Vec<u8>,
+    writes: Vec<BitfieldWrite>,
+    mut emit: impl FnMut(Option<i64>),
+) -> Result<(), &'static str> {
+    let mut end = 0;
+    for write in &writes {
+        if write.width == 0
+            || write.width > (if write.signed { 64 } else { 63 })
+            || !matches!(write.overflow.as_str(), "WRAP" | "SAT" | "FAIL")
+        {
+            return Err("invalid BITFIELD encoding");
+        }
+        end = end.max(
+            write
+                .offset
+                .checked_add(write.width as usize)
+                .ok_or("invalid BITFIELD offset")?,
+        );
+    }
+    let len = end.div_ceil(8);
+    if bytes.len() < len {
+        bytes
+            .try_reserve(len - bytes.len())
+            .map_err(|_| "BITFIELD allocation failed")?;
+        bytes.resize(len, 0);
+    }
+    for BitfieldWrite {
+        increment,
+        signed,
+        width,
+        offset: start,
+        operand,
+        overflow,
+    } in writes
+    {
+        let modulus = 1_i128 << width;
+        let min = if signed { -modulus / 2 } else { 0 };
+        let max = min + modulus - 1;
+        // Redis interprets SET operands as unsigned before it checks overflow.
+        let mut value = if !increment && !signed {
+            i128::from(operand as u64)
+        } else {
+            i128::from(operand)
+        };
+        let mut old = 0_i128;
+        for bit in start..start + width as usize {
+            old = old * 2 + i128::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
+        }
+        if old > max {
+            old -= modulus;
+        }
+        if increment {
+            value += old;
+        }
+        if !(min..=max).contains(&value) {
+            match overflow.as_str() {
+                "FAIL" => {
+                    emit(None);
+                    continue;
+                }
+                "SAT" => value = value.clamp(min, max),
+                _ => value = (value - min).rem_euclid(modulus) + min,
+            }
+        }
+        emit(Some(if increment { value } else { old } as i64));
+        for bit in (start..start + width as usize).rev() {
+            let mask = 1 << (7 - bit % 8);
+            let byte = &mut bytes[bit / 8];
+            *byte = if value & 1 == 1 {
+                *byte | mask
+            } else {
+                *byte & !mask
+            };
+            value >>= 1;
+        }
+    }
+    Ok(())
 }

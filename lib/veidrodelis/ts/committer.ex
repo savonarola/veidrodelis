@@ -27,6 +27,12 @@ defmodule Vdr.TS.Committer do
   def init(interval), do: {:ok, %{interval: interval, timer: nil, epoch: 0, waiters: []}}
 
   @impl true
+  def handle_call({:close, store}, _, state) do
+    state = commit(store, state)
+    :ok = Vdr.TS.destroy(store)
+    {:stop, :normal, :ok, state}
+  end
+
   def handle_call({:await, epoch}, from, state) do
     if epoch <= state.epoch do
       {:reply, :ok, state}
@@ -56,11 +62,13 @@ defmodule Vdr.TS.Committer do
     {:noreply, %{state | timer: timer}}
   end
 
-  def handle_info({:commit_now, store, _}, state) do
+  def handle_info({:commit_now, store, _}, state), do: {:noreply, commit(store, state)}
+
+  defp commit(store, state) do
     if state.timer, do: Process.cancel_timer(state.timer)
     epoch = Vdr.TS.commit(store)
     {done, pending} = Enum.split_with(state.waiters, fn {n, _} -> n <= epoch end)
     for {_, from} <- done, do: GenServer.reply(from, :ok)
-    {:noreply, %{state | epoch: epoch, waiters: pending, timer: nil}}
+    %{state | epoch: epoch, waiters: pending, timer: nil}
   end
 end

@@ -128,7 +128,9 @@ defmodule Veidrodelis.Kafka do
 
     resume =
       previous[:identity] == identity and
-        now() - Enum.min(Map.values(previous.caught_up)) < opts[:delete_retention_ms] and
+        Enum.all?(previous.caught_up, fn {_, at} ->
+          (wall_time() - at) in 0..(opts[:delete_retention_ms] - 1)
+        end) and
         Enum.all?(previous.offsets, fn {p, n} -> earliest[p] <= n and n <= ends[p] end)
 
     info =
@@ -143,7 +145,7 @@ defmodule Veidrodelis.Kafka do
           targets: ends,
           lag: %{},
           phase: :replaying,
-          caught_up: Map.new(partitions, &{&1, now()})
+          caught_up: Map.new(partitions, &{&1, wall_time()})
         }
       end
 
@@ -152,6 +154,7 @@ defmodule Veidrodelis.Kafka do
   end
 
   defp now, do: System.monotonic_time(:millisecond)
+  defp wall_time, do: System.system_time(:millisecond)
 
   defp metadata(client, topic) do
     {:ok, meta} = API.metadata(client, [topic], api_version: 10, allow_auto_topic_creation: false)
@@ -216,7 +219,7 @@ defmodule Veidrodelis.Kafka do
     next = min(KafkaEx.Messages.Fetch.next_offset(batch), limit)
     if next < offset, do: exit(:offset_out_of_range)
 
-    if now() - info.caught_up[partition] >= opts[:delete_retention_ms],
+    if wall_time() - info.caught_up[partition] >= opts[:delete_retention_ms],
       do: exit(:replay_expired)
 
     records =
@@ -240,7 +243,7 @@ defmodule Veidrodelis.Kafka do
         lag: Map.put(info.lag, partition, limit(batch) - next),
         caught_up:
           if(next == limit(batch),
-            do: Map.put(info.caught_up, partition, now()),
+            do: Map.put(info.caught_up, partition, wall_time()),
             else: info.caught_up
           )
     }

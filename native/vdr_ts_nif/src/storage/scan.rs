@@ -1,7 +1,7 @@
 use super::Bytes;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-pub(crate) struct LexRange {
+pub struct LexRange {
     pub min: Bound<Bytes>,
     pub max: Bound<Bytes>,
 }

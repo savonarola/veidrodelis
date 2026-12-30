@@ -1,3 +1,6 @@
+#[cfg(feature = "rocksdb")]
+mod rocks;
+use matcher::lua::Backend;
 mod atoms;
 mod handle;
 mod matcher;
@@ -164,7 +167,7 @@ fn watch_prefix_tree_lookup(
     result.into_iter().collect()
 }
 
-#[rustler::nif(name = "destroy", schedule = "DirtyCpu")]
+#[rustler::nif(name = "destroy_memory", schedule = "DirtyCpu")]
 fn destroy_storage<'a>(
     env: rustler::Env<'a>,
     storage: rustler::ResourceArc<TStorage>,
@@ -181,7 +184,7 @@ fn destroy_storage<'a>(
 
 // Batch write command execution NIF
 // Executes multiple write commands under a single write lock
-#[rustler::nif(name = "tx", schedule = "DirtyCpu")]
+#[rustler::nif(name = "tx_memory", schedule = "DirtyCpu")]
 fn execute_write_commands<'a>(
     env: rustler::Env<'a>,
     storage: rustler::ResourceArc<TStorage>,
@@ -245,7 +248,7 @@ fn read_commands<'a>(
     })
 }
 
-#[rustler::nif(name = "lua_load", schedule = "DirtyCpu")]
+#[rustler::nif(name = "lua_load_memory", schedule = "DirtyCpu")]
 fn lua_load<'a>(
     env: rustler::Env<'a>,
     source: handle::Source,
@@ -254,23 +257,26 @@ fn lua_load<'a>(
     source.with_storage(env, |storage| {
         let lua = storage.lua.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Compile the script to bytecode
-        match lua
-            .load(script.as_slice())
-            .set_mode(mlua::ChunkMode::Text)
-            .into_function()
-        {
-            Ok(function) => (
-                atoms::ok(),
-                rustler::ResourceArc::new(CompiledScript {
-                    bytecode: function.dump(false),
-                    cached: Mutex::new((lua.weak(), function)),
-                }),
-            )
-                .encode(env),
-            Err(e) => (atoms::error(), e.to_string()).encode(env),
-        }
+        compile_script(env, &lua, script)
     })
+}
+
+fn compile_script<'a>(
+    env: rustler::Env<'a>,
+    lua: &mlua::Lua,
+    script: rustler::Binary,
+) -> rustler::Term<'a> {
+    match source_function(lua, script.as_slice()) {
+        Ok(function) => (
+            atoms::ok(),
+            rustler::ResourceArc::new(CompiledScript {
+                bytecode: function.dump(false),
+                cached: Mutex::new((lua.weak(), function)),
+            }),
+        )
+            .encode(env),
+        Err(e) => (atoms::error(), e.to_string()).encode(env),
+    }
 }
 
 // Helper to convert Lua tables to Elixir terms
@@ -381,11 +387,23 @@ fn execute_tx_lua<'a>(
 }
 
 fn run_script(lua: &mlua::Lua, script: rustler::Term) -> mlua::Result<mlua::Value> {
+    script_function(lua, script)?.call(())
+}
+
+// Match Lua's eval semantics for both source scripts and cached functions.
+fn source_function(lua: &mlua::Lua, source: &[u8]) -> mlua::Result<mlua::Function> {
+    let compile = |bytes: &[u8]| {
+        lua.load(bytes)
+            .set_mode(mlua::ChunkMode::Text)
+            .into_function()
+    };
+    compile(&[b"return ".as_slice(), source].concat()).or_else(|_| compile(source))
+}
+
+fn script_function(lua: &mlua::Lua, script: rustler::Term) -> mlua::Result<mlua::Function> {
     if script.is_binary() {
         let source = script.decode::<rustler::Binary>().unwrap();
-        lua.load(source.as_slice())
-            .set_mode(mlua::ChunkMode::Text)
-            .eval()
+        source_function(lua, source.as_slice())
     } else if let Ok(compiled) = script.decode::<rustler::ResourceArc<CompiledScript>>() {
         let mut cached = compiled.cached.lock().unwrap_or_else(|e| e.into_inner());
         if cached.0 != lua.weak() {
@@ -395,7 +413,7 @@ fn run_script(lua: &mlua::Lua, script: rustler::Term) -> mlua::Result<mlua::Valu
                 .into_function()?;
             *cached = (lua.weak(), function);
         }
-        cached.1.call(())
+        Ok(cached.1.clone())
     } else {
         Err(mlua::Error::runtime("invalid compiled script"))
     }

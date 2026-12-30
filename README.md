@@ -51,6 +51,57 @@ Add only the clients you need: `{:kafka_ex, "~> 1.2.0"}`, `{:emqtt, "~> 1.16"}` 
 
 The [projection guide](doc/projections.md) covers startup, callback examples, readiness, recovery and migration from flat Redis options.
 
+### RocksDB storage
+
+Memory is the default. To keep data on disk, install a C++20 compiler and libclang. Enable RocksDB in `config/config.exs` before compiling Veidrodelis:
+
+```elixir
+config :veidrodelis, rocksdb: true
+```
+
+Pass `storage` to `Veidrodelis.standalone_storage/1` or `Veidrodelis.start_link/1`. Use a separate directory for each store.
+
+```elixir
+alias Veidrodelis, as: V
+
+{:ok, store} = V.standalone_storage(storage: {:rocksdb, path: "/var/lib/my_app/scores"})
+{:ok, true} = V.set(store, 0, "round", "1")
+{:ok, "1"} = V.get(store, 0, "round")
+:ok = V.close(store)
+```
+
+`standalone_storage/1` returns `{:error, reason}` if RocksDB cannot open the directory. `V.close/1` drains pending writes and closes a standalone store for all holders. You can reopen the directory immediately after it returns. If you omit `close/1`, the writer drains pending writes and closes the database asynchronously when the VM collects the last standalone handle.
+
+RocksDB writes to its write-ahead log on each commit. The default `sync: false` allows recent commits to be lost on power failure. Set `sync: true` inside the RocksDB options to wait for durable writes.
+
+The writer serializes synchronous calls. With `sync: true`, each call waits for a separate disk sync. Adding writers does not share this cost. Group commands in `write_tx/3` or submit buffered writes with `write_async/3` to share a commit.
+
+`HLEN` scans every field in a RocksDB hash. Its cost grows linearly with the number of fields. Avoid repeated calls on large hashes.
+
+Each read transaction uses one snapshot. Each cursor page opens a new snapshot. An optimistic write can return `{:error, :conflict}`. The caller decides whether to retry. Check individual ticket results for buffered writes.
+
+Projections commit source progress and data together. Use `source_id:` inside the RocksDB options to identify the source cluster and `version:` to identify the callback state format. An incompatible checkpoint prevents startup. Use a fresh directory to rebuild.
+
+* Redis and Valkey require unfiltered replication and `on_write_error: :resync`. A full resync rebuilds the database in place. Reads are unavailable during the rebuild.
+* Kafka and PostgreSQL callbacks must implement `dump(state)` to return a binary and `load(binary)` to return `{:ok, state}`. PostgreSQL requires `slot_type: :persistent` and forces synchronous commits before acknowledging changes.
+* MQTT projections require memory storage.
+
+#### Sorted sets on RocksDB
+
+Avoid `ZREMRANGEBYRANK` and rank-based `ZRANGESTORE` on large sorted sets. RocksDB indexes `(score, member)` pairs. Finding a numerical rank can require a linear scan before the first write. This can delay every subsequent replicated update. Prefer `ZREMRANGEBYSCORE` for score cutoffs or `ZREM` for known members.
+
+`ZRANK`, `ZREVRANK` and `ZCOUNT` can also scan the entire set. `ZRANGE` walks from the nearer end, so a small page near the middle can still be expensive. For pagination, continue with the returned cursor to preserve ties:
+
+```elixir
+cursor = V.zscan(store, 0, "scores", order_by: :score)
+{:ok, rows, rest} = V.next(cursor, 20)
+{:ok, more, rest} = V.next(rest, 20)
+```
+
+Consider denying `ZREMRANGEBYRANK` and `ZRANGESTORE` on the source application's writer accounts. See the [optional ACL rules](doc/acl.txt). Redis ACLs cannot restrict `ZRANGESTORE` by range mode. Denying it also blocks `BYSCORE` and `BYLEX`.
+
+To compare engines, run `mix test test/veidrodelis/rocksdb/large_mutations_test.exs --include scale --trace` for matching 65 MiB workloads. Run `mix test test/veidrodelis/rocksdb --include timing --include scale --trace` for timings and the 1 GiB load and reopen test. The scale test uses direct I/O on Linux.
+
 ### Optional Redis and Valkey tuple module
 
 Install `vdr_tuple` on the server if you want to send tuples from `redis-cli` or another client using `T.` commands. Standalone stores and clients that pack tuples with `Vdr.Tuple.pack/1` need no server module.
@@ -86,7 +137,7 @@ The second argument (`0`) is the database number. Like an ETS table, a standalon
 > [!WARNING]
 > Avoid synchronous writes (e.g. `V.zincrby/5`) in tight loops. Under contention, each call can wait for the next commit. If later writes do not depend on earlier results, use [`V.write_async/3`](#buffered-writes) and wait for the last ticket. Use `V.write_tx_async/3` when the updates must become visible together.
 
-The VM releases the store when it collects the last reference to it. The data does not survive a VM restart.
+Both standalone storage engines keep the store available after the creator exits while another process holds a handle. The VM releases the store when it collects the last reference. Memory stores lose their data on VM restart.
 
 Veidrodelis stores keys and values as binaries. Use [ordered tuples](#ordered-tuples-and-matching) to build composite keys, encode structured data and query it efficiently using prefix scans and structural pattern matching.
 
@@ -146,7 +197,7 @@ top_ten = Enum.reverse(highest_scores)
 
 Replication is asynchronous. A successful `ZINCRBY` tells us that Valkey has updated the score. A local read may still return the old score. If you need to see your own write, [register a watch before writing](doc/about.md#7-watches-for-sync-writes).
 
-This works well when reads are much more frequent than writes. Each replica needs enough memory for the whole dataset, and temporarily for two copies during a full resync. [Compare this with other ways to serve reads](doc/about.md#when-to-use-veidrodelis).
+This works well when reads are much more frequent than writes. Each memory replica needs enough memory for the whole dataset, and temporarily for two copies during a full resync. [Compare this with other ways to serve reads](doc/about.md#when-to-use-veidrodelis).
 
 ## Writing to a standalone store
 

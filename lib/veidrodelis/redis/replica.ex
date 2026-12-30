@@ -392,6 +392,12 @@ defmodule Vdr.Redis.Replica do
 
     case callback_module.init(callback_opts) do
       {:ok, callback_state} ->
+        {callback_state, repl_id, offset, db} =
+          case callback_state do
+            %Projection{} -> Projection.restore(callback_state)
+            _ -> {callback_state, nil, 0, 0}
+          end
+
         state = %{
           # Instance identification
           vdr: vdr,
@@ -429,11 +435,11 @@ defmodule Vdr.Redis.Replica do
           socket: nil,
           transport: nil,
           # Replication state (preserved across reconnections)
-          stream_db: 0,
-          replication_id: nil,
-          replication_offset: 0,
-          parsed_offset: 0,
-          parsed_db: 0,
+          stream_db: db,
+          replication_id: repl_id,
+          replication_offset: offset,
+          parsed_offset: offset,
+          parsed_db: db,
           commit_interval: Keyword.get(opts, :commit_interval, 1),
           commit_timer: nil,
           # Rust replica parser handles all parsing (RDB + commands)
@@ -1150,6 +1156,13 @@ defmodule Vdr.Redis.Replica do
   end
 
   defp schedule_commit(
+         %{callback_state: %Projection{storage: %{identity: identity, ready: false}}} = state,
+         _
+       )
+       when not is_nil(identity),
+       do: flush_pending(state)
+
+  defp schedule_commit(
          %{callback_state: %Projection{storage: %{pending: [_ | _]}}} = state,
          false
        ) do
@@ -1164,6 +1177,25 @@ defmodule Vdr.Redis.Replica do
     state = %{state | commit_timer: nil}
 
     case state.callback_state do
+      %Projection{storage: %{identity: identity}} = projection when not is_nil(identity) ->
+        if projection.storage.pending == [] and not projection.storage.publishing and
+             state.parsed_offset == state.replication_offset do
+          advance_offset(state)
+        else
+          case Projection.persist(
+                 projection,
+                 state.replication_id,
+                 state.parsed_offset,
+                 state.parsed_db
+               ) do
+            {:ok, projection} ->
+              advance_offset(%{state | callback_state: projection})
+
+            {:resync, reason, projection} ->
+              {:resync, reason, %{state | callback_state: projection}}
+          end
+        end
+
       %Projection{} = projection ->
         case Projection.commit(projection) do
           {:ok, projection} ->

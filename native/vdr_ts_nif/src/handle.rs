@@ -17,7 +17,14 @@ impl rustler::Resource for Owner {
 
 struct Publication {
     owner: ResourceArc<Owner>,
-    storage: Result<ResourceArc<TStorage>, Atom>,
+    storage: Target,
+}
+
+enum Target {
+    Memory(ResourceArc<TStorage>),
+    #[cfg(feature = "rocksdb")]
+    Rocks(Atom, LocalPid, ResourceArc<crate::rocks::Store>),
+    Unavailable(Atom),
 }
 
 type Slot = Arc<ArcSwapOption<Publication>>;
@@ -59,9 +66,18 @@ fn publish(
     pid: LocalPid,
     state: Term,
 ) -> NifResult<Atom> {
-    let storage = match state.decode::<Atom>() {
-        Ok(reason) => Err(reason),
-        Err(_) => Ok(state.decode::<ResourceArc<TStorage>>()?),
+    let storage = if let Ok(reason) = state.decode::<Atom>() {
+        Target::Unavailable(reason)
+    } else if let Ok(storage) = state.decode::<ResourceArc<TStorage>>() {
+        Target::Memory(storage)
+    } else {
+        #[cfg(feature = "rocksdb")]
+        {
+            let (tag, pid, db) = state.decode()?;
+            Target::Rocks(tag, pid, db)
+        }
+        #[cfg(not(feature = "rocksdb"))]
+        return Err(rustler::Error::BadArg);
     };
     let owner = ResourceArc::new(Owner(AtomicBool::new(true)));
     if owner.monitor(Some(env), &pid).is_some() && owner.monitor(Some(env), &env.pid()).is_some() {
@@ -78,6 +94,15 @@ fn publish(
 fn disconnect(publisher: ResourceArc<Publisher>) -> bool {
     publisher.0.store(None);
     Arc::strong_count(&publisher.0) > 1
+}
+
+#[rustler::nif]
+fn current_publication(reader: &Reader, owner: &Owner) -> bool {
+    reader
+        .0
+        .load()
+        .as_ref()
+        .is_some_and(|p| std::ptr::eq(&*p.owner, owner) && owner.0.load(Ordering::Acquire))
 }
 
 pub struct Source<'a>(SourceKind<'a>);
@@ -125,13 +150,20 @@ impl Source<'_> {
         read: impl FnOnce(&TStorage) -> Term<'a>,
     ) -> Term<'a> {
         match &self.0 {
+            SourceKind::Direct(storage) if storage.staging.closed() => {
+                (atoms::error(), atoms::closed()).encode(env)
+            }
             SourceKind::Direct(storage) => read(storage),
             SourceKind::Handle(reader) => {
                 let current = reader.0.load();
                 match current.as_ref() {
                     Some(p) if p.owner.0.load(Ordering::Acquire) => match &p.storage {
-                        Ok(storage) => read(storage),
-                        Err(reason) => (atoms::error(), *reason).encode(env),
+                        Target::Memory(storage) => read(storage),
+                        Target::Unavailable(reason) => (atoms::error(), *reason).encode(env),
+                        #[cfg(feature = "rocksdb")]
+                        Target::Rocks(tag, pid, db) => {
+                            (atoms::external(), (*tag, *pid, db), &p.owner).encode(env)
+                        }
                     },
                     _ => (atoms::error(), atoms::not_connected()).encode(env),
                 }

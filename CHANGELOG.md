@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Enable RocksDB with `config :veidrodelis, rocksdb: true`. Pass `storage: {:rocksdb, path: directory}` to a standalone store or projection. Memory remains the default.
+- Resume Redis, Kafka and PostgreSQL projections from persistent checkpoints. Kafka and PostgreSQL callbacks must implement `dump/1` and `load/1` for persistent storage.
+- Call `Veidrodelis.close/1` to drain pending writes and close a standalone store. `standalone_storage/1` returns `{:error, reason}` when RocksDB cannot open a directory.
+
 - Start each projection with `id:` and `backend: {name, options}`. Move flat Redis and Valkey options into `backend: {:redis, options}`. Keep reconnect, commit and Lua limits at the top level.
 - Move `get_connected_to/1` and `get_replication_state/1` to `Veidrodelis.Redis`. Use `Veidrodelis.backend/1`, `status/1` and `ready?/1` for any projection.
 - Follow Kafka topics, MQTT subscriptions and PostgreSQL publications. Supply a callback module to map source records to local writes. See the [projection guide](doc/projections.md).

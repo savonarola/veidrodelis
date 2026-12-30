@@ -7,6 +7,9 @@ edition = "2021"
 name = "vdr_ts_nif"
 crate-type = ["cdylib"]
 
+[features]
+rocksdb = ["dep:rocksdb", "dep:scoped-tls-hkt"]
+
 [dependencies]
 vdr_tuple = { path = "../vdr_tuple" }
 ahash = "0.8"
@@ -21,3 +24,5 @@ indexset = "0.15.0"
 ordered-float = "5.1.0"
 mlua = { version = "0.11.6", features = ["luajit", "vendored", "send"] }
 rand = "0.10.0"
+rocksdb = { version = "0.25", default-features = false, features = ["bindgen-runtime", "snappy"], optional = true }
+scoped-tls-hkt = { version = "0.1.5", optional = true }

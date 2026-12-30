@@ -314,7 +314,7 @@ defmodule Vdr.Cursor do
     batch = if size == :infinity, do: nil, else: size
     results = if limit == :infinity, do: batch, else: min(limit, size)
 
-    with source when is_reference(source) <- V.read_source(cursor.source),
+    with source when source != :not_connected <- V.read_source(cursor.source),
          {:ok, rows, position, query} <-
            Vdr.TS.match_page(source, cursor.db, cursor.query, cursor.position, {results, batch}) do
       remaining = if limit == :infinity, do: :infinity, else: limit - length(rows)

@@ -3,3 +3,7 @@ members = [
     "native/*",
 ]
 resolver = "2"
+
+[profile.dev.package.librocksdb-sys]
+debug = false
+opt-level = 2

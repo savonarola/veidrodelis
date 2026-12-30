@@ -19,7 +19,8 @@
 //! bypass row construction entirely.
 
 use crate::handle::Source;
-use crate::read_commands::{encode_score, field_binary, list, Results};
+use crate::read_commands::list;
+use crate::read_commands::{encode_score, field_binary, Results};
 use crate::storage::types::ZSet;
 use crate::storage::zset_index::ZSetIndexKey;
 use crate::storage::{Bytes, LexRange, Score, StorageValue};
@@ -596,7 +597,72 @@ enum Extra<'a> {
     Score(Score),
 }
 
+// Rows arrive in scan order, including one lookahead row for continuation.
+#[derive(rustler::NifTaggedEnum)]
+pub enum ScanRows {
+    Missing,
+    WrongType,
+    Keys(Vec<Bytes>),
+    Set(Vec<Bytes>),
+    Hash(Vec<(Bytes, Bytes)>),
+    Zset(Vec<(Bytes, u64)>),
+    List(usize, Vec<Bytes>),
+}
+
+impl Encoder for Bytes {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let mut bytes = NewBinary::new(env, self.len());
+        bytes.as_mut_slice().copy_from_slice(self.as_slice());
+        bytes.into()
+    }
+}
+
+impl<'a> rustler::Decoder<'a> for Bytes {
+    fn decode(term: Term<'a>) -> rustler::NifResult<Self> {
+        Ok(Bytes::new(&term.decode::<Binary>()?))
+    }
+}
+
+pub enum ScanSource<'a> {
+    Memory(&'a StorageInner, u64),
+    Rows(ScanRows),
+}
+
 impl<O: Output> Page<'_, O> {
+    fn read_source(
+        &mut self,
+        source: ScanSource,
+        key: Option<&[u8]>,
+        position: &Position,
+    ) -> Result<Position, O::Error> {
+        let rows = match source {
+            ScanSource::Memory(inner, db) => return self.read(inner, db, key, position),
+            ScanSource::Rows(rows) => rows,
+        };
+        match (self.plan.kind, rows) {
+            (_, ScanRows::Missing) => Ok(Position::Done),
+            (Kind::Keys, ScanRows::Keys(rows)) | (Kind::Set, ScanRows::Set(rows)) => {
+                self.scan(rows.iter().map(|k| (k, Extra::None)), None)
+            }
+            (Kind::List, ScanRows::List(start, rows)) => {
+                self.scan(rows.iter().map(|k| (k, Extra::None)), Some(start))
+            }
+            (Kind::Hash, ScanRows::Hash(rows)) => {
+                self.scan(rows.iter().map(|(k, v)| (k, Extra::Value(v))), None)
+            }
+            (Kind::Zset, ScanRows::Zset(rows)) => self.scan(
+                rows.iter().map(|(k, s)| {
+                    (
+                        k,
+                        Extra::Score(ordered_float::OrderedFloat(f64::from_bits(*s))),
+                    )
+                }),
+                None,
+            ),
+            _ => Err(ScanError::WrongType.into()),
+        }
+    }
+
     // The iterator or score filter has already checked the member range.
     // Decode the suffix after the verified prefix. Ok(None) means a valid
     // row failed to match. Invalid packed data must still return an error.
@@ -608,7 +674,10 @@ impl<O: Output> Page<'_, O> {
     ) -> Result<Option<O::Value>, O::Error> {
         let plan = self.plan;
         let pattern = &plan.pattern;
-        let bytes = &key.as_slice()[pattern.skip..];
+        let bytes = key
+            .as_slice()
+            .get(pattern.skip..)
+            .ok_or(ScanError::InvalidTuple)?;
         // A single binding can also capture a tuple. Fall through for nested
         // values or extra fields so the row decoder checks structure and arity.
         if matches!(pattern.projection, Projection::SingleField) {
@@ -901,15 +970,129 @@ fn compile_scan(query: Query) -> rustler::NifResult<ResourceArc<CompiledScan>> {
     Ok(persist(key, plan))
 }
 
+pub fn page_bounds<'a>(
+    env: Env<'a>,
+    range: &crate::storage::LexRange,
+    after: Option<&[u8]>,
+    reverse: bool,
+) -> Term<'a> {
+    use std::ops::Bound::*;
+    let encode = |b: std::ops::Bound<&[u8]>| match b {
+        Unbounded => atoms::nil().encode(env),
+        Included(k) | Excluded(k) => {
+            let mut bytes = rustler::NewBinary::new(env, k.len());
+            bytes.as_mut_slice().copy_from_slice(k);
+            (Binary::from(bytes), matches!(b, Included(_))).encode(env)
+        }
+    };
+    let (lo, hi) = range.bounds(after, reverse);
+    (reverse, encode(lo), encode(hi)).encode(env)
+}
+
+fn window<'a>(env: Env<'a>, key: Option<Term<'a>>, plan: &Plan, cursor: &Position) -> Term<'a> {
+    let after = match cursor {
+        Position::Member(b) => Some(b.as_slice()),
+        _ => None,
+    };
+    let bounds = page_bounds(env, &plan.pattern.range, after, plan.reverse);
+    let Some(key) = key else { return bounds };
+    let index = match cursor {
+        Position::Index(i) => Some(*i),
+        _ => None,
+    };
+    let Some((min, max, from)) = plan.score_bounds() else {
+        return (key, bounds, false, index).encode(env);
+    };
+    let bytes = |score: Score| {
+        let bits = if score.0 == 0.0 { 0 } else { score.0.to_bits() };
+        (if bits >> 63 == 0 {
+            bits ^ (1 << 63)
+        } else {
+            !bits
+        })
+        .to_be_bytes()
+    };
+    let mut range = LexRange::default();
+    if let Some(s) = min {
+        range.min = match plan.pattern.range.min.as_ref() {
+            Unbounded => Included(Bytes::new(&bytes(s))),
+            b => b.map(|m| Bytes::new(&[&bytes(s)[..], m.as_slice()].concat())),
+        };
+    }
+    if let Some(s) = max {
+        range.max = match plan.pattern.range.max.as_ref() {
+            Unbounded => LexRange::prefix(&bytes(s)).max,
+            b => b.map(|m| Bytes::new(&[&bytes(s)[..], m.as_slice()].concat())),
+        };
+    }
+    let resume = match cursor {
+        Position::Score(s, m) => Some((*s, m)),
+        Position::Member(m) => min.map(|s| (s, m)),
+        _ => None,
+    };
+    let pair = resume.map(|(s, m)| [&bytes(s)[..], m.as_slice()].concat());
+    if pair.is_none() {
+        if let Some((s, inclusive)) = from {
+            let prefix = LexRange::prefix(&bytes(s));
+            if plan.reverse {
+                if max.is_none_or(|hi| s < hi || (s == hi && !inclusive)) {
+                    range.max = if inclusive {
+                        prefix.max
+                    } else {
+                        Excluded(Bytes::new(&bytes(s)))
+                    };
+                }
+            } else if min.is_none_or(|lo| s > lo || (s == lo && !inclusive)) {
+                range.min = if inclusive {
+                    prefix.min
+                } else {
+                    match prefix.max {
+                        Excluded(k) => Included(k),
+                        b => b,
+                    }
+                };
+            }
+        }
+    }
+    (
+        key,
+        page_bounds(env, &range, pair.as_deref(), plan.reverse),
+        true,
+        index,
+    )
+        .encode(env)
+}
+
+#[rustler::nif]
+fn scan_scope<'a>(
+    env: Env<'a>,
+    query: Term<'a>,
+    cursor: Term<'a>,
+) -> rustler::NifResult<(rustler::Atom, Term<'a>)> {
+    let position = Position::decode(cursor);
+    let bounds = if query.is_map() {
+        let (key, p) =
+            scan_plan(query.decode()?).map_err(|reason| rustler::Error::Term(Box::new(reason)))?;
+        window(env, key.map(|k| k.encode(env)), &p, &position)
+    } else {
+        let compiled = query.decode::<&CompiledScan>()?;
+        window(
+            env,
+            compiled.key.as_ref().map(|k| field_binary(env, k)),
+            &compiled.plan,
+            &position,
+        )
+    };
+    Ok((atoms::ok(), bounds))
+}
+
 // One-shot scans pass a query map for the first page. Explicit match cursors
 // and subsequent match pages already have a compiled resource.
 fn match_page<'a>(
-    source: Source,
-    db: u64,
+    source: impl FnOnce(&mut dyn FnMut(ScanSource) -> Term<'a>) -> Term<'a>,
     query: Term<'a>,
     cursor: Term<'a>,
     limits: Limits,
-    wait: bool,
 ) -> rustler::NifResult<Term<'a>> {
     let env = cursor.get_env();
     let local = if query.is_map() {
@@ -936,8 +1119,8 @@ fn match_page<'a>(
         },
     };
     let mut position = None;
-    let result = source.read(env, wait, |inner| {
-        match page.read(inner, db, key, &Position::decode(cursor)) {
+    let result = source(
+        &mut |input| match page.read_source(input, key, &Position::decode(cursor)) {
             Ok(next) => {
                 position = Some(next);
                 list(env, &page.out.results)
@@ -948,8 +1131,8 @@ fn match_page<'a>(
                 "WRONGTYPE: Operation against a key holding the wrong kind of value",
             )
                 .encode(env),
-        }
-    });
+        },
+    );
     let Some(next) = position else {
         return Ok(result);
     };
@@ -963,6 +1146,16 @@ fn match_page<'a>(
     Ok((atoms::ok(), result, next.encode(env), query).encode(env))
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn match_rows<'a>(
+    rows: ScanRows,
+    query: Term<'a>,
+    cursor: Term<'a>,
+    limits: Limits,
+) -> rustler::NifResult<Term<'a>> {
+    match_page(|read| read(ScanSource::Rows(rows)), query, cursor, limits)
+}
+
 #[rustler::nif]
 fn try_match_page<'a>(
     source: Source,
@@ -971,7 +1164,16 @@ fn try_match_page<'a>(
     cursor: Term<'a>,
     limits: Limits,
 ) -> rustler::NifResult<Term<'a>> {
-    match_page(source, db, query, cursor, limits, false)
+    match_page(
+        |read| {
+            source.read(cursor.get_env(), false, |inner| {
+                read(ScanSource::Memory(inner, db))
+            })
+        },
+        query,
+        cursor,
+        limits,
+    )
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -982,7 +1184,16 @@ fn match_page_wait<'a>(
     cursor: Term<'a>,
     limits: Limits,
 ) -> rustler::NifResult<Term<'a>> {
-    match_page(source, db, query, cursor, limits, true)
+    match_page(
+        |read| {
+            source.read(cursor.get_env(), true, |inner| {
+                read(ScanSource::Memory(inner, db))
+            })
+        },
+        query,
+        cursor,
+        limits,
+    )
 }
 
 #[test]

@@ -12,13 +12,16 @@ defmodule Vdr.Projection.Storage do
     :lua_opts,
     :watch,
     :monitors,
+    :identity,
+    :recovered,
+    publishing: false,
     pending: [],
     buffered: false
   ]
 
   @type t :: %__MODULE__{
           backend: Veidrodelis.backend(),
-          ts_storage: reference(),
+          ts_storage: Vdr.TS.storage(),
           id: term(),
           new_ts_storage: reference() | nil,
           ready: boolean(),
@@ -34,9 +37,16 @@ defmodule Vdr.Projection.Storage do
   @doc "Register a projection before publishing its first store."
   @spec init(term(), Veidrodelis.backend(), keyword(), boolean()) :: {:ok, t()} | {:error, term()}
   def init(id, backend, lua_opts \\ [], buffered \\ false) do
+    identity =
+      case Keyword.get(lua_opts, :storage, :memory) do
+        :memory -> nil
+        {_, opts} -> Keyword.fetch!(opts, :identity)
+      end
+
     state = %__MODULE__{
       id: id,
       backend: backend,
+      identity: identity,
       lua_opts: lua_opts,
       buffered: buffered,
       ts_storage: Vdr.TS.create(lua_opts),
@@ -45,7 +55,65 @@ defmodule Vdr.Projection.Storage do
       monitors: %{}
     }
 
-    with :ok <- register(state, false), do: {:ok, state}
+    with :ok <- register(state, false), do: recover(state)
+  end
+
+  def options(:memory, _, _), do: :memory
+
+  def options({tag, opts}, backend, source) do
+    {version, opts} = Keyword.pop(opts, :version, 1)
+    {source_id, opts} = Keyword.pop(opts, :source_id, nil)
+    identity = :erlang.term_to_binary({1, backend, source, source_id, version})
+    opts = if backend == :postgres, do: Keyword.put(opts, :sync, true), else: opts
+    {tag, Keyword.put(opts, :identity, identity)}
+  end
+
+  defp recover(%{identity: nil} = state), do: {:ok, state}
+
+  defp recover(%{identity: identity} = state) do
+    case Vdr.TS.checkpoint(state.ts_storage) do
+      :not_found ->
+        {:ok, state}
+
+      {:ok, {^identity, "", ""}} ->
+        {:ok, state}
+
+      {:ok, {^identity, cursor, user}} ->
+        case :erlang.binary_to_term(cursor, [:safe]) do
+          {ready, progress} when is_boolean(ready) and is_map(progress) ->
+            {:ok, %{state | recovered: {ready, progress, user}}}
+
+          _ ->
+            {:error, :invalid_checkpoint}
+        end
+
+      _ ->
+        {:error, :invalid_checkpoint}
+    end
+  rescue
+    ArgumentError -> {:error, :invalid_checkpoint}
+  end
+
+  def restored(state, ready) do
+    state = %{state | ready: ready, recovered: nil}
+    :ok = register(state, false)
+    state
+  end
+
+  def persist(state, progress, bytes) do
+    ready = state.ready or state.publishing
+    marker = {state.identity, :erlang.term_to_binary({ready, progress}), bytes}
+    commands = state.pending |> Enum.reverse() |> Enum.concat()
+
+    with :ok <- Vdr.TS.persist(state.ts_storage, commands, marker) do
+      state = %{state | pending: [], publishing: false}
+
+      if ready and not state.ready do
+        publish(%{state | ready: true})
+      else
+        notify_batch(state, commands)
+      end
+    end
   end
 
   defp register(state, diverged) do
@@ -64,12 +132,20 @@ defmodule Vdr.Projection.Storage do
 
   @doc "Create an empty replacement store while retaining the current store for readers."
   @spec begin_rebuild(t()) :: {:ok, t()}
+  def begin_rebuild(%{identity: identity} = state) when not is_nil(identity) do
+    state = restored(%{state | pending: [], publishing: false}, false)
+
+    with :ok <- Vdr.TS.reset(state.ts_storage, {identity, "", ""}),
+         do: {:ok, state}
+  end
+
   def begin_rebuild(%__MODULE__{} = state) do
     {:ok, %{state | new_ts_storage: Vdr.TS.create(state.lua_opts), pending: []}}
   end
 
   @doc "Return the readiness of the store receiving writes."
   @spec build_status(t()) :: Vdr.Projection.status()
+  def build_status(%{publishing: true}), do: :ready
   def build_status(%{new_ts_storage: nil, ready: true}), do: :ready
   def build_status(_), do: :initializing
 
@@ -77,9 +153,16 @@ defmodule Vdr.Projection.Storage do
   @spec declare_ready(t()) :: {:ok, t()}
   def declare_ready(%{new_ts_storage: nil, ready: true} = state), do: {:ok, state}
 
+  def declare_ready(%{identity: identity} = state) when not is_nil(identity),
+    do: {:ok, %{state | publishing: true}}
+
   def declare_ready(%{new_ts_storage: store} = state) when not is_nil(store) do
     new_state = %{state | ts_storage: state.new_ts_storage, new_ts_storage: nil, ready: true}
 
+    publish(new_state)
+  end
+
+  defp publish(new_state) do
     :ok = register(new_state, false)
 
     Enum.each(Vdr.TS.Watch.all_watchers(new_state.watch), fn {pid, ref} ->
@@ -92,7 +175,7 @@ defmodule Vdr.Projection.Storage do
   @doc "Block reads from a failed projection until a replacement is ready."
   @spec invalidate(t()) :: t()
   def invalidate(state) do
-    state = %{state | ready: false, pending: [], new_ts_storage: nil}
+    state = %{state | ready: false, pending: [], new_ts_storage: nil, publishing: false}
     :ok = register(state, true)
     state
   end
@@ -158,6 +241,9 @@ defmodule Vdr.Projection.Storage do
   defp handle_unwatch({:error, reason}, state, _pid) do
     {:reply, {:error, reason}, state}
   end
+
+  def handle_info(%{ts_storage: {_, pid, _}}, {:EXIT, pid, reason}),
+    do: exit({:storage_down, reason})
 
   def handle_info(%__MODULE__{} = state, {:DOWN, _ref, :process, pid, _reason}) do
     # Remove all watches for the crashed process
@@ -226,6 +312,9 @@ defmodule Vdr.Projection.Storage do
   def project(state, commands, fail_closed \\ true, check \\ &check_batch/3)
   def project(state, [], _, _), do: {:ok, state}
 
+  def project(%{identity: identity} = state, commands, _, _) when not is_nil(identity),
+    do: {:ok, %{state | pending: [commands | state.pending]}}
+
   def project(%{new_ts_storage: nil, buffered: true} = state, commands, fail_closed, check) do
     case Vdr.TS.stage(state.ts_storage, 0, commands, fail_closed) do
       {:ok, ticket, full} ->
@@ -247,6 +336,7 @@ defmodule Vdr.Projection.Storage do
   @spec commit(t(), check()) :: result()
   def commit(state, check \\ &check_batch/3)
   def commit(%{pending: []} = state, _), do: {:ok, state}
+  def commit(%{identity: identity} = state, _) when not is_nil(identity), do: {:ok, state}
 
   def commit(state, check) do
     Vdr.TS.commit(state.ts_storage)

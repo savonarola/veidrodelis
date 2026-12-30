@@ -17,6 +17,22 @@ defmodule Vdr.Projection.Server do
     config = backend.validate!(Keyword.drop(opts, [:callback_module, :callback_opts]))
     interval = Vdr.TS.Committer.interval(common)
     lua = Keyword.take(common, [:lua_instruction_limit, :lua_memory_limit])
+    storage = Keyword.get_lazy(common, :storage, &Vdr.TS.default_storage/0)
+
+    if storage != :memory do
+      if name == :mqtt, do: raise(ArgumentError, "MQTT does not support persistent recovery")
+
+      if name == :postgres and config[:slot_type] != :persistent,
+        do: raise(ArgumentError, "RocksDB requires slot_type: :persistent")
+
+      unless {:dump, 1} in exports and {:load, 1} in exports,
+        do: raise(ArgumentError, "persistent callbacks must implement dump/1 and load/1")
+    end
+
+    source =
+      {common[:id], callback, Keyword.take(config, [:topic, :publication, :slot, :database])}
+
+    lua = Keyword.put(lua, :storage, Storage.options(storage, name, source))
     Vdr.TS.lua_limits(lua)
     delay = Keyword.get(common, :reconnect_delay_ms, 1000)
     max_delay = Keyword.get(common, :max_reconnect_delay_ms, 30_000)
@@ -56,10 +72,21 @@ defmodule Vdr.Projection.Server do
     Logger.metadata(vdr: state.id)
 
     with {:ok, projection} <- Storage.init(state.id, state.name, state.lua, state.interval > 0),
-         {:ok, state} <- reset(%{state | projection: projection}) do
+         {:ok, state} <- restore(%{state | projection: projection}) do
       {:ok, state, {:continue, :connect}}
     else
       {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp restore(%{projection: %{recovered: nil}} = state), do: reset(state)
+
+  defp restore(state) do
+    {ready, progress, bytes} = state.projection.recovered
+
+    with {:ok, user} <- state.callback.load(bytes) do
+      projection = Storage.restored(state.projection, ready)
+      {:ok, %{state | projection: projection, progress: progress, user: user}}
     end
   end
 
@@ -117,7 +144,7 @@ defmodule Vdr.Projection.Server do
   end
 
   def handle_call({:deliver, events, progress, mode}, {worker, _}, %{worker: worker} = state) do
-    case apply_events(state, events, mode) do
+    case apply_events(state, events, mode, progress) do
       {:ok, next} ->
         phase = Map.get(progress, :phase, state.phase)
 
@@ -151,9 +178,19 @@ defmodule Vdr.Projection.Server do
 
   def handle_call(_, _, state), do: {:reply, {:error, :stale_source}, state}
 
-  defp apply_events(state, events, mode) do
+  defp apply_events(state, events, mode, progress) do
     state = process_events(mode, events, state)
-    {:ok, %{state | projection: flush(state.projection)}}
+
+    if state.projection.identity do
+      bytes = state.callback.dump(state.user)
+
+      with :ok <- if(is_binary(bytes), do: :ok, else: {:error, :invalid_callback_state}),
+           {:ok, projection} <- Storage.persist(state.projection, progress, bytes) do
+        {:ok, %{state | projection: projection}}
+      end
+    else
+      {:ok, %{state | projection: flush(state.projection)}}
+    end
   catch
     :throw, reason when is_atom(reason) -> {:error, reason}
     _, _ -> {:error, :projection_exception}
@@ -256,7 +293,7 @@ defmodule Vdr.Projection.Server do
   @impl true
   def terminate(_, state) do
     if state.worker, do: Process.exit(state.worker, :shutdown)
-    if state.resource, do: cleanup(state)
+    if state.resource && is_nil(state.projection.identity), do: cleanup(state)
     Storage.destroy(state.projection)
   end
 

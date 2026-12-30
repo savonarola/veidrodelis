@@ -27,7 +27,7 @@ defmodule Vdr.Registry do
 
   def lookup(id) do
     case :ets.lookup(@tab, id) do
-      [{^id, handle}] -> {:ok, handle}
+      [{^id, handle, _reader}] -> {:ok, handle}
       [] -> :not_found
     end
   end
@@ -36,16 +36,21 @@ defmodule Vdr.Registry do
   def resolve(pid) when is_pid(pid), do: GenServer.call(__MODULE__, {:resolve, pid})
   def resolve(id), do: lookup(id)
 
-  @spec read_source(term()) :: reference() | :not_connected | :diverged | :not_ready
+  @spec read_source(term()) :: Vdr.TS.reader() | :not_connected
   def read_source(id) do
-    case lookup(id) do
-      {:ok, handle} -> source(handle)
-      :not_found -> :not_connected
+    case :ets.lookup(@tab, id) do
+      [{^id, _, reader}] -> reader
+      [] -> :not_connected
     end
   end
 
   @spec read_handle(term()) :: {:ok, Veidrodelis.read_handle()} | {:error, :not_connected}
-  def read_handle(id), do: GenServer.call(__MODULE__, {:read_handle, id})
+  def read_handle(id) do
+    case read_source(id) do
+      :not_connected -> {:error, :not_connected}
+      reader -> {:ok, {Vdr.ReadHandle, reader}}
+    end
+  end
 
   def init(_opts) do
     :ets.new(@tab, [:named_table, :set, :protected, read_concurrency: true])
@@ -62,17 +67,6 @@ defmodule Vdr.Registry do
     {:reply, result, state}
   end
 
-  def handle_call({:read_handle, id}, _from, state) do
-    case lookup(id) do
-      {:ok, %Vdr.Handle{handle_state: %{ts_storage: _}}} ->
-        reader = Vdr.TS.read_handle(Map.fetch!(state.publishers, id))
-        {:reply, {:ok, {Vdr.ReadHandle, reader}}, state}
-
-      _ ->
-        {:reply, {:error, :not_connected}, state}
-    end
-  end
-
   def handle_call({:register, pid, id, handle}, _from, state) do
     case state.instances do
       %{^pid => {other_id, _}} when other_id != id ->
@@ -82,19 +76,18 @@ defmodule Vdr.Registry do
          state}
 
       %{^pid => {^id, _}} ->
-        :ets.insert(@tab, {id, handle})
         {:reply, :ok, publish(state, pid, id, handle)}
 
       _ ->
         state = remove_dead_owner(state, id)
 
-        case :ets.insert_new(@tab, {id, handle}) do
-          true ->
+        case :ets.member(@tab, id) do
+          false ->
             ref = Process.monitor(pid)
             state = %{state | instances: Map.put(state.instances, pid, {id, ref})}
             {:reply, :ok, publish(state, pid, id, handle)}
 
-          false ->
+          true ->
             {:reply, {:error, %{reason: :id_already_registered, id: id, pid: pid}}, state}
         end
     end
@@ -138,18 +131,30 @@ defmodule Vdr.Registry do
     {:noreply, state}
   end
 
-  defp source(%Vdr.Handle{handle_state: %{diverged: true}}), do: :diverged
-  defp source(%Vdr.Handle{handle_state: %{ready: true, ts_storage: storage}}), do: storage
-  defp source(%Vdr.Handle{handle_state: %{ready: false}}), do: :not_ready
-  defp source(_), do: :not_connected
+  defp publish(state, pid, id, handle) do
+    {reader, state} =
+      case Vdr.Handle.publication(handle) do
+        nil -> {:not_connected, retire(state, id)}
+        target -> publish_reader(state, pid, id, target)
+      end
 
-  defp publish(state, pid, id, %Vdr.Handle{handle_state: %{ts_storage: _}} = handle) do
-    publishers = Map.put_new_lazy(state.publishers, id, &Vdr.TS.new_publisher/0)
-    :ok = Vdr.TS.publish(Map.fetch!(publishers, id), pid, source(handle))
-    %{state | publishers: publishers}
+    :ets.insert(@tab, {id, handle, reader})
+    state
   end
 
-  defp publish(state, _pid, id, _handle), do: retire(state, id)
+  defp publish_reader(state, pid, id, target) do
+    publishers = Map.put_new_lazy(state.publishers, id, &Vdr.TS.new_publisher/0)
+    publisher = Map.fetch!(publishers, id)
+
+    reader =
+      case read_source(id) do
+        :not_connected -> Vdr.TS.read_handle(publisher)
+        reader -> reader
+      end
+
+    :ok = Vdr.TS.publish(publisher, pid, target)
+    {reader, %{state | publishers: publishers}}
+  end
 
   # A supervisor can restart a projection before the registry receives DOWN.
   defp remove_dead_owner(state, id) do

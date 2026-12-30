@@ -4,7 +4,7 @@ use rustler::{
     env::SavedTerm, types::list::ListIterator, Encoder, Env, LocalPid, OwnedEnv, ResourceArc, Term,
 };
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock,
 };
 
@@ -17,9 +17,14 @@ pub(crate) struct Staging {
     queue: Mutex<Queue>,
     committed: Arc<AtomicU64>,
     owner: OnceLock<LocalPid>,
+    closed: AtomicBool,
 }
 
 impl Staging {
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn idle(&self) -> bool {
         // The last submitted epoch includes batches detached by the committer.
         self.queue
@@ -88,6 +93,14 @@ fn set_committer(store: &TStorage, pid: LocalPid) -> bool {
     store.staging.owner.set(pid).is_ok()
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn begin_close(store: &TStorage) -> Option<LocalPid> {
+    let staging = &store.staging;
+    let _queue = staging.queue.lock();
+    staging.closed.store(true, Ordering::Release);
+    staging.owner.get().copied()
+}
+
 #[rustler::nif]
 fn committed_epoch(store: &TStorage) -> u64 {
     store.staging.committed.load(Ordering::Acquire)
@@ -95,6 +108,9 @@ fn committed_epoch(store: &TStorage) -> u64 {
 
 #[rustler::nif]
 fn try_write<'a>(env: Env<'a>, store: &TStorage, db: u64, input: Term<'a>) -> Term<'a> {
+    if store.staging.closed() {
+        return (atoms::error(), atoms::closed()).encode(env);
+    }
     if !store
         .staging
         .owner
@@ -108,7 +124,7 @@ fn try_write<'a>(env: Env<'a>, store: &TStorage, db: u64, input: Term<'a>) -> Te
     let Some(mut inner) = store.data.try_write() else {
         return atoms::busy().encode(env);
     };
-    if !store.staging.idle() {
+    if store.staging.closed() || !store.staging.idle() {
         return atoms::busy().encode(env);
     }
     standalone::try_run(env, &mut inner, db, input).unwrap_or_else(|| atoms::busy().encode(env))
@@ -124,12 +140,12 @@ fn take_commit_stats(store: &TStorage) -> (u64, u64, usize) {
     )
 }
 
-#[rustler::nif]
+#[rustler::nif(name = "memory_completed")]
 fn completed(ticket: &Ticket) -> bool {
     ticket.committed.load(Ordering::Acquire) >= ticket.epoch
 }
 
-#[rustler::nif]
+#[rustler::nif(name = "memory_ticket_result")]
 fn ticket_result<'a>(env: Env<'a>, ticket: &Ticket) -> Term<'a> {
     if ticket.committed.load(Ordering::Acquire) < ticket.epoch {
         return pending().encode(env);
@@ -195,6 +211,9 @@ fn enqueue<'a>(
     } else {
         return atoms::busy().encode(env);
     };
+    if staging.closed() {
+        return (atoms::error(), atoms::closed()).encode(env);
+    }
     if q.weight > 0 && q.weight + weight > CAPACITY {
         let epoch = q.epoch;
         drop(q);
